@@ -3,18 +3,14 @@ from itertools import islice, repeat
 import numpy as np
 import rustworkx as rx
 import time
-import pickle
-import sqlite3
-import warnings
 import tempfile
+import pickle
 import polars as pl
-import duckdb
-import shutil
 from tqdm import tqdm
 from pathlib import Path
-from zipfile import ZipFile
 
 from context.hierarchy import table_taxonomy
+from context.plp import extract_plp_concepts, write_plp_concepts
 from context.taxonomy import omop_taxonomy, snomed_taxonomy
 
 class Graph:
@@ -203,75 +199,17 @@ class Graph:
         return cls._from_taxonomy(table, retained, summary, name)
 
     @staticmethod
-    def get_concept_set(data_object_dirs, output_folder=None, allow_partial=False, root_concept_id=None):
-        all_concept_ids = set()
-        if isinstance(data_object_dirs, (str, Path)):
-            data_object_dirs = [data_object_dirs]
-        if not data_object_dirs:
-            raise ValueError("Supply at least one PLP data object")
-        for dir_path in data_object_dirs:
-            try:
-                df = Graph._process_data_object(dir_path).collect()
-                current = set()
-                for cid in df["conceptId"].drop_nulls():
-                    value = int(cid)
-                    if value != float(cid) or value < 0:
-                        raise ValueError("PLP concept IDs must be nonnegative integers")
-                    current.add(value)
-                all_concept_ids.update(current)
-            except Exception as error:
-                if not allow_partial:
-                    raise ValueError(f"Could not read the PLP covariate dictionary in {dir_path}") from error
-                warnings.warn(f"Skipping an unreadable PLP dictionary in {dir_path}: {error}", RuntimeWarning)
-        if not (all_concept_ids - {0}):
-            raise ValueError("PLP inputs contain no mapped concept IDs")
+    def get_concept_set(data_object_dirs, output_folder=None, allow_partial=False, root_concept_id=None, *, analysis_ids=None):
+        if output_folder is None:
+            return extract_plp_concepts(data_object_dirs, analysis_ids, root_concept_id, allow_partial=allow_partial)
+        output = Path(output_folder) / "concept_ids.csv"
+        concepts = write_plp_concepts(data_object_dirs, output, analysis_ids, root_concept_id, allow_partial=allow_partial)
+        print(f"Saved all concept ids to {output}")
+        return concepts
 
-        # Remove the 0 value if present.
-        all_concept_ids.discard(0)
-        if root_concept_id is not None:
-            all_concept_ids.add(root_concept_id)
-        all_concept_ids = sorted(list(all_concept_ids))
-
-        if output_folder is not None:
-            result_df = pl.DataFrame({"conceptId": all_concept_ids}, schema={"conceptId": pl.Int64})
-            output_folder_path = Path(output_folder)
-            output_folder_path.mkdir(parents=True, exist_ok=True)
-            output_csv = output_folder_path / "concept_ids.csv"
-            result_df.write_csv(output_csv)
-            print(f"Saved all concept ids to {output_csv}")
-        return all_concept_ids
-
-    def ancestral_subgraph_from_plp_data(self, data_object_dirs, name="ancestral"):
-        return self.ancestral_subgraph(self.get_concept_set(data_object_dirs), name=name)
-
-    @staticmethod
-    def _process_data_object(data_object_dir):
-        source_path = Path(data_object_dir)
-        if source_path.is_dir():
-            source_path /= "covariates"
-        if source_path.suffix.lower() in (".sqlite", ".duckdb"):
-            return Graph._read_dictionary(source_path)
-        with tempfile.TemporaryDirectory() as temporary, ZipFile(source_path) as archive:
-            members = [member for member in archive.infolist()
-                       if Path(member.filename).suffix.lower() in {".sqlite", ".duckdb"} and not member.is_dir()]
-            if len(members) != 1:
-                raise ValueError("Expected one SQLite or DuckDB database in the covariate archive")
-            target = Path(temporary) / ("covariates" + Path(members[0].filename).suffix.lower())
-            with archive.open(members[0]) as source, target.open("wb") as destination:
-                shutil.copyfileobj(source, destination, length=1024 * 1024)
-            return Graph._read_dictionary(target)
-
-    @staticmethod
-    def _read_dictionary(path):
-        sqlite = path.suffix.lower() == ".sqlite"
-        connection = (sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) if sqlite
-                      else duckdb.connect(str(path), read_only=True))
-        try:
-            query = 'SELECT DISTINCT conceptId AS "conceptId" FROM covariateRef'
-            data = pl.read_database(query, connection) if sqlite else connection.sql(query).pl()
-            return data.lazy()
-        finally:
-            connection.close()
+    def ancestral_subgraph_from_plp_data(self, data_object_dirs, name="ancestral", *, analysis_ids=None, root_concept_id=None):
+        concepts = self.get_concept_set(data_object_dirs, analysis_ids=analysis_ids, root_concept_id=root_concept_id)
+        return self.ancestral_subgraph(concepts, name=name)
 
     def print_nodes(self, graph_name="full"):
         graph = (

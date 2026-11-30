@@ -6,7 +6,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "duckdb>=1.2.0",
+    "duckdb>=1.5.2",
     "filelock>=3.16.1",
     "hypll>=0.1.1",
     "igraph>=0.11.8",
@@ -39,6 +39,3 @@ packages = ["context"]
 
 [tool.setuptools.package-data]
 context = ["taxonomy-panel.json"]
-
-[tool.setuptools.data-files]
-"share/ohdsi-context/R" = ["R/extractPlpConcepts.R"]

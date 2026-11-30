@@ -1,0 +1,209 @@
+"""Extract mapped concept IDs from a saved PLP dictionary or a Python table."""
+
+import argparse
+import csv
+import math
+import shutil
+import sqlite3
+import tempfile
+import warnings
+from collections.abc import Mapping
+from contextlib import closing
+from decimal import Decimal, InvalidOperation
+from itertools import batched
+from numbers import Real
+from os import PathLike
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile, is_zipfile
+
+import duckdb
+import polars as pl
+
+
+def _integer_id(value, field):
+    if isinstance(value, str):
+        try:
+            value = Decimal(value)
+        except InvalidOperation:
+            raise ValueError(f"Invalid {field}") from None
+    if (not isinstance(value, (Real, Decimal)) or isinstance(value, bool)
+            or (isinstance(value, Decimal) and not value.is_finite())
+            or not (0 <= value <= 2**63 - 1) or value != int(value)):
+        raise ValueError(f"Expected a nonnegative integer for {field}")
+    return int(value)
+
+
+def _mapped_ids(values):
+    concepts = set()
+    for value in values:
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            continue
+        concept = _integer_id(value, "conceptId")
+        if concept:
+            concepts.add(concept)
+    return concepts
+
+
+def _query_concepts(connection, analysis_ids):
+    query = "SELECT DISTINCT conceptId FROM covariateRef WHERE conceptId IS NOT NULL"
+    groups = [None] if analysis_ids is None else (tuple(batched(analysis_ids, 500)) or [()])
+    concepts = set()
+    for group in groups:
+        sql = query
+        if group is not None:
+            placeholders = ",".join("?" for _ in group) or "NULL"
+            sql += f" AND analysisId IN ({placeholders})"
+        cursor = connection.execute(sql, group or ())
+        try:
+            while rows := cursor.fetchmany(4096):
+                concepts.update(_mapped_ids(row[0] for row in rows))
+        finally:
+            if isinstance(cursor, sqlite3.Cursor):
+                cursor.close()
+    return concepts
+
+
+def _engine(path):
+    with path.open("rb") as source:
+        signature = source.read(16)
+    if signature.startswith(b"SQLite format 3\0"):
+        return "sqlite"
+    if signature[8:12] == b"DUCK":
+        return "duckdb"
+    return None
+
+
+def _read_database(path, engine, analysis_ids):
+    if engine == "sqlite":
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    elif engine == "duckdb":
+        connection = duckdb.connect(str(path), read_only=True)
+    else:
+        raise ValueError("Expected an Andromeda SQLite or DuckDB database")
+    with closing(connection):
+        return _query_concepts(connection, analysis_ids)
+
+
+def _covariates_path(source):
+    path = Path(source)
+    return path / "covariates" if path.is_dir() else path
+
+
+def _file_concepts(source, analysis_ids):
+    path = _covariates_path(source)
+    engine = _engine(path)
+    if engine:
+        return _read_database(path, engine, analysis_ids)
+    if not is_zipfile(path):
+        raise ValueError("Supply a saved PLP folder, Andromeda covariates archive or extracted database")
+    with ZipFile(path) as archive:
+        databases = [entry for entry in archive.infolist() if not entry.is_dir()
+                     and Path(entry.filename).suffix.lower() in {".sqlite", ".duckdb"}]
+        if len(databases) != 1:
+            raise ValueError("Expected exactly one SQLite or DuckDB database in the Andromeda archive")
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "covariates"
+            with archive.open(databases[0]) as member, database.open("wb") as target:
+                shutil.copyfileobj(member, target, length=1024 * 1024)
+            return _read_database(database, _engine(database), analysis_ids)
+
+
+def _table_concepts(table, analysis_ids):
+    if isinstance(table, Mapping) and "covariateData" in table:
+        table = table["covariateData"]["covariateRef"]
+    if not isinstance(table, pl.LazyFrame):
+        table = pl.DataFrame(table).lazy()
+    schema = table.collect_schema()
+    if "conceptId" not in schema:
+        raise ValueError("covariateRef requires conceptId")
+    if analysis_ids is not None:
+        if "analysisId" not in schema:
+            raise ValueError("analysisId is required for filtering")
+        analysis = pl.col("analysisId")
+        if not schema["analysisId"].is_numeric():
+            analysis = analysis.cast(pl.String)
+            analysis_ids = [str(i) for i in analysis_ids]
+        table = table.filter(analysis.is_in(analysis_ids))
+    return _mapped_ids(table.select(pl.col("conceptId").drop_nulls().unique()).collect().to_series())
+
+
+def _sources(data):
+    if isinstance(data, (str, PathLike, Mapping, pl.DataFrame, pl.LazyFrame,
+                         sqlite3.Connection, duckdb.DuckDBPyConnection)) or hasattr(data, "__dataframe__"):
+        return [data]
+    return list(data)
+
+
+def extract_plp_concepts(data, analysis_ids=None, root_concept_id=None, *, allow_partial=False):
+    """Return sorted mapped concepts from one or more covariate dictionaries."""
+    if analysis_ids is not None:
+        if isinstance(analysis_ids, (Real, Decimal, str)):
+            analysis_ids = [analysis_ids]
+        analysis_ids = tuple(sorted({_integer_id(i, "analysisId") for i in analysis_ids}))
+    if root_concept_id is not None:
+        root_concept_id = _integer_id(root_concept_id, "root concept ID")
+        if not root_concept_id:
+            raise ValueError("Expected a positive root concept ID")
+    concepts = set()
+    for source in _sources(data):
+        location = "Python dictionary"
+        try:
+            if isinstance(source, (str, PathLike)):
+                location = str(source)
+                concepts.update(_file_concepts(source, analysis_ids))
+            elif isinstance(source, (sqlite3.Connection, duckdb.DuckDBPyConnection)):
+                concepts.update(_query_concepts(source, analysis_ids))
+            else:
+                concepts.update(_table_concepts(source, analysis_ids))
+        except (OSError, ValueError, TypeError, KeyError, BadZipFile, sqlite3.Error, duckdb.Error,
+                pl.exceptions.PolarsError) as error:
+            if not allow_partial:
+                raise ValueError(f"Could not read PLP covariateRef from {location}: {error}") from error
+            warnings.warn(f"Skipping PLP dictionary {location}: {error}", RuntimeWarning, stacklevel=2)
+    if not concepts:
+        raise ValueError("PLP inputs contain no mapped concept IDs for the requested analyses")
+    if root_concept_id is not None:
+        concepts.add(root_concept_id)
+    return sorted(concepts)
+
+
+def write_plp_concepts(data, file, analysis_ids=None, root_concept_id=None, *, allow_partial=False):
+    """Write the one-column conceptId CSV and return the same sorted IDs."""
+    sources = _sources(data)
+    destination = Path(file)
+    if any(isinstance(s, (str, PathLike)) and _covariates_path(s).resolve() == destination.resolve()
+           for s in sources):
+        raise ValueError("Output must differ from the PLP input")
+    concepts = extract_plp_concepts(sources, analysis_ids, root_concept_id, allow_partial=allow_partial)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=destination.parent, delete=False)
+    pending = Path(temporary.name)
+    try:
+        with temporary:
+            writer = csv.writer(temporary, lineterminator="\n")
+            writer.writerow(["conceptId"])
+            writer.writerows((concept,) for concept in concepts)
+        pending.replace(destination)
+    finally:
+        pending.unlink(missing_ok=True)
+    return concepts
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sources", nargs="+", help="Saved PLP folder, Andromeda archive or database")
+    parser.add_argument("--output", required=True, type=Path, help="Destination conceptId CSV")
+    parser.add_argument("--analysis-ids", nargs="+", type=int, help="Keep these FeatureExtraction analysis IDs")
+    parser.add_argument("--root-concept-id", type=int, help="Include this root after extracting mapped concepts")
+    parser.add_argument("--allow-partial", action="store_true", help="Warn and skip unreadable dictionaries")
+    args = parser.parse_args()
+    try:
+        ids = write_plp_concepts(args.sources, args.output, args.analysis_ids, args.root_concept_id,
+                                 allow_partial=args.allow_partial)
+    except (ValueError, OSError) as error:
+        parser.exit(1, f"{error}\n")
+    print(f"Wrote {len(ids)} mapped concepts to {args.output}")
+
+
+if __name__ == "__main__":
+    main()

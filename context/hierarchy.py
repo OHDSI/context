@@ -103,7 +103,11 @@ def table_taxonomy(edges, nodes=None, *, id_type="string", seeds=None, root=None
         if "label" in table.columns:
             labels = {key: label for key, label in zip(identifiers, table["label"]) if label is not None}
     valid = pl.concat(node_ids).unique().sort().to_numpy()
-    requested = _ids(_table(seeds), ["id"], id_type)["id"].to_numpy() if seeds is not None else None
+    requested = None
+    if seeds is not None:
+        seed_table = _table(seeds)
+        column = "conceptId" if "conceptId" in seed_table.columns and "id" not in seed_table.columns else "id"
+        requested = _ids(seed_table, [column], id_type)[column].to_numpy()
     if root is not None:
         root = integer_id(root) if id_type == "integer" else str(root)
     selected, retained, summary = select_taxonomy(valid, pairs["parent"].to_numpy(), pairs["child"].to_numpy(),

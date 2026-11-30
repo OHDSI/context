@@ -126,7 +126,22 @@ uv run --frozen python -m context.controls --source output/taxonomy/node2vec/euc
 
 - **OMOP ancestry.** To use a closure export, supply `--hierarchy_file_path vocabulary/CONCEPT_ANCESTOR.csv`. The builder retains one-step links, including links with a longer alternative path. This table provides ancestry without a relationship type.
 - **Existing graphs.** Use `--graph_file path/to/graph.pkl` and `--graph_id ancestral` (or `full`). A newly built experiment-local cache records content hashes of graph inputs, root, selection and scope. Changes require a fresh experiment ID. To reuse an older graph without its source vocabulary, pass it explicitly through `--graph_file`. Only open trusted graph pickles.
-- **PLP seeds.** In R, source `R/extractPlpConcepts.R` and call `writePlpConcepts(plpData, "concept_ids.csv", analysisIds = ...)`. Omit `analysisIds` to use all mapped concepts. The helper reads the covariate dictionary and supports a lazy table via dplyr. Python callers can use `Graph.get_concept_set(plp_directories, output_folder)` for zipped SQLite or DuckDB dictionaries or pass an extracted database file directly. Direct database input avoids decompressing a large covariate archive. Both paths extract underlying `conceptId` values.
+- **PLP seeds.** Python reads the covariate dictionary from a folder created by OHDSI's `savePlpData`, its `covariates` archive, or an extracted database. It detects legacy SQLite and current DuckDB storage automatically. It queries only `covariateRef`. The PLP cohort, outcomes and R metadata files can stay unopened. A PLP object held only in an R session must first be saved by its owner. [OHDSI save format](https://ohdsi.github.io/PatientLevelPrediction/reference/savePlpData.html)
+
+To create the seed CSV, pass one or more saved PLP inputs. Omit `--analysis-ids` for all mapped concepts. Add `--root-concept-id` to include an explicit anchor. The output contains sorted, unique positive `conceptId` values. A zipped database needs temporary disk space for its uncompressed size. An already extracted database can be queried in place for repeated filters.
+
+```sh
+python -m context.plp path/to/savedPlpData --analysis-ids 102 --output concept_ids.csv
+```
+
+```python
+from context.plp import extract_plp_concepts, write_plp_concepts
+
+concepts = extract_plp_concepts("path/to/savedPlpData", analysis_ids=[102])
+write_plp_concepts("path/to/savedPlpData", "concept_ids.csv", analysis_ids=[102])
+```
+
+The functions also accept a Polars DataFrame or LazyFrame, a Python PLP mapping containing `covariateData["covariateRef"]`, and an open Python SQLite or DuckDB connection. `Graph.get_concept_set(inputs, output_folder, analysis_ids=[102])` writes `concept_ids.csv` in the specified folder. Both OMOP input and generic parent–child tables accept this CSV directly as their seed file. Use `--id-type integer` for generic tables with OMOP identifiers.
 
 For an OMOP SNOMED installation, this example explicitly requests the Clinical finding subtree. Omitting the root and seed file fits the entire selected vocabulary.
 
@@ -162,7 +177,7 @@ model = load_model(next((folder / "models").glob(f"epoch_{epoch}-*.pt")))
 
 `embedding.pt` contains row-aligned concept IDs, coordinates, geometry, effective curvature (null for Euclidean), anchor row, dimension and selected epoch. `vec.tsv` and `labels.tsv` retain the projector format. Labels fall back to identifiers when a concept name is unavailable. `training.json` records graph SHA-256, configuration, sampler counts and completed training losses. `models/` retains the strongest checkpoints by training loss, `eval_models/` holds checkpoints from evaluation epochs, and `eval_metrics.csv` records their reconstruction scores. New checkpoints load with `weights_only=True`. Each geometry publishes its completed artifacts separately. The recovery procedure below continues an interrupted fit.
 
-The Python entry point remains `context.train.train(Args(...))` and returns evaluation records. The examples include a parameter grid over a shared graph and a plot of mean rank and loss for each geometry. From the source tree, run the software checks with `uv run --frozen python -m pytest` and `Rscript --vanilla tests/test_plp_concepts.R`.
+The Python entry point remains `context.train.train(Args(...))` and returns evaluation records. The examples include a parameter grid over a shared graph and a plot of mean rank and loss for each geometry. From the source tree, run the software checks with `uv run --frozen --all-extras python -m pytest`. Tests read synthetic archives written by both generations of OHDSI Andromeda.
 
 ## Working with large taxonomies
 
