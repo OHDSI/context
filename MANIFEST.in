@@ -1,0 +1,4 @@
+include uv.lock
+recursive-include examples *.py
+recursive-include tests *.py
+include tests/fixtures/andromeda/*.zip tests/fixtures/andromeda/README.md
