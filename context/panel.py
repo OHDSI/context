@@ -24,7 +24,8 @@ def _read_template(template):
     shared = spec["shared"]
     managed = {"experiment_id", "output_directory", "graph_file", "resume", "refit_from",
                "concept_id_file", "concept_map", "relationship_file_path", "hierarchy_file_path",
-               "taxonomy_scope", "snomed_concepts"}
+               "taxonomy_scope", "snomed_concepts", "edges", "nodes", "id_type", "vocabulary_id",
+               "concept_policy", "relationship_id", "relationship_direction"}
     used = {"panel.json", "panel.identity", "taxonomy.pkl"}
     options = {}
     comparison = None
@@ -72,7 +73,7 @@ def _write_text(path, value):
     temporary.replace(path)
 
 
-def _permutation(source, output, graph, arm, geometry, source_sha, control):
+def _permutation(source, output, graph, arm, geometry, source_sha, control, write_tsv):
     matching, seed = control["matching"], control["seed"]
     directory = source.parent / f"permutation-{matching}-{seed}"
     payload = directory / "embedding.pt"
@@ -82,18 +83,29 @@ def _permutation(source, output, graph, arm, geometry, source_sha, control):
         if tuple(metadata[key] for key in ("source_sha256", "seed", "matching", "permutation_sha256")) != expected:
             raise ValueError(f"Existing permutation differs from the requested source or settings: {directory}")
     else:
-        metadata = permute_embedding(source, directory, matching=matching, seed=seed, graph_file=graph)
+        metadata = permute_embedding(source, directory, matching=matching, seed=seed, graph_file=graph, write_tsv=write_tsv)
     return {"arm": arm, "geometry": geometry, "matching": matching, "seed": seed,
             "rows_with_changed_vector": metadata["rows_with_changed_vector"],
             "path": str(payload.relative_to(output)), "sha256": file_sha(payload)}
 
 
-def prepare(template, graph, output, *, vocabulary=None, concept_ids=None, taxonomy_scope=None, snomed_concepts=None):
+def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, id_type="string", root=None,
+            vocabulary=None, vocabulary_id=None, concept_policy=None, relationship_id="Is a",
+            relationship_direction="child_to_parent", concept_ids=None, taxonomy_scope=None, snomed_concepts=None):
     spec, arms, template_sha = _read_template(template)
-    if (graph is None) == (vocabulary is None):
-        raise ValueError("Supply either a trusted graph or an OMOP vocabulary directory")
-    if graph is not None and any(item is not None for item in (concept_ids, taxonomy_scope, snomed_concepts)):
-        raise ValueError("Vocabulary extraction settings require a vocabulary directory")
+    if output is None:
+        raise ValueError("Specify the output directory for the panel")
+    if sum(value is not None for value in (graph, edges, vocabulary)) != 1:
+        raise ValueError("Supply one input: an edge table, a saved graph or an OMOP vocabulary")
+    if edges is None and (nodes is not None or id_type != "string"):
+        raise ValueError("Node tables and id_type require an edge table")
+    if vocabulary is None and (any(x is not None for x in (vocabulary_id, concept_policy, snomed_concepts))
+                               or relationship_id != "Is a" or relationship_direction != "child_to_parent"):
+        raise ValueError("OMOP settings require a vocabulary directory")
+    if graph is not None and (concept_ids is not None or taxonomy_scope is not None):
+        raise ValueError("A saved graph already supplies the selected taxonomy")
+    if root is not None:
+        arms = {name: replace(args, root_node_label=root) for name, args in arms.items()}
     if any(opts.training_method in ("deepwalk", "node2vec") for opts in arms.values()):
         try:
             version("gensim")
@@ -108,26 +120,35 @@ def prepare(template, graph, output, *, vocabulary=None, concept_ids=None, taxon
         inputs = None
         extraction = None
         policy = {}
-        if vocabulary is not None:
-            scope = taxonomy_scope or ("subtree" if concept_ids is None else "seeds")
+        concept_map = None
+        if graph is None:
+            first = next(iter(arms.values()))
+            scope = taxonomy_scope or ("seeds" if concept_ids is not None else
+                                       ("subtree" if vocabulary is not None and first.root_node_label is not None else "all"))
             if (scope == "seeds") != (concept_ids is not None):
-                raise ValueError("The seeds scope requires a concept ID file. Other scopes take no seed file.")
+                raise ValueError("The seeds scope requires a seed table. Other scopes take no seed table.")
             if scope not in ("all", "subtree", "seeds"):
                 raise ValueError("Unknown taxonomy scope")
-            policy = {"taxonomy_scope": scope, "snomed_concepts": snomed_concepts or "standard"}
-            vocabulary = Path(vocabulary)
-            options = replace(next(iter(arms.values())), **policy,
-                              concept_map=str(vocabulary / "CONCEPT.csv"),
-                              relationship_file_path=str(vocabulary / "CONCEPT_RELATIONSHIP.csv"),
-                              concept_id_file=str(concept_ids) if concept_ids is not None else Args.concept_id_file)
+            policy = {"taxonomy_scope": scope}
+            if vocabulary is None:
+                raw = {"edges": str(edges), "nodes": str(nodes) if nodes is not None else None, "id_type": id_type}
+            else:
+                vocabulary = Path(vocabulary)
+                concept_map = str(vocabulary / "CONCEPT.csv")
+                raw = {"concept_map": concept_map, "relationship_file_path": str(vocabulary / "CONCEPT_RELATIONSHIP.csv")}
+                policy.update(vocabulary_id=vocabulary_id, concept_policy=concept_policy, relationship_id=relationship_id,
+                              relationship_direction=relationship_direction, snomed_concepts=snomed_concepts)
+            options = replace(first, **raw, **policy, concept_id_file=str(concept_ids) if concept_ids is not None else None)
             graph = output / "taxonomy.pkl"
             cached_graph = graph_for_run(options, graph)
             extraction, inputs = cached_graph.extraction, cached_graph.source_inputs
             del cached_graph
         graph = Path(graph)
         identity = {"template_sha256": template_sha, "graph_sha256": file_sha(graph), "package_version": version("context")}
+        if root is not None:
+            identity["root_node_label"] = root
         if inputs is not None:
-            identity["vocabulary_inputs"] = inputs
+            identity["vocabulary_inputs" if vocabulary is not None else "table_inputs"] = inputs
         signature = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         if key.exists() and key.read_text() != signature:
             raise ValueError("This directory belongs to a different panel, graph or package version")
@@ -137,7 +158,8 @@ def prepare(template, graph, output, *, vocabulary=None, concept_ids=None, taxon
             result["taxonomy"] = extraction
         split = None
         for name, args in arms.items():
-            opts = replace(args, graph_file=str(graph), output_directory=str(output), experiment_id=name, resume=True, **policy)
+            opts = replace(args, graph_file=str(graph), output_directory=str(output), experiment_id=name, resume=True,
+                           concept_map=concept_map if args.write_tsv else None, **policy)
             train(opts)
             geometries = ("euclidean", "hyperbolic") if opts.geometry == "both" else (opts.geometry,)
             for geometry in geometries:
@@ -156,7 +178,7 @@ def prepare(template, graph, output, *, vocabulary=None, concept_ids=None, taxon
                          "path": str(source.relative_to(output)), "sha256": source_sha})
                 for control in spec.get("permutations", []):
                     if control["arm"] == name:
-                        result["controls"].append(_permutation(source, output, graph, name, geometry, source_sha, control))
+                        result["controls"].append(_permutation(source, output, graph, name, geometry, source_sha, control, opts.write_tsv))
         _write_text(output / "panel.json", json.dumps(result, indent=2) + "\n")
         return result
 
@@ -165,9 +187,17 @@ def main():
     parser = argparse.ArgumentParser(description="Prepare matched concept embeddings from one taxonomy.")
     parser.add_argument("--template", type=Path, help="Panel JSON. Defaults to the bundled twelve-method template.")
     inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--edges", type=Path, help="Parent-child CSV or TSV")
     inputs.add_argument("--graph", type=Path, help="Trusted context graph pickle")
     inputs.add_argument("--vocabulary", type=Path, help="Directory containing CONCEPT.csv and CONCEPT_RELATIONSHIP.csv")
-    parser.add_argument("--concept-ids", type=Path, help="CSV with a conceptId column for seed-to-root extraction")
+    parser.add_argument("--nodes", type=Path, help="Optional id and label table, including isolated nodes")
+    parser.add_argument("--id-type", choices=("string", "integer"), default="string")
+    parser.add_argument("--root", help="Optional root ID for all panel arms")
+    parser.add_argument("--seeds", "--concept-ids", dest="concept_ids", type=Path, help="Seed table with id (edge tables) or conceptId (OMOP)")
+    parser.add_argument("--vocabulary-id", help="OMOP vocabulary to select")
+    parser.add_argument("--concept-policy", choices=("active", "standard"))
+    parser.add_argument("--relationship-id", default="Is a")
+    parser.add_argument("--relationship-direction", choices=("child_to_parent", "parent_to_child"), default="child_to_parent")
     parser.add_argument("--taxonomy-scope", choices=("all", "subtree", "seeds"))
     parser.add_argument("--snomed-concepts", choices=("active", "standard"))
     parser.add_argument("--output", type=Path)
@@ -175,11 +205,12 @@ def main():
     args = parser.parse_args()
     if args.dry_run:
         print(json.dumps(plan(args.template), indent=2))
-    elif args.output is None or (args.graph is None and args.vocabulary is None):
-        parser.error("Provide --output and either --graph or --vocabulary")
+    elif args.output is None or all(value is None for value in (args.graph, args.edges, args.vocabulary)):
+        parser.error("Provide --output and one of --edges, --graph or --vocabulary")
     else:
-        prepare(args.template, args.graph, args.output, vocabulary=args.vocabulary, concept_ids=args.concept_ids,
-                taxonomy_scope=args.taxonomy_scope, snomed_concepts=args.snomed_concepts)
+        options = vars(args).copy()
+        options.pop("dry_run")
+        prepare(**options)
 
 
 if __name__ == "__main__":

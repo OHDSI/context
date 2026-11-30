@@ -1,6 +1,6 @@
 # OHDSI/context
 
-Train concept embeddings from a clinical taxonomy in Euclidean space or a Poincaré ball. Select one of twelve methods with `--training_method`. Sampled neighbor ranking and landmark fitting each support both geometries, giving fourteen method and geometry combinations in total. The default is sampled neighbor ranking in the Poincaré ball.
+Train node embeddings from a parent–child taxonomy in Euclidean space or a Poincaré ball. Select one of twelve methods with `--training_method`. Sampled neighbor ranking and landmark fitting each support both geometries, giving fourteen method and geometry combinations in total. The default is sampled neighbor ranking in the Poincaré ball.
 
 For ten methods, `context` implements the algorithm using NumPy, SciPy, rustworkx or PyTorch, with HyPLL for sampled Poincaré training. For DeepWalk and node2vec, `context` generates the graph walks and Gensim’s `Word2Vec` trains the embeddings. Install the optional `walks` extra with `uv sync --frozen --extra walks` to enable these two methods.
 
@@ -8,31 +8,40 @@ For ten methods, `context` implements the algorithm using NumPy, SciPy, rustwork
 
 ## Compare embedding methods on the same taxonomy
 
-The bundled template runs twelve methods on the same graph and adds four shuffled controls. Use Python 3.12 and the locked environment from this checkout. Export the template to review the dimensions, training budgets and graph holdout before starting.
+Supply a CSV or TSV of direct parent–child links. For example, save the following as `edges.csv`.
+
+```csv
+parent,child
+books,fiction
+books,history
+fiction,historical-fiction
+history,historical-fiction
+```
+
+Run all twelve methods and four shuffled controls using Python 3.12 and the locked environment.
 
 ```sh
 uv sync --frozen --extra walks
-uv run --frozen --extra walks python -m context.panel --dry-run > settings.json
-uv run --frozen --extra walks python -m context.panel --template settings.json \
-  --vocabulary /path/to/omop-vocabulary --concept-ids concept_ids.csv \
-  --snomed-concepts active --output output/taxonomy-panel
+uv run --frozen --extra walks python -m context.panel --edges edges.csv --output output/taxonomy-panel
 ```
 
-The seed file has one `conceptId` column. The command keeps intermediate concepts on every path from the selected codes to the root. To include the entire active SNOMED forest, replace `--concept-ids concept_ids.csv` with `--taxonomy-scope all` and retain `--snomed-concepts active`. To reuse a trusted graph, supply `--graph graph.pkl` in place of the vocabulary and extraction options.
+Both the single fitter and the panel accept this input. IDs are text by default, so `001` and `1` remain distinct. Set `--id-type integer` for integer tensor IDs. An optional `--nodes nodes.csv` table with an `id` column and optional `label` includes isolated nodes and supplies display names for TSV export. A taxonomy can have multiple roots and nodes with multiple parents. Direct links must form an acyclic graph.
 
-The output `panel.json` records the settings, graph and split hashes, and the path and checksum for each ID-keyed embedding. Repeating the command reuses verified fits and shuffles and continues eligible saved epochs. Use a new output directory for a changed graph, template or package version. The supplied degree-preserving holdout requires redundant parent links. For a tree, choose a random edge split or set `validation_fraction` to zero and `retrieval_direction` to `observed` for all-edge fitting.
+By default the panel fits all edges, uses undirected neighbors for sampled ranking and leaves the origin unconstrained. Directional methods still use the supplied parent–child orientation. Use `--root books` to anchor a named node. Add `--taxonomy-scope subtree` to select its descendants. With `--seeds seeds.csv` (column `id`), all ancestors of each covered seed are included. Supplying a root with seeds restricts paths to that root. A saved graph can also be opened with `--graph graph.pkl`.
+
+The output `panel.json` records input hashes, settings and the path and checksum of each embedding. Repeating the command reuses completed fits and controls and continues eligible checkpoints. The sampled method requires at least one observed edge with an eligible negative. Individual methods can be run on smaller graphs where their objectives are defined.
+
+To customize the comparison, run `python -m context.panel --dry-run > settings.json` and edit the template. A positive `validation_fraction` reserves edges for validation and test. A strict tree has no redundant parent edges for a degree-preserving split. Use the default all-edge fit or choose an explicit random split when testing prediction of missing tree edges.
 
 For custom panels, every scored arm must use the same retrieval direction and query limit. Sampled queries also require the same `query_seed`. Set `eval_queries` to zero to score every eligible concept.
 
 ## Train both geometries on one graph
 
-From a checkout with Python 3.12 and uv, run the following commands with your vocabulary and concept seed files.
+Fit the two geometries to the same edges and anchor the example's `books` node.
 
 ```sh
-uv sync --frozen
-uv run python -m context --geometry both --concept_id_file concept_ids.csv \
-  --concept_map vocabulary/CONCEPT.csv --relationship_file_path vocabulary/CONCEPT_RELATIONSHIP.csv \
-  --root_node_label 441840 --output_directory output --experiment_id taxonomy \
+uv run --frozen python -m context --geometry both --edges edges.csv \
+  --root books --output_directory output --experiment_id taxonomy \
   --embedding_dim 16 --optimizer adam --learning_rate 0.01 --seed 7
 ```
 
@@ -49,7 +58,7 @@ With the default sampled trainer, `both` builds or loads one graph, resolves lab
 
 ### Euclidean root placement
 
-The graph root selects which SNOMED descendants belong in the taxonomy. Use `--euclidean_root trainable` to fit its Euclidean vector along with the other concept vectors. Both policies start the root at zero. On PyTorch 2.5.1 the Apple MPS backend needs an explicit gradient mask to keep a fixed root there. The Poincaré fit in `--geometry both` keeps its named root anchored. Trainable-root Euclidean outputs go in `euclidean/trainable-root/`, so both Euclidean fits can share an experiment and graph.
+A named root anchors the coordinates. The subtree and seed extraction options also use it to select descendants. Use `--euclidean_root trainable` to fit its Euclidean vector along with the other concept vectors. Both policies start the root at zero. On PyTorch 2.5.1 the Apple MPS backend needs an explicit gradient mask to keep a fixed root there. The Poincaré fit in `--geometry both` keeps its named root anchored. Trainable-root Euclidean outputs go in `euclidean/trainable-root/`, so both Euclidean fits can share an experiment and graph.
 
 For a Euclidean artifact with a named root, `vectors - vectors[artifact["graph_root_index"]]` places it at the origin after training and preserves all L2 distances up to rounding. `graph_root_index` identifies the named node. The existing `root_index` field identifies a frozen row and is null for a trainable root. Apply a chosen coordinate convention consistently when training and using a downstream model that consumes raw vectors. Parent–child direction is available from the graph.
 
@@ -59,7 +68,7 @@ Use this option when you want the coordinates to reflect how many taxonomy steps
 
 ```sh
 uv run --frozen python -m context --graph_file graph.pkl --graph_id ancestral \
-  --root_node_label 441840 --training_method landmark --geometry both \
+  --training_method landmark --geometry both \
   --embedding_dim 16 --landmarks 64 --device cpu --seed 41 \
   --output_directory output --experiment_id taxonomy --eval_interval 0
 ```
@@ -93,7 +102,7 @@ For HOPE, each endpoint role receives half the requested width, rounded down. Fo
 ```sh
 uv sync --frozen --extra walks
 uv run --frozen --extra walks python -m context --graph_file graph.pkl --geometry euclidean \
-  --training_method node2vec --root_node_label 441840 --walks_per_node 4 --walk_length 24 \
+  --training_method node2vec --walks_per_node 4 --walk_length 24 \
   --walk_window 5 --walk_epochs 5 --return_p 1 --inout_q 0.5 --threads 1 --experiment_id taxonomy
 ```
 
@@ -110,21 +119,24 @@ uv run --frozen python -m context.controls --source output/taxonomy/node2vec/euc
 
 [Laplacian Eigenmaps](https://papers.nips.cc/paper_files/paper/2001/hash/f106b7f99d2cb30c3db1c3cc0fde9ccb-Abstract.html) · [Randomized SVD](https://arxiv.org/abs/0909.4061) · [FastRP](https://arxiv.org/abs/1908.11512) · [HOPE](https://www.kdd.org/kdd2016/papers/files/rfp0184-ouA.pdf) · [DeepWalk](https://arxiv.org/abs/1403.6652) · [node2vec](https://arxiv.org/abs/1607.00653).
 
-## Check a supplied SNOMED vocabulary
-
-The optional integration test reads the two OMOP vocabulary tables, checks every active concept and direct `Is a` edge against an independent SQL query, and verifies the concept IDs and coordinates exported by each method. Use a private temporary directory for the graph and weights. The short settings exercise package behavior.
-
-```sh
-CONTEXT_SNOMED_VOCABULARY=/path/to/authorized/vocabulary \
-  uv run --frozen --extra walks pytest -q tests/test_snomed_vocabulary.py
-```
-
 ## Graph inputs
 
-- **SNOMED Is a.** Supply the tab-delimited OMOP `CONCEPT` and `CONCEPT_RELATIONSHIP` files and a CSV with one `conceptId` column. Active, standard SNOMED endpoints and active child-to-parent `Is a` rows define the taxonomy. The graph stores parent-to-child edges and retains intermediate nodes and multiple paths from covered seeds to the chosen root. In the saved graph, `Graph.load(path).extraction` records coverage and exclusions. The default root is OMOP concept 441840, Clinical finding.
+- **Parent–child tables.** Use `--edges` and optionally `--nodes`, or call `Graph.from_edge_table(edges, nodes)` from Python. CSV files use commas. TSV and TAB files use tabs. Edge direction is parent to child.
+- **OMOP relationships.** Select the vocabulary with `--vocabulary-id`, the hierarchical link with `--relationship-id`, and its stored orientation with `--relationship-direction child_to_parent` or `parent_to_child`. The adapter keeps active relationships and active concepts, including classification nodes. Use `--concept-policy standard` to select standard concepts only. Without a vocabulary ID, the adapter can identify the vocabulary from a supplied root or a single-vocabulary file. An ambiguous export requires an explicit choice. OMOP seed tables have a `conceptId` column.
+
 - **OMOP ancestry.** To use a closure export, supply `--hierarchy_file_path vocabulary/CONCEPT_ANCESTOR.csv`. The builder retains one-step links, including links with a longer alternative path. This table provides ancestry without a relationship type.
 - **Existing graphs.** Use `--graph_file path/to/graph.pkl` and `--graph_id ancestral` (or `full`). A newly built experiment-local cache records content hashes of graph inputs, root, selection and scope. Changes require a fresh experiment ID. To reuse an older graph without its source vocabulary, pass it explicitly through `--graph_file`. Only open trusted graph pickles.
 - **PLP seeds.** In R, source `R/extractPlpConcepts.R` and call `writePlpConcepts(plpData, "concept_ids.csv", analysisIds = ...)`. Omit `analysisIds` to use all mapped concepts. The helper reads the covariate dictionary and supports a lazy table via dplyr. Python callers can use `Graph.get_concept_set(plp_directories, output_folder)` for zipped SQLite or DuckDB dictionaries or pass an extracted database file directly. Direct database input avoids decompressing a large covariate archive. Both paths extract underlying `conceptId` values.
+
+For an OMOP SNOMED installation, this example explicitly requests the Clinical finding subtree. Omitting the root and seed file fits the entire selected vocabulary.
+
+```sh
+uv run --frozen --extra walks python -m context.panel --vocabulary /path/to/vocabulary \
+  --vocabulary-id SNOMED --relationship-id "Is a" --concept-policy active \
+  --root 441840 --concept-ids concept_ids.csv --output output/clinical-findings
+```
+
+The former `--snomed-concepts` option selects this vocabulary and its concept policy. To reproduce an earlier run, supply its saved template, root and holdout settings. PLP seed extractors now add a root only when requested. An optional real-vocabulary test compares active SNOMED IDs and links against independent SQL and exercises each method. Set `CONTEXT_SNOMED_VOCABULARY` to the licensed directory to run `pytest tests/test_snomed_vocabulary.py`.
 
 ## Training and graph reconstruction
 
@@ -154,7 +166,7 @@ The Python entry point remains `context.train.train(Args(...))` and returns eval
 
 ## Working with large taxonomies
 
-Choose the graph population explicitly. With typed OMOP inputs, `--taxonomy_scope seeds` retains every path from a covered concept to the nominated root, including multiple parents. `--taxonomy_scope subtree` includes all descendants of that root. `--taxonomy_scope all` includes every active standard SNOMED concept in the supplied release, including disconnected branches and isolates. Use `--snomed_concepts active` to include active nonstandard structural concepts and their links as well. These two choices are independent. Removing an intermediate structural node can disconnect otherwise related standard concepts. The latter two graph scopes need no concept seed file. For the study the named anchor is Clinical finding (OMOP 441840). In a complete vocabulary graph that node can anchor the coordinates even though other branches have different roots. Isolates have no observed positive edge. Their vectors can receive negative updates and have no positive hierarchy evidence.
+Choose the graph population explicitly. With `--taxonomy_scope seeds`, the graph keeps every available ancestral path for the covered seeds. A supplied root restricts the paths to its descendants. `subtree` includes all descendants of a given root. `all` includes the eligible forest and any isolated nodes. In an OMOP vocabulary, filtering out intermediate classification concepts can disconnect otherwise related codes. Isolates have no observed positive edge and can receive negative updates in sampled training.
 
 Graph construction uses compressed sparse rows and native directed traversal. Node labels, their row order, edges and edge payloads round-trip in a versioned compact cache. The reader also accepts earlier context graph pickles. `Graph.selective_subgraph(concept_ids)` supports a small panel of retained concepts. An edge labelled `ancestor_path` connects two retained concepts through omitted intermediates. For direct-parent evaluation use the original typed edges.
 
@@ -187,9 +199,7 @@ uv run --frozen python -m context --refit_from results/selection/euclidean \
 
 Rerun the same fitting command with `--resume true`. Keep the output directory including its hidden `.context-fit-*` staging folders. The trainer atomically saves the embedding, optimizer and scheduler state, stopping history, edge-order generator and negative-sampler generator after the first epoch of each phase and every ten epochs by default. `--checkpoint_interval 1` saves every completed epoch. Work since the last durable recovery point is replayed. Each completed geometry can be reused after artifact verification. Use the same package revision, device setting, PyTorch runtime and CPU thread count when continuing on another machine. Copy or explicitly point to the same graph and label source. CPU replay is tested for exact agreement in the pinned environment. Accelerator accumulation can differ at floating-point precision.
 
-`context.export.load_embedding(path)` checks the sidecar SHA-256, row alignment, geometry and finite coordinates. The two top-level tensors use OHDSI DeepPatientLevelPrediction's mapped concept IDs and float32 vectors. Use `CustomEmbeddings` for native Euclidean coordinates and `PoincareEmbeddings` with the exported effective curvature for ball coordinates. Each binary covariate is matched by concept ID. The PLP dictionary and the model's covariate columns can have a different order. For older two-tensor exports without metadata supply `geometry=` and, for Poincaré, the known effective `curvature=` to the reader. The optional `--euclidean_distance_scale` reproduces objectives using a positive multiplier on L2 distance. Coordinates retain their native units.
-
-Old research runs and study-specific clinical estimators retain their pinned implementations for exact historical replay. The training loss, candidate grouping and validation choices in this branch are recorded with its new fits.
+`context.export.load_embedding(path)` checks the sidecar SHA-256, row alignment, geometry and finite coordinates. The export contains the original string IDs or an integer ID tensor, alongside the coordinate tensor. For OHDSI DeepPatientLevelPrediction, use integer OMOP concept IDs. Use `CustomEmbeddings` for native Euclidean coordinates and `PoincareEmbeddings` with the exported effective curvature for ball coordinates. Each binary covariate is matched by concept ID. The PLP dictionary and the model's covariate columns can have a different order. For older two-tensor exports without metadata supply `geometry=` and, for Poincaré, the known effective `curvature=` to the reader. The optional `--euclidean_distance_scale` reproduces objectives using a positive multiplier on L2 distance. Coordinates retain their native units.
 
 ## Package overview
 
@@ -197,9 +207,9 @@ Old research runs and study-specific clinical estimators retain their pinned imp
 
 ```mermaid
 flowchart TD
-    accTitle: From a clinical taxonomy to concept embeddings
-    accDescr: An OMOP vocabulary or a saved graph supplies the concept IDs and edges. Sampled and landmark methods support Euclidean and Poincaré coordinates. The other methods produce Euclidean coordinates. All methods export one vector per retained concept ID.
-    source["OMOP vocabulary or saved graph"] --> edges["Concept IDs and training edges"]
+    accTitle: From a taxonomy to node embeddings
+    accDescr: A parent–child table, a saved graph or an OMOP vocabulary supplies node IDs and edges. Sampled and landmark methods support Euclidean and Poincaré coordinates. The other methods produce Euclidean coordinates. All methods export one vector per retained concept ID.
+    source["Parent–child table, saved graph<br/>or OMOP vocabulary"] --> edges["Concept IDs and training edges"]
     edges --> both["Sampled or landmark fit<br/>Euclidean or Poincaré"]
     edges --> euclidean["Ancestor, walk and other fits<br/>Euclidean"]
     both --> output["embedding.pt<br/>Concept IDs and coordinates"]

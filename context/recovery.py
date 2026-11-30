@@ -12,8 +12,10 @@ from context.export import atomic_save, file_sha
 
 def fit_identity(args, graph_digest, fixed_rates, selection_identity):
     locations = {"resume", "checkpoint_interval", "output_directory", "experiment_id", "graph_file", "concept_map",
-                 "relationship_file_path", "hierarchy_file_path", "concept_id_file"}
+                 "relationship_file_path", "hierarchy_file_path", "concept_id_file", "edges", "nodes"}
     settings = {name: value for name, value in vars(args).items() if name not in locations}
+    if settings["root_node_label"] is not None:
+        settings["root_node_label"] = str(settings["root_node_label"])
     implementation = hashlib.sha256()
     for path in sorted(Path(__file__).parent.glob("*.py")):
         implementation.update(path.name.encode())

@@ -1,5 +1,7 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal
+
+from simple_parsing import field
 
 
 @dataclass
@@ -7,9 +9,9 @@ class Args:
     output_directory: str = "output"
     experiment_id: str = "exp_default"
     directed: bool = False
-    hierarchy_file_path: str = "CONCEPT_ANCESTOR.csv"
-    concept_id_file: str = "concept_ids.csv"
-    model_file: str = "poincare_embeddings_snomed.pt"
+    hierarchy_file_path: str | None = None
+    concept_id_file: str | None = field(default=None, alias="--seeds")
+    model_file: str = "embedding-model.pt"
     save_top: int = 5
     epochs: int = 5000
     learning_rate: float = 0.003 * 2048
@@ -30,7 +32,10 @@ class Args:
     lr_reduce_factor: float = 0.1
     eval_interval: int = 500
     graph_id: str = field(default="ancestral", metadata={"help": "Subgraph name, or 'full' for the entire graph."})
-    root_node_label: int | None = 441840
+    root_node_label: str | int | None = field(default=None, alias="--root", help="Optional node ID to anchor. Text IDs keep leading zeros.")
+    edges: str | None = field(default=None, metadata={"help": "CSV or TSV with parent and child columns."})
+    nodes: str | None = field(default=None, metadata={"help": "Optional node table with id and optional label columns."})
+    id_type: Literal["string", "integer"] = field(default="string", alias="--id-type")
     graph_file: str | None = None
     concept_map: str | None = None
     relationship_file_path: str | None = None
@@ -39,12 +44,13 @@ class Args:
     euclidean_root: Literal["fixed", "trainable"] = field(
         default="fixed", metadata={"help": "Training policy for the Euclidean root selected by --root_node_label."}
     )
-    taxonomy_scope: Literal["seeds", "subtree", "all"] = field(
-        default="seeds", metadata={"help": "Seed-to-root paths, all root descendants, or the entire eligible SNOMED graph."}
-    )
-    snomed_concepts: Literal["standard", "active"] = field(
-        default="standard", metadata={"help": "Use standard concepts or include all active SNOMED concepts, including structural nodes."}
-    )
+    taxonomy_scope: str | None = field(default=None, alias="--taxonomy-scope", choices=("all", "subtree", "seeds"))
+    vocabulary_id: str | None = field(default=None, alias="--vocabulary-id")
+    relationship_id: str = field(default="Is a", alias="--relationship-id")
+    relationship_direction: Literal["child_to_parent", "parent_to_child"] = field(default="child_to_parent", alias="--relationship-direction")
+    concept_policy: str | None = field(default=None, alias="--concept-policy", choices=("standard", "active"))
+    snomed_concepts: str | None = field(
+        default=None, metadata={"help": "Legacy shortcut for the SNOMED OMOP vocabulary and concept policy."})
     eval_queries: int = field(default=256, metadata={"help": "Maximum fixed evaluation queries; zero ranks every eligible query."})
     query_seed: int = 2
     validation_fraction: float = field(default=0.0, metadata={"help": "Fraction each for validation and test edges; zero trains all edges."})

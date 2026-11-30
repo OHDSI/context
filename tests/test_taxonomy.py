@@ -26,6 +26,8 @@ def test_typed_diamond_keeps_all_paths_and_excludes_other_relations(tmp_path):
     graph = g.subgraph["ancestral"]
     assert {(graph[s], graph[t]) for s, t in graph.edge_list()} == {(1, 2), (1, 3), (1, 4), (2, 4), (3, 4)}
     assert g.extraction["covered"] == 1 and g.extraction["multiple_parent_nodes"] == 1
+    complete = Graph.from_snomed_taxonomy(concepts, relationships)
+    assert complete.extraction["root"] is None and set(complete.full_graph.nodes()) == set(range(1, 7))
     g.save(tmp_path / "graph.pkl")
     assert Graph.load(tmp_path / "graph.pkl").extraction == g.extraction
     with pytest.raises(ValueError, match="integer concept ID"):
@@ -46,7 +48,8 @@ def test_plp_dictionary_reads_mapped_ids_and_fails_on_missing_source(tmp_path, e
     conn.close()
     with ZipFile(tmp_path / "covariates", "w") as archive:
         archive.write(path, "nested/" + path.name)
-    assert Graph.get_concept_set([tmp_path]) == [42, 441840]
+    assert Graph.get_concept_set([tmp_path]) == [42]
+    assert Graph.get_concept_set([tmp_path], root_concept_id=123) == [42, 123]
     with pytest.raises(ValueError, match="PLP"):
         Graph.get_concept_set([tmp_path, tmp_path / "absent"])
     with pytest.warns(RuntimeWarning):

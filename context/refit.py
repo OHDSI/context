@@ -32,7 +32,7 @@ def refit_selected(selection_folder, args):
         raise ValueError("Refit requires a validation-selected run")
     saved = Args(**record["settings"])
     selected = replace(saved, output_directory=args.output_directory, experiment_id=args.experiment_id,
-                       graph_file=args.graph_file or saved.graph_file, device=args.device, resume=args.resume,
+                       graph_file=args.graph_file or saved.graph_file, edges=None, nodes=None, device=args.device, resume=args.resume,
                        concept_map=args.concept_map or saved.concept_map, refit_from=None)
     if args.graph_file is None and (not selected.graph_file or not Path(selected.graph_file).is_file()):
         relative = output_folder(saved, saved.geometry).relative_to(Path(saved.output_directory) / saved.experiment_id)

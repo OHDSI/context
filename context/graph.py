@@ -14,14 +14,12 @@ from tqdm import tqdm
 from pathlib import Path
 from zipfile import ZipFile
 
-from context.taxonomy import snomed_taxonomy
+from context.hierarchy import table_taxonomy
+from context.taxonomy import omop_taxonomy, snomed_taxonomy
 
 class Graph:
     def __init__(self, hierarchy, *, nodes=()):
-        """
-        :param hierarchy: full hierarchy edge list (e.g. SNOMED's
-        CONCEPT_ANCESTOR.csv)
-        """
+        """Construct a directed graph from parent, child and edge value columns."""
         self.full_graph = rx.PyDiGraph()
         self.subgraph = {}
 
@@ -158,6 +156,33 @@ class Graph:
         self.subgraph[name] = result
         return result
 
+    def select(self, name):
+        if name == "full" or (name == "ancestral" and name not in self.subgraph):
+            return self.full_graph
+        return self.subgraph[name]
+
+    @classmethod
+    def _from_taxonomy(cls, table, nodes, summary, name):
+        graph = cls(table.with_columns(pl.lit("subsumes").alias("relation")),
+                    nodes=nodes.tolist() if summary["isolated_nodes"] else ())
+        if name != "full":
+            graph.subgraph[name] = graph.full_graph.copy()
+        graph.extraction = summary
+        return graph
+
+    @classmethod
+    def from_edge_table(cls, edges, nodes=None, *, id_type="string", seeds=None, root=None, scope=None, name="ancestral"):
+        scope = scope or ("seeds" if seeds is not None else "all")
+        table, retained, summary, labels = table_taxonomy(edges, nodes, id_type=id_type, seeds=seeds, root=root, scope=scope)
+        graph = cls._from_taxonomy(table, retained, summary, name)
+        graph.display_labels = labels
+        return graph
+
+    @classmethod
+    def from_omop_taxonomy(cls, concepts, relationships, ids, root, scope, *, name="ancestral", **options):
+        table, retained, summary = omop_taxonomy(concepts, relationships, ids, root, scope, **options)
+        return cls._from_taxonomy(table, retained, summary, name)
+
     @classmethod
     def from_omop(cls, ancestor_file, concept_ids, name="ancestral"):
         edges = (pl.scan_csv(ancestor_file, separator="\t", quote_char=None)
@@ -170,19 +195,15 @@ class Graph:
         return graph
 
     @classmethod
-    def from_snomed_taxonomy(cls, concept_file, relationship_file, concept_ids=None, root=441840, name="ancestral", *,
+    def from_snomed_taxonomy(cls, concept_file, relationship_file, concept_ids=None, root=None, name="ancestral", *,
                              include_all=False, snomed_concepts="standard"):
         if include_all and concept_ids is not None:
             raise ValueError("Use concept seeds or request the entire SNOMED vocabulary")
-        table, nodes, summary = snomed_taxonomy(concept_file, relationship_file, concept_ids, root, include_all, snomed_concepts)
-        graph = cls(table.with_columns(pl.lit("subsumes").alias("relation")),
-                    nodes=nodes.tolist() if summary["isolated_nodes"] else ())
-        graph.subgraph[name] = graph.full_graph.copy()
-        graph.extraction = summary
-        return graph
+        table, retained, summary = snomed_taxonomy(concept_file, relationship_file, concept_ids, root, include_all, snomed_concepts)
+        return cls._from_taxonomy(table, retained, summary, name)
 
     @staticmethod
-    def get_concept_set(data_object_dirs, output_folder=None, allow_partial=False, root_concept_id=441840):
+    def get_concept_set(data_object_dirs, output_folder=None, allow_partial=False, root_concept_id=None):
         all_concept_ids = set()
         if isinstance(data_object_dirs, (str, Path)):
             data_object_dirs = [data_object_dirs]
@@ -314,6 +335,8 @@ class Graph:
             subgraphs[name] = None if same_graph else packed
         data = {"format_version": 2, "extraction": getattr(self, "extraction", None),
                 "source_inputs": getattr(self, "source_inputs", None), "full_graph": full, "subgraphs": subgraphs}
+        if getattr(self, "display_labels", None):
+            data["display_labels"] = self.display_labels
         destination = Path(file_path)
         with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
             path = Path(temporary) / "graph.pkl"
@@ -349,6 +372,7 @@ class Graph:
         if data.get("extraction") is not None:
             instance.extraction = data["extraction"]
         instance.source_inputs = data.get("source_inputs")
+        instance.display_labels = data.get("display_labels", {})
         instance.full_graph = cls._unpack_graph(data["full_graph"])
         instance.subgraph = {name: instance.full_graph.copy() if graph is None else cls._unpack_graph(graph)
                              for name, graph in data["subgraphs"].items()}

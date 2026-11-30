@@ -39,8 +39,10 @@ def concept_labels(concept_ids, concept_map):
     if concept_map is None:
         return concept_ids
     wanted = [str(i) for i in concept_ids]
-    names = (pl.scan_csv(concept_map, separator="\t", quote_char=None, infer_schema_length=0)
-             .select("concept_id", "concept_name").filter(pl.col("concept_id").is_in(wanted)).collect())
+    table = pl.scan_csv(concept_map, separator="\t", quote_char=None, infer_schema_length=0)
+    if "concept_name" not in table.collect_schema().names():
+        return wanted
+    names = table.select("concept_id", "concept_name").filter(pl.col("concept_id").is_in(wanted)).collect()
     lookup = dict(names.iter_rows())
     return [lookup.get(str(i)) or str(i) for i in concept_ids]
 

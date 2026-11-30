@@ -1,4 +1,4 @@
-extractPlpConcepts <- function(plpData, analysisIds = NULL, rootConceptId = 441840) {
+extractPlpConcepts <- function(plpData, analysisIds = NULL, rootConceptId = NULL) {
   ref <- plpData$covariateData$covariateRef
   if (is.null(ref) || !"conceptId" %in% colnames(ref)) stop("covariateRef requires conceptId")
   if (!is.null(analysisIds)) {
@@ -21,7 +21,7 @@ extractPlpConcepts <- function(plpData, analysisIds = NULL, rootConceptId = 4418
   sort(unique(c(ids, rootConceptId)))
 }
 
-writePlpConcepts <- function(plpData, file, analysisIds = NULL, rootConceptId = 441840) {
+writePlpConcepts <- function(plpData, file, analysisIds = NULL, rootConceptId = NULL) {
   ids <- extractPlpConcepts(plpData, analysisIds, rootConceptId)
   utils::write.csv(data.frame(conceptId = ids), file, row.names = FALSE, quote = FALSE)
   invisible(ids)

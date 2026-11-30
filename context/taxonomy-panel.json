@@ -1,9 +1,9 @@
 {
   "schema": "context-representation-panel/1",
   "shared": {
-    "graph_id": "ancestral", "root_node_label": 441840, "directed": true,
+    "graph_id": "ancestral", "root_node_label": null, "directed": false,
     "embedding_dim": 16, "seed": 41, "split_seed": 101, "query_seed": 103,
-    "retrieval_direction": "parents", "validation_fraction": 0.075, "split_policy": "preserve_degrees",
+    "retrieval_direction": "observed", "validation_fraction": 0,
     "eval_interval": 10, "eval_queries": 256, "write_tsv": false, "threads": 1, "device": "cpu"
   },
   "arms": [

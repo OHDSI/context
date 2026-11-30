@@ -1,7 +1,7 @@
 [project]
 name = "context"
 version = "2025.02.13a1"
-description = "Euclidean and Poincaré embeddings for clinical taxonomies from OMOP vocabularies."
+description = "Euclidean and Poincaré embeddings for taxonomies from parent-child tables or OMOP vocabularies."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.13"

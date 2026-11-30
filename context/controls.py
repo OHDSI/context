@@ -21,7 +21,7 @@ def _degree_groups(source, graph_file, ids, metadata):
     summary = json.loads((source.parent / "training.json").read_text())
     graph = Graph.load(graph_file)
     name = summary["settings"]["graph_id"]
-    dataset = GraphEdges(graph.full_graph if name == "full" else graph.subgraph[name], directed=True)
+    dataset = GraphEdges(graph.select(name), directed=True)
     if dataset.concept_ids != ids:
         raise ValueError("Graph and source embedding have different concept rows")
     edges = dataset.edges_list.numpy()

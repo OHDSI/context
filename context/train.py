@@ -15,6 +15,7 @@ from context.dataset import GraphEdges, GraphEmbeddingDataset
 from context.eval import evaluate_model
 from context.export import concept_labels, export_embedding, file_sha, load_model, save_checkpoint
 from context.graph import Graph
+from context.hierarchy import integer_id
 from context.loss import candidate_loss
 from context.model import create_embedding
 from context.stopper import EarlyStopper
@@ -34,17 +35,40 @@ def output_folder(args, geometry):
     return folder
 
 
+def _scope(args):
+    if args.taxonomy_scope:
+        return args.taxonomy_scope
+    if args.concept_id_file or not (args.edges or args.relationship_file_path):
+        return "seeds"
+    return "subtree" if args.relationship_file_path and args.root_node_label is not None else "all"
+
+
+def _omop_options(args):
+    vocabulary, policy = args.vocabulary_id, args.concept_policy
+    if args.snomed_concepts is not None:
+        if vocabulary not in (None, "SNOMED") or policy not in (None, args.snomed_concepts):
+            raise ValueError("Conflicting vocabulary or concept policy for the SNOMED shortcut")
+        vocabulary, policy = "SNOMED", args.snomed_concepts
+    return {"vocabulary_id": vocabulary, "concept_policy": policy or "active", "relationship_id": args.relationship_id,
+            "relationship_direction": args.relationship_direction}
+
+
 def build_graph(args):
-    if args.taxonomy_scope != "seeds" and not args.relationship_file_path:
-        raise ValueError("Whole-taxonomy extraction requires a typed SNOMED relationship file")
-    ids = None if args.taxonomy_scope != "seeds" else pl.read_csv(args.concept_id_file, columns=["conceptId"])["conceptId"]
+    scope = _scope(args)
+    if args.edges:
+        return Graph.from_edge_table(args.edges, args.nodes, id_type=args.id_type, seeds=args.concept_id_file,
+                                     root=args.root_node_label, scope=scope, name=args.graph_id)
+    ids = None
+    if scope == "seeds":
+        ids = pl.read_csv(args.concept_id_file or "concept_ids.csv", columns=["conceptId"])["conceptId"]
     if args.relationship_file_path:
-        if args.concept_map is None or (args.root_node_label is None and args.taxonomy_scope != "all"):
-            raise ValueError("SNOMED Is a extraction requires a concept_map and root_node_label")
-        return Graph.from_snomed_taxonomy(args.concept_map, args.relationship_file_path, ids,
-                                          args.root_node_label, args.graph_id, include_all=args.taxonomy_scope == "all",
-                                          snomed_concepts=args.snomed_concepts)
-    return Graph.from_omop(args.hierarchy_file_path, ids, name=args.graph_id)
+        if args.concept_map is None:
+            raise ValueError("OMOP relationships require a concept_map")
+        return Graph.from_omop_taxonomy(args.concept_map, args.relationship_file_path, ids, args.root_node_label,
+                                        scope, name=args.graph_id, **_omop_options(args))
+    if scope != "seeds":
+        raise ValueError("Use an edge table or a typed OMOP relationship file for whole-taxonomy extraction")
+    return Graph.from_omop(args.hierarchy_file_path or "CONCEPT_ANCESTOR.csv", ids, name=args.graph_id)
 
 
 def _validate(args):
@@ -69,8 +93,15 @@ def _validate(args):
         raise ValueError("Invalid evaluation interval")
     if not 0 <= args.validation_fraction < .5 or (args.validation_fraction and not args.eval_interval):
         raise ValueError("Validation and test fractions must be below .5 and require a positive evaluation interval")
-    if args.taxonomy_scope not in ("seeds", "subtree", "all"):
+    if args.taxonomy_scope not in (None, "seeds", "subtree", "all"):
         raise ValueError("Unknown taxonomy scope")
+    if args.nodes and not args.edges:
+        raise ValueError("Supply an edge table with the optional node table")
+    if args.edges and (args.graph_file or args.relationship_file_path or args.hierarchy_file_path or args.concept_map):
+        raise ValueError("Choose one taxonomy input")
+    if args.edges and (args.vocabulary_id or args.concept_policy or args.snomed_concepts
+                       or args.relationship_id != "Is a" or args.relationship_direction != "child_to_parent"):
+        raise ValueError("OMOP relationship options require an OMOP input")
     if args.threads is not None and args.threads < 1:
         raise ValueError("threads must be positive")
     if args.split_policy not in ("random", "preserve_degrees"):
@@ -111,20 +142,34 @@ def _args_with_defaults(args):
 
 
 def geometry_settings(args, geometry):
-    filename = args.model_file
-    if geometry == "euclidean" and filename == Args.model_file:
-        filename = "euclidean_embeddings_snomed.pt"
     root_mode = args.euclidean_root if geometry == "euclidean" else "fixed"
-    return replace(args, geometry=geometry, model_file=filename, euclidean_root=root_mode)
+    return replace(args, geometry=geometry, euclidean_root=root_mode)
 
 
 def _source_hashes(args):
-    files = ({"concepts": args.concept_map, "relationships": args.relationship_file_path} if args.relationship_file_path
-             else {"ancestry": args.hierarchy_file_path})
-    if args.taxonomy_scope == "seeds":
-        files["seeds"] = args.concept_id_file
-    return {"files": {key: file_sha(path) for key, path in files.items()}, "root": args.root_node_label,
-            "graph_id": args.graph_id, "taxonomy_scope": args.taxonomy_scope, "snomed_concepts": args.snomed_concepts}
+    scope = _scope(args)
+    if args.edges:
+        files = {"edges": args.edges}
+        if args.nodes:
+            files["nodes"] = args.nodes
+        options = {"id_type": args.id_type}
+    elif args.relationship_file_path:
+        if not args.concept_map:
+            raise ValueError("OMOP relationships require a concept_map")
+        files = {"concepts": args.concept_map, "relationships": args.relationship_file_path}
+        options = _omop_options(args)
+    else:
+        if not args.hierarchy_file_path and not Path("CONCEPT_ANCESTOR.csv").is_file():
+            raise ValueError("Supply --edges, --graph_file, or the OMOP input tables")
+        files = {"ancestry": args.hierarchy_file_path or "CONCEPT_ANCESTOR.csv"}
+        options = {}
+    if scope == "seeds":
+        if args.edges and not args.concept_id_file:
+            raise ValueError("The seeds scope requires a seed table")
+        files["seeds"] = args.concept_id_file or "concept_ids.csv"
+    return {"files": {key: file_sha(path) for key, path in files.items()},
+            "root": str(args.root_node_label) if args.root_node_label is not None else None,
+            "graph_id": args.graph_id, "taxonomy_scope": scope, **options}
 
 
 def graph_for_run(args, path):
@@ -133,7 +178,7 @@ def graph_for_run(args, path):
     if path.exists():
         graph = Graph.load(path)
         if getattr(graph, "source_inputs", None) is None:
-            if args.relationship_file_path or Path(args.concept_id_file).is_file():
+            if args.edges or args.relationship_file_path or Path(args.concept_id_file or "concept_ids.csv").is_file():
                 raise ValueError("Legacy graph cache has no input hashes. Select it with graph_file or choose a new experiment.")
         elif _source_hashes(args) != graph.source_inputs:
             raise ValueError("Graph inputs changed. Use a fresh experiment ID or explicitly select the saved graph_file.")
@@ -174,11 +219,12 @@ def _train_geometries(args, fixed_rates, selection_identity):
         graph_digest = file_sha(graph_path)
         if selection_identity and selection_identity.get("graph_sha256", graph_digest) != graph_digest:
             raise ValueError("Refit requires the graph used for selection")
-        subgraph = graph.full_graph if args.graph_id == "full" else graph.subgraph[args.graph_id]
+        subgraph = graph.select(args.graph_id)
         if args.training_method != "sampled":
             dataset = GraphEdges(subgraph, directed=args.directed)
         else:
             dataset = GraphEmbeddingDataset(subgraph, directed=args.directed, num_negative_samples=args.negative_samples)
+        display_labels = getattr(graph, "display_labels", {})
         del graph, subgraph
         partition = None
         if args.validation_fraction:
@@ -189,10 +235,15 @@ def _train_geometries(args, fixed_rates, selection_identity):
         root = None
         if args.root_node_label is not None:
             try:
-                root = dataset.concept_ids.index(args.root_node_label)
-            except ValueError as error:
+                label = str(args.root_node_label) if isinstance(dataset.concept_ids[0], str) else integer_id(args.root_node_label)
+                root = dataset.concept_ids.index(label)
+                args = replace(args, root_node_label=label)
+            except (IndexError, ValueError) as error:
                 raise ValueError(f"Root {args.root_node_label!r} is absent from graph {args.graph_id!r}") from error
-        labels = concept_labels(dataset.concept_ids, args.concept_map)
+        labels = dataset.concept_ids
+        if args.write_tsv:
+            labels = (concept_labels(dataset.concept_ids, args.concept_map) if args.concept_map else
+                      [display_labels.get(node, str(node)) for node in dataset.concept_ids])
         label_digest = file_sha(args.concept_map) if args.concept_map else None
         geometries = ("hyperbolic", "euclidean") if args.geometry == "both" else (args.geometry,)
         records = []
@@ -231,7 +282,7 @@ def _train_geometries(args, fixed_rates, selection_identity):
                 records.extend(fitted)
                 _publish(stage, destination, settings.model_file)
             except BaseException:
-                if (stage / "training.json").exists() or (stage / "progress.pt").exists() or (stage / "walk.model").exists() or any((stage / "models").glob("*.pt")):
+                if (stage / "training.json").exists() or (stage / "progress.pt").exists() or (stage / "walk.model").exists() or any(_checkpoints(stage / "models", settings.model_file)):
                     print(f"Partial checkpoints retained in {stage}", flush=True)
                 else:
                     shutil.rmtree(stage)
@@ -316,7 +367,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
     if (stage / "progress.pt").exists():
         state = recover(stage, model, optimizer, order, negatives, scheduler, stopper)
         recorded = {record["epoch"]: record["loss"] for record in state["records"]}
-        for path in (stage / "eval_models").glob("epoch_*.pt"):
+        for path in _checkpoints(stage / "eval_models", args.model_file):
             epoch = int(path.name.split("-")[0].removeprefix("epoch_"))
             if epoch not in recorded or path != _checkpoint_path(path.parent, args, epoch, recorded[epoch]):
                 path.unlink()
@@ -328,10 +379,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
         keep_paths = {entry[2] for entry in kept}
         if not args.keep_eval_models:
             selected_epoch = state["best_epoch"]
-            for path in (stage / "eval_models").glob("epoch_*.pt"):
+            for path in _checkpoints(stage / "eval_models", args.model_file):
                 if not path.name.startswith(f"epoch_{selected_epoch}-"):
                     path.unlink()
-        for path in (stage / "models").glob("epoch_*.pt"):
+        for path in _checkpoints(stage / "models", args.model_file):
             if path not in keep_paths:
                 path.unlink()
     for epoch in range(state["burn_completed"] + 1, burn_epochs + 1):
@@ -423,6 +474,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
     return records
 
 
+def _checkpoints(folder, filename):
+    return (path for path in folder.glob("epoch_*") if path.name.endswith("-" + filename))
+
+
 def _checkpoint_path(folder, args, epoch, loss):
     folder.mkdir(parents=True, exist_ok=True)
     return folder / f"epoch_{epoch}-loss_{loss:.6f}-{args.model_file}"
@@ -466,12 +521,12 @@ def _publish(stage, destination, model_file):
     for name in ("models", "eval_models"):
         target = destination / name
         target.mkdir(exist_ok=True)
-        files = list((stage / name).glob("epoch_*.pt"))
+        files = list(_checkpoints(stage / name, model_file))
         names = {p.name for p in files}
         for path in files:
             publish_file(path, target / path.name)
-        for old in target.glob("epoch_*"):
-            if old.name.endswith("-" + model_file) and old.name not in names:
+        for old in _checkpoints(target, model_file):
+            if old.name not in names:
                 old.unlink()
     for name in ("eval_metrics.csv", "partitions.npz", "labels.tsv", "vec.tsv", "embedding.pt", "embedding.json", "training.json"):
         path = stage / name

@@ -21,7 +21,7 @@ def supplied_taxonomy(tmp_path_factory):
     concepts = str(folder / "CONCEPT.csv")
     relationships = str(folder / "CONCEPT_RELATIONSHIP.csv")
     graph = build_graph(Args(concept_map=concepts, relationship_file_path=relationships,
-                             taxonomy_scope="all", snomed_concepts="active"))
+                             taxonomy_scope="all", vocabulary_id="SNOMED", concept_policy="active"))
     csv_reader = "read_csv(?, delim='\\t', header=true, all_varchar=true, quote='', escape='')"
     with duckdb.connect(":memory:") as db:
         db.execute(f"CREATE TEMP TABLE active AS SELECT DISTINCT concept_id::BIGINT id FROM {csv_reader} "
@@ -49,7 +49,7 @@ def test_export_on_supplied_snomed(method, supplied_taxonomy, tmp_path):
     geometries = ("hyperbolic", "euclidean") if method in ("sampled", "landmark") else ("euclidean",)
     args = Args(graph_file=str(graph_file), graph_id="full", output_directory=str(tmp_path), experiment_id=method,
                 training_method=method, geometry="both" if len(geometries) == 2 else geometries[0],
-                directed=True, embedding_dim=8, epochs=1, burn_in=False, negative_samples=4, learning_rate=0.1,
+                directed=True, root_node_label=441840, embedding_dim=8, epochs=1, burn_in=False, negative_samples=4, learning_rate=0.1,
                 landmarks=24, svd_iterations=2, spectral_tolerance=0.0001, spectral_iterations=1000,
                 walks_per_node=1, walk_length=4, walk_window=2, walk_epochs=1, inout_q=0.5,
                 gae_epochs=2, gae_hidden=12, gae_edge_budget=8192, eval_interval=0, write_tsv=False, threads=2)
