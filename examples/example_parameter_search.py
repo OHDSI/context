@@ -37,7 +37,7 @@ def main():
     for i, (directed, negatives, dim, burn) in enumerate(product(
             (True, False), (10, 50, 100), (3, 10, 30, 100), (10, 100))):
         for geometry in geometries:
-            settings = replace(args, graph_file=str(graph_path), experiment_id=f"{args.experiment_id}_{i:03d}",
+            settings = replace(args, graph_file=str(graph_path), edges=None, nodes=None, experiment_id=f"{args.experiment_id}_{i:03d}",
                                geometry=geometry, directed=directed, negative_samples=negatives,
                                embedding_dim=dim, burn_in_epochs=burn)
             settings = geometry_settings(settings, geometry)

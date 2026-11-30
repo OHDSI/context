@@ -10,6 +10,8 @@ import torch
 from context.export import load_embedding
 from context.graph import Graph
 from context.panel import prepare
+from context.args import Args
+from examples import example_parameter_search
 
 
 @pytest.fixture
@@ -81,6 +83,19 @@ def test_shared_cli_handles_string_root_and_custom_checkpoint(tables, tmp_path):
         rows = pl.read_csv(folder / "labels.tsv", has_header=False, separator="\t").to_series().to_list()
         assert rows[ids.index("001")] == "Arts, general"
     subprocess.run(command + ["--resume", "true"], check=True)
+
+
+def test_parameter_grid_reuses_graph_built_from_edges(tables, tmp_path, monkeypatch):
+    edges, nodes = tables
+    args = Args(edges=str(edges), nodes=str(nodes), root_node_label="001", geometry="euclidean", threads=1,
+                output_directory=str(tmp_path), experiment_id="grid", epochs=1, burn_in=False, eval_interval=1)
+    monkeypatch.setattr(example_parameter_search.simple_parsing, "parse", lambda _: args)
+    monkeypatch.setattr(example_parameter_search, "product", lambda *axes: [(False, 2, 3, 0)])
+    example_parameter_search.main()
+    output = tmp_path / "grid_000/euclidean/embedding.pt"
+    assert load_embedding(output)["concept_ids"].count("001") == 1
+    monkeypatch.setattr(example_parameter_search, "train", lambda *_: pytest.fail("Completed grid arm was refitted"))
+    example_parameter_search.main()
 
 
 def test_default_panel_handles_a_forest_without_a_universal_root(tmp_path):
