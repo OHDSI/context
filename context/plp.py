@@ -8,11 +8,11 @@ import sqlite3
 import tempfile
 import warnings
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
 from itertools import batched
 from numbers import Real
-from os import PathLike
+from os import PathLike, fsdecode
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile, is_zipfile
 
@@ -44,22 +44,33 @@ def _mapped_ids(values):
     return concepts
 
 
+@contextmanager
+def _cursor(connection):
+    if isinstance(connection, sqlite3.Connection):
+        with closing(connection.cursor()) as cursor:
+            cursor.row_factory = None
+            yield cursor
+    else:
+        yield connection
+
+
 def _query_concepts(connection, analysis_ids):
     query = "SELECT DISTINCT conceptId FROM covariateRef WHERE conceptId IS NOT NULL"
-    groups = [None] if analysis_ids is None else (tuple(batched(analysis_ids, 500)) or [()])
     concepts = set()
-    for group in groups:
-        sql = query
-        if group is not None:
-            placeholders = ",".join("?" for _ in group) or "NULL"
-            sql += f" AND analysisId IN ({placeholders})"
-        cursor = connection.execute(sql, group or ())
-        try:
+    with _cursor(connection) as cursor:
+        if analysis_ids is not None and isinstance(connection, duckdb.DuckDBPyConnection):
+            analysis_type = cursor.execute("SELECT analysisId FROM covariateRef LIMIT 0").description[0][1]
+            if analysis_type.id in {"enum", "varchar"}:
+                analysis_ids = tuple(map(str, analysis_ids))
+        groups = [None] if analysis_ids is None else (tuple(batched(analysis_ids, 500)) or [()])
+        for group in groups:
+            sql = query
+            if group is not None:
+                placeholders = ",".join("?" for _ in group) or "NULL"
+                sql += f" AND analysisId IN ({placeholders})"
+            cursor.execute(sql, group or ())
             while rows := cursor.fetchmany(4096):
                 concepts.update(_mapped_ids(row[0] for row in rows))
-        finally:
-            if isinstance(cursor, sqlite3.Cursor):
-                cursor.close()
     return concepts
 
 
@@ -167,13 +178,37 @@ def extract_plp_concepts(data, analysis_ids=None, root_concept_id=None, *, allow
     return sorted(concepts)
 
 
+def _input_files(source, existing_output):
+    if isinstance(source, (str, PathLike)):
+        archive = _covariates_path(source)
+        yield archive
+        if archive.name.casefold() == "covariates":
+            for component in ("cohorts", "outcomes", "timeRef", "metaData", "simulationSettings", "simulationTruth"):
+                yield archive.parent / (component + ".rds")
+    elif existing_output and isinstance(source, (sqlite3.Connection, duckdb.DuckDBPyConnection)):
+        with _cursor(source) as cursor:
+            databases = cursor.execute("PRAGMA database_list").fetchall()
+        yield from (Path(fsdecode(path)) for _, _, path in databases if path)
+
+
+def _check_output(sources, destination, allow_partial):
+    target = destination.resolve()
+    existing_output = target.is_file()
+    for source in sources:
+        try:
+            for path in _input_files(source, existing_output):
+                if path.resolve() == target or (existing_output and path.exists() and path.samefile(target)):
+                    raise ValueError("Output must differ from the PLP input and its backing files")
+        except (sqlite3.ProgrammingError, duckdb.ConnectionException) as error:
+            if not allow_partial or (existing_output and _engine(target)):
+                raise ValueError("Could not inspect the PLP input connection") from error
+
+
 def write_plp_concepts(data, file, analysis_ids=None, root_concept_id=None, *, allow_partial=False):
     """Write the one-column conceptId CSV and return the same sorted IDs."""
     sources = _sources(data)
     destination = Path(file)
-    if any(isinstance(s, (str, PathLike)) and _covariates_path(s).resolve() == destination.resolve()
-           for s in sources):
-        raise ValueError("Output must differ from the PLP input")
+    _check_output(sources, destination, allow_partial)
     concepts = extract_plp_concepts(sources, analysis_ids, root_concept_id, allow_partial=allow_partial)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=destination.parent, delete=False)

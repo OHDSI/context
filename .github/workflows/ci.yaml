@@ -30,3 +30,14 @@ jobs:
 
       - name: Run tests
         run: uv run --frozen --all-extras python -m pytest tests
+
+      - name: Test the installed PLP reader with the minimum supported DuckDB
+        run: |
+          package_python="$GITHUB_WORKSPACE/.venv/bin/python"
+          release_dir="$RUNNER_TEMP/context-release"
+          uv build --out-dir "$release_dir"
+          uv pip install --python "$package_python" --no-deps --reinstall "$release_dir"/*.whl 'duckdb==1.5.2'
+          cd "$release_dir"
+          tar -xzf ./*.tar.gz
+          mkdir empty-bin
+          PATH="$PWD/empty-bin" R_HOME="$PWD/no-r" "$package_python" -I -m pytest --import-mode=importlib -q context-*/tests/test_plp*.py
