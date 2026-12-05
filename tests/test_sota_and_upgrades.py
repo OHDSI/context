@@ -17,6 +17,7 @@ from context.graph import Graph
 from context.ranking import METHOD_CATALOG, format_ranking_table, rank_methods, recommend_method
 from context.sota import (
     SOTA_METHODS,
+    _sample_masked_negatives,
     box_intersection,
     box_log_probability,
     cone_energy,
@@ -233,3 +234,75 @@ def test_method_ranking_catalog_complete():
     assert recommend_method("asymmetric_subsumption")["method"] in ("gumbel_boxes", "entailment_cones")
     assert recommend_method("global_metric")["method"] == "landmark"
     assert "Method" in format_ranking_table("overall")
+
+
+def test_cone_energy_exact_ray_and_high_aperture(dag_graph_file, tmp_path):
+    p = torch.tensor([[0.5, 0.0]], dtype=torch.float64)
+    c = torch.tensor([[0.8, 0.0]], dtype=torch.float64)
+    assert float(cone_energy(p, c, curvature=1.0, aperture=0.1)) == pytest.approx(0.0, abs=1e-5)
+    assert float(cone_energy(c, p, curvature=1.0, aperture=0.1)) > 2.0
+    # High aperture K=0.7 stays valid with exact inner boundary radius
+    graph_path, _ = dag_graph_file
+    opts = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="cones_hi_k", training_method="entailment_cones", geometry="hyperbolic",
+        root_node_label=0, embedding_dim=4, curvature=0.05, cone_aperture=0.7, epochs=5,
+        learning_rate=0.01, negative_samples=3, batch_size=16, eval_interval=0, write_tsv=False, seed=3,
+    )
+    train(opts)
+    art = load_embedding(output_folder(opts, "hyperbolic") / "embedding.pt", geometry="hyperbolic")
+    assert torch.isfinite(art["embeddings"]).all()
+
+
+def test_masked_negatives_zero_leakage_on_dense_chain():
+    # 6-node chain (0->1->2->3->4) + 1 isolated leaf 5: node 2 has 5/6 blocked (only 5 is valid!)
+    g = rx.PyDiGraph()
+    g.add_nodes_from(range(6))
+    g.add_edges_from_no_data([(0, 1), (1, 2), (2, 3), (3, 4)])
+    dag = transitive_closure_pairs(GraphEdges(g, directed=True))
+    sources = np.full(100, 2, dtype=np.int64)
+    negs = _sample_masked_negatives(sources, 6, 8, dag["blocked_sorted"], np.random.default_rng(1))
+    assert np.all(negs == 5)
+
+
+def test_duckdb_omop_taxonomy_empty_string_and_schema_validation(tmp_path):
+    db_path = tmp_path / "vocab_empty.duckdb"
+    con = duckdb.connect(str(db_path))
+    con.execute("CREATE SCHEMA cdm")
+    con.execute("CREATE TABLE cdm.concept (concept_id BIGINT, vocabulary_id VARCHAR, standard_concept VARCHAR, invalid_reason VARCHAR)")
+    con.execute("CREATE TABLE cdm.concept_relationship (concept_id_1 BIGINT, concept_id_2 BIGINT, relationship_id VARCHAR, invalid_reason VARCHAR)")
+    con.executemany("INSERT INTO cdm.concept VALUES (?, ?, ?, ?)", [(1, "SNOMED", "S", ""), (2, "SNOMED", "S", ""), (3, "SNOMED", "S", "D")])
+    con.executemany("INSERT INTO cdm.concept_relationship VALUES (?, ?, ?, ?)", [(2, 1, "Is a", ""), (3, 2, "Is a", "")])
+    con.close()
+    table, ids, _ = duckdb_omop_taxonomy(db_path, root=1, scope="subtree")
+    assert set(ids.tolist()) == {1, 2} and set(table.rows()) == {(1, 2)}
+    with pytest.raises(ValueError, match="schema"):
+        duckdb_omop_taxonomy(db_path, root=1, schema="cdm; DROP TABLE cdm.concept")
+
+
+@pytest.mark.parametrize("method,geom", [
+    ("transitive_sampled", "hyperbolic"),
+    ("entailment_cones", "hyperbolic"),
+    ("gumbel_boxes", "euclidean"),
+])
+def test_sota_full_lifecycle_split_refit_and_permute(method, geom, dag_graph_file, tmp_path):
+    graph_path, _ = dag_graph_file
+    opts = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id=f"sel_{method}", training_method=method, geometry=geom,
+        root_node_label=0, embedding_dim=6, curvature=0.05, epochs=6, learning_rate=0.02,
+        negative_samples=3, batch_size=16, validation_fraction=0.1, eval_interval=1,
+        write_tsv=False, seed=5,
+    )
+    train(opts)
+    sel_dir = output_folder(opts, geom)
+    sel_pt = sel_dir / "embedding.pt"
+    assert load_embedding(sel_pt, geometry=geom)["embeddings"].shape == (15, 6)
+    # Full-graph refit from held-out selection
+    train(Args(output_directory=str(tmp_path), experiment_id=f"refit_{method}", graph_file=str(graph_path), refit_from=str(sel_dir)))
+    refit_dir = output_folder(replace(opts, experiment_id=f"refit_{method}"), geom)
+    refit_rec = json.loads((refit_dir / "training.json").read_text())
+    assert refit_rec["training_scope"] == "full_graph_refit"
+    # Degree-matched permutation control works seamlessly on exported SOTA artifact
+    info = permute_embedding(refit_dir / "embedding.pt", tmp_path / f"perm_{method}", matching="degree", graph_file=graph_path, seed=3)
+    assert info["rows_observed"] == 14 and load_embedding(tmp_path / f"perm_{method}/embedding.pt", geometry=geom)

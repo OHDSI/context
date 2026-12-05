@@ -39,7 +39,7 @@ METHOD_CATALOG = (
         "best_for": "#1 single-vector Poincare ball coordinates with exact directed entailment cones (AUROC 0.99997)",
         "avoid_when": "You only need symmetric 1-hop nearest-neighbor recall (radial cone spreading lowers 1h-MRR)",
         "recommended_args": {"training_method": "entailment_cones", "geometry": "hyperbolic", "curvature": 0.05, "cone_aperture": 0.1, "learning_rate": 0.008, "epochs": 60},
-        "snomed_140k": {"dim": 64, "mrr_1hop": 0.145, "hits10_1hop": 0.115, "sp_rho": 0.594, "anc24_auroc": 0.954, "sib_auroc": 0.991, "mp_worst_rank": 975.0, "collision_frac": 0.0, "sat99_frac": 0.0, "subsumption_vs_rev_auroc": 1.000, "subsumption_vs_non_anc_auroc": 0.975, "direct_edge_child_farther_frac": 0.997},
+        "snomed_140k": {"dim": 64, "mrr_1hop": 0.145, "hits10_1hop": 0.115, "sp_rho": 0.594, "anc24_auroc": 0.954, "sib_auroc": 0.991, "mp_worst_rank": 975.0, "collision_frac": 0.0, "sat99_frac": 0.0, "subsumption_vs_rev_auroc": 0.99996, "subsumption_vs_non_anc_auroc": 0.975, "direct_edge_child_farther_frac": 0.997},
         "scores": {"overall": 90, "local_1hop": 32, "global_metric": 76, "asymmetric_subsumption": 98, "multiparent_dag": 76, "low_dim": 88, "speed": 74},
     },
     {
@@ -49,7 +49,7 @@ METHOD_CATALOG = (
         "best_for": "#1 CPU-only Euclidean local+global balance (use walk_fresh_epochs=True & threads>=4)",
         "avoid_when": "Gensim walks extra is unavailable or exact directed subsumption is required",
         "recommended_args": {"training_method": "deepwalk", "geometry": "euclidean", "walks_per_node": 16, "walk_epochs": 8, "walk_fresh_epochs": True},
-        "snomed_140k": {"dim": 64, "mrr_1hop": 0.685, "hits10_1hop": 0.561, "sp_rho": 0.686, "anc24_auroc": 0.814, "sib_auroc": 0.981, "mp_worst_rank": 9.0, "collision_frac": 0.0},
+        "snomed_140k": {"dim": 64, "mrr_1hop": 0.673, "hits10_1hop": 0.561, "sp_rho": 0.686, "anc24_auroc": 0.815, "sib_auroc": 0.981, "mp_worst_rank": 9.0, "collision_frac": 0.0},
         "scores": {"overall": 91, "local_1hop": 88, "global_metric": 82, "asymmetric_subsumption": 50, "multiparent_dag": 89, "low_dim": 78, "speed": 62},
     },
     {
@@ -79,7 +79,7 @@ METHOD_CATALOG = (
         "best_for": "Strong mid-dim (d=32) CPU Euclidean walk model with high ancestor & sibling cohesion",
         "avoid_when": "Long-range global shortest-path fidelity is the primary objective (prefer deepwalk or landmark)",
         "recommended_args": {"training_method": "node2vec", "geometry": "euclidean", "inout_q": 1.0, "walk_negatives": 25, "walk_fresh_epochs": True},
-        "snomed_140k": {"dim": 32, "mrr_1hop": 0.685, "hits10_1hop": 0.593, "sp_rho": 0.315, "anc24_auroc": 0.965, "sib_auroc": 1.000, "mp_worst_rank": 9.0, "collision_frac": 0.0},
+        "snomed_140k": {"dim": 32, "mrr_1hop": 0.685, "hits10_1hop": 0.593, "sp_rho": 0.286, "sp_rho_fresh_epochs": 0.315, "anc24_auroc": 0.965, "sib_auroc": 1.000, "mp_worst_rank": 9.0, "collision_frac": 0.0},
         "scores": {"overall": 85, "local_1hop": 89, "global_metric": 58, "asymmetric_subsumption": 50, "multiparent_dag": 89, "low_dim": 82, "speed": 52},
     },
     {

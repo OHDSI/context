@@ -91,6 +91,11 @@ def cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.
     return F.relu(xi - psi)
 
 
+def _cone_inner_radius(aperture: float) -> float:
+    """Exact inner boundary radius r = (-1 + sqrt(1 + 4 K^2)) / (2 K) + eps where sin(psi) < 1."""
+    return (math.sqrt(1.0 + 4.0 * aperture * aperture) - 1.0) / (2.0 * aperture) + 0.005
+
+
 def _project_cones_(weight: torch.Tensor, c: float, r_min: float, r_max: float = 0.985, root_idx: int | None = None):
     with torch.no_grad():
         s = math.sqrt(c)
@@ -101,12 +106,11 @@ def _project_cones_(weight: torch.Tensor, c: float, r_min: float, r_max: float =
         weight.mul_(scale)
         if root_idx is not None:
             v = weight[root_idx]
-            vn = float(torch.linalg.vector_norm(v).item())
-            if vn < 1e-8:
-                weight[root_idx].zero_()
-                weight[root_idx, 0] = min_n
-            else:
-                weight[root_idx].mul_(min_n / vn)
+            vn = torch.linalg.vector_norm(v)
+            fallback = torch.zeros_like(v)
+            fallback[0] = min_n
+            scaled_root = v * (min_n / torch.clamp(vn, min=1e-8))
+            weight[root_idx].copy_(torch.where(vn < 1e-8, fallback, scaled_root))
 
 
 def split_box_coordinates(embeddings: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -190,10 +194,10 @@ def transitive_closure_pairs(dataset):
     tc_anc_arr = np.asarray(tc_anc, dtype=np.int64)
     tc_desc_arr = np.asarray(tc_desc, dtype=np.int64)
 
-    direct_keys = set((direct_p * n + direct_c).tolist())
-    is_direct = np.fromiter((int(a * n + d) in direct_keys for a, d in zip(tc_anc_arr, tc_desc_arr)), dtype=bool, count=len(tc_anc_arr))
-
     keys_fwd = tc_anc_arr * n + tc_desc_arr
+    direct_keys = np.sort(direct_p * n + direct_c)
+    is_direct = np.isin(keys_fwd, direct_keys, assume_unique=True) if len(keys_fwd) else np.empty(0, dtype=bool)
+
     keys_rev = tc_desc_arr * n + tc_anc_arr
     self_keys = np.arange(n, dtype=np.int64) * (n + 1)
     blocked_sorted = np.unique(np.concatenate([keys_fwd, keys_rev, self_keys]))
@@ -234,10 +238,28 @@ def _sample_masked_negatives(sources: np.ndarray, n_nodes: int, n_neg: int, bloc
         pos_b = np.searchsorted(blocked_sorted, keys_b)
         still_bad = (pos_b < len(blocked_sorted)) & (blocked_sorted[np.minimum(pos_b, len(blocked_sorted) - 1)] == keys_b)
         bad[bad_rows[~still_bad], bad_cols[~still_bad]] = False
+    if np.any(bad):
+        # Exact complement fallback for small/dense graphs guarantees zero ancestor/descendant leakage
+        all_nodes = np.arange(n_nodes, dtype=np.int64)
+        bad_rows, bad_cols = np.where(bad)
+        cache = {}
+        for r, c_idx in zip(bad_rows.tolist(), bad_cols.tolist()):
+            src = int(sources[r])
+            pool = cache.get(src)
+            if pool is None:
+                lo = int(np.searchsorted(blocked_sorted, src * n_nodes, side="left"))
+                hi = int(np.searchsorted(blocked_sorted, (src + 1) * n_nodes, side="left"))
+                blocked_targets = blocked_sorted[lo:hi] - src * n_nodes
+                mask = np.ones(n_nodes, dtype=bool)
+                mask[blocked_targets] = False
+                pool = all_nodes[mask]
+                cache[src] = pool
+            if len(pool):
+                negs[r, c_idx] = pool[int(rng.integers(0, len(pool)))]
     return negs
 
 
-def _run_transitive_sampled(dag, *, geometry, dim, curvature, root, euclidean_root, epochs, lr, batch_size, n_neg, tc_cap, device, seed):
+def _run_transitive_sampled(dag, *, geometry, dim, curvature, root, euclidean_root, distance_scale, epochs, lr, batch_size, n_neg, tc_cap, device, seed):
     n = dag["n"]
     anchor = None if (geometry == "euclidean" and euclidean_root == "trainable") else root
     rng = np.random.default_rng(seed)
@@ -320,6 +342,9 @@ def _run_transitive_sampled(dag, *, geometry, dim, curvature, root, euclidean_ro
             else:
                 d_pos = torch.linalg.vector_norm(u - vp, dim=-1)
                 d_neg = torch.linalg.vector_norm(u.unsqueeze(1) - vn, dim=-1)
+                if distance_scale != 1.0:
+                    d_pos = d_pos * distance_scale
+                    d_neg = d_neg * distance_scale
             logits = torch.cat([-d_pos.unsqueeze(1), -d_neg], dim=1)
             loss = F.cross_entropy(logits, torch.zeros(len(s_np), dtype=torch.long, device=device))
             opt.zero_grad(set_to_none=True)
@@ -343,7 +368,7 @@ def _run_transitive_sampled(dag, *, geometry, dim, curvature, root, euclidean_ro
 def _run_entailment_cones(dag, dataset, args, root, device):
     n, d = dag["n"], args.embedding_dim
     c, K, margin = float(args.curvature), float(args.cone_aperture), float(args.cone_margin)
-    r_min = K + 0.005
+    r_min = _cone_inner_radius(K)
     rng = np.random.default_rng(args.seed)
 
     if args.init_embedding:
@@ -360,7 +385,7 @@ def _run_entailment_cones(dag, dataset, args, root, device):
         tc_cap = 500_000 if args.transitive_samples_per_epoch is None else args.transitive_samples_per_epoch
         init_np, _ = _run_transitive_sampled(
             dag, geometry="hyperbolic", dim=d, curvature=c, root=root, euclidean_root="fixed",
-            epochs=warm_epochs, lr=max(args.learning_rate, 0.01), batch_size=args.batch_size,
+            distance_scale=1.0, epochs=warm_epochs, lr=max(args.learning_rate, 0.01), batch_size=args.batch_size,
             n_neg=args.negative_samples, tc_cap=tc_cap, device=device, seed=args.seed,
         )
         init_w = torch.from_numpy(init_np).float()
@@ -525,7 +550,7 @@ def _run_gumbel_boxes(dag, args, root, device):
             lp_pos = box_log_probability(lo_p, hi_p, lo_c, hi_c, beta, temp)
             lp_rev = box_log_probability(lo_c, hi_c, lo_p, hi_p, beta, temp)
             loss_pos = -lp_pos.mean()
-            loss_rev = -torch.log(torch.clamp(1.0 - torch.exp(lp_rev), min=1e-7)).mean()
+            loss_rev = -torch.log(torch.clamp(-torch.expm1(lp_rev), min=1e-7)).mean()
             reg = 1e-4 * (centers.weight[p_t].pow(2).mean() + centers.weight[c_t].pow(2).mean())
             loss = loss_pos + 0.5 * loss_rev + reg
 
@@ -543,7 +568,7 @@ def _run_gumbel_boxes(dag, args, root, device):
                     beta,
                     temp,
                 )
-                loss = loss - torch.log(torch.clamp(1.0 - torch.exp(lp_neg), min=1e-7)).mean()
+                loss = loss - torch.log(torch.clamp(-torch.expm1(lp_neg), min=1e-7)).mean()
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -572,7 +597,8 @@ def fit_sota(dataset, args, root, stage):
         tc_cap = 500_000 if args.transitive_samples_per_epoch is None else args.transitive_samples_per_epoch
         points, losses = _run_transitive_sampled(
             dag, geometry=args.geometry, dim=d, curvature=float(args.curvature), root=root,
-            euclidean_root=args.euclidean_root, epochs=args.epochs, lr=args.learning_rate,
+            euclidean_root=args.euclidean_root, distance_scale=float(args.euclidean_distance_scale),
+            epochs=args.epochs, lr=args.learning_rate,
             batch_size=args.batch_size, n_neg=args.negative_samples, tc_cap=tc_cap,
             device=device, seed=args.seed,
         )

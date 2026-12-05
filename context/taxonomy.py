@@ -1,9 +1,12 @@
 from pathlib import Path
+import re
 
 import numpy as np
 import polars as pl
 
 from context.hierarchy import integer_id, select_taxonomy
+
+_SCHEMA_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _scan(path):
@@ -88,30 +91,29 @@ def duckdb_omop_taxonomy(
         raise ValueError("concept_policy must be standard or active")
     if relationship_direction not in ("child_to_parent", "parent_to_child"):
         raise ValueError("Choose the direction of the OMOP relationship")
+    if not isinstance(schema, str) or not _SCHEMA_RE.fullmatch(schema):
+        raise ValueError(f"Invalid SQL schema identifier: {schema!r}")
     con = duckdb.connect(str(duckdb_path), read_only=True)
     try:
         std_clause = " AND standard_concept = 'S'" if concept_policy == "standard" else ""
         valid = np.asarray(
-            [
-                int(r[0])
-                for r in con.execute(
-                    f"SELECT DISTINCT concept_id FROM {schema}.concept "
-                    f"WHERE vocabulary_id = ? AND invalid_reason IS NULL{std_clause} ORDER BY concept_id",
-                    [vocabulary_id],
-                ).fetchall()
-            ],
+            con.execute(
+                f"SELECT DISTINCT concept_id::BIGINT AS concept_id FROM {schema}.concept "
+                f"WHERE vocabulary_id = ? AND coalesce(invalid_reason, '') = ''{std_clause} ORDER BY 1",
+                [vocabulary_id],
+            ).fetchnumpy()["concept_id"],
             dtype=np.int64,
         )
         p_col, c_col = ("concept_id_2", "concept_id_1") if relationship_direction == "child_to_parent" else ("concept_id_1", "concept_id_2")
-        rows = con.execute(
-            f"SELECT {p_col}, {c_col} FROM {schema}.concept_relationship "
-            f"WHERE relationship_id = ? AND invalid_reason IS NULL AND {p_col} IS NOT NULL AND {c_col} IS NOT NULL",
+        rel = con.execute(
+            f"SELECT {p_col}::BIGINT AS parent, {c_col}::BIGINT AS child FROM {schema}.concept_relationship "
+            f"WHERE relationship_id = ? AND coalesce(invalid_reason, '') = '' AND {p_col} IS NOT NULL AND {c_col} IS NOT NULL",
             [relationship_id],
-        ).fetchall()
+        ).fetchnumpy()
     finally:
         con.close()
-    parents = np.fromiter((int(r[0]) for r in rows), dtype=np.int64, count=len(rows))
-    children = np.fromiter((int(r[1]) for r in rows), dtype=np.int64, count=len(rows))
+    parents = np.asarray(rel["parent"], dtype=np.int64)
+    children = np.asarray(rel["child"], dtype=np.int64)
     if root is not None:
         root = integer_id(root)
     seeds = None if concept_ids is None else np.fromiter(map(integer_id, concept_ids), dtype=np.int64)

@@ -256,6 +256,7 @@ def _train_geometries(args, fixed_rates, selection_identity):
             labels = (concept_labels(dataset.concept_ids, args.concept_map) if args.concept_map else
                       [display_labels.get(node, str(node)) for node in dataset.concept_ids])
         label_digest = file_sha(args.concept_map) if args.concept_map else None
+        init_digest = file_sha(args.init_embedding) if args.init_embedding else None
         geometries = ("hyperbolic", "euclidean") if args.geometry == "both" else (args.geometry,)
         records = []
         basis = None
@@ -263,7 +264,10 @@ def _train_geometries(args, fixed_rates, selection_identity):
             settings = geometry_settings(args, geometry)
             destination = output_folder(settings, geometry)
             destination.mkdir(parents=True, exist_ok=True)
-            identity = fit_identity(settings, graph_digest, fixed_rates, {"selection": selection_identity, "labels": label_digest})
+            extra_id = {"selection": selection_identity, "labels": label_digest}
+            if init_digest is not None:
+                extra_id["init_embedding"] = init_digest
+            identity = fit_identity(settings, graph_digest, fixed_rates, extra_id)
             stage = matching_stage(destination, identity) if args.resume else None
             if args.resume:
                 cached = completed_records(stage if stage is not None else destination, identity)
