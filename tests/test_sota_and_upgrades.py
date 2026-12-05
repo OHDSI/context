@@ -17,6 +17,7 @@ from context.graph import Graph
 from context.ranking import METHOD_CATALOG, format_ranking_table, rank_methods, recommend_method
 from context.sota import (
     SOTA_METHODS,
+    _poincare_distance,
     _sample_masked_negatives,
     box_intersection,
     box_log_probability,
@@ -331,3 +332,44 @@ def test_controls_string_and_tuple_strata_and_high_lr_warning(dag_graph_file, tm
     assert info["rows_observed"] == 4 and info["changed_vector_fraction"] == 1.0
     perm = np.load(tmp_path / "perm_str/permutation.npy")
     assert {int(perm[1]), int(perm[2])} == {1, 2} and {int(perm[3]), int(perm[4])} == {3, 4}
+
+
+def test_poincare_distance_zero_diagonal_and_sota_determinism_and_fresh_walk_resume(dag_graph_file, tmp_path, monkeypatch):
+    # Exact zero-bias Poincare distance on identical points + matches context.model.pairwise_distance
+    from context.model import pairwise_distance
+    pts = torch.tensor([[0.0, 0.0], [0.5, 0.2], [-0.4, 0.7]], dtype=torch.float64)
+    assert torch.allclose(_poincare_distance(pts, pts, c=0.05), torch.zeros(3, dtype=torch.float64), atol=1e-5)
+    assert torch.allclose(_poincare_distance(pts[:2], pts[1:], c=0.05), torch.tensor([pairwise_distance(pts[0:1], pts[1:2], 0.05).item(), pairwise_distance(pts[1:2], pts[2:3], 0.05).item()], dtype=torch.float64), atol=1e-5)
+
+    # Bit-exact CPU determinism for SOTA methods
+    graph_path, _ = dag_graph_file
+    for m, geom in (("transitive_sampled", "hyperbolic"), ("entailment_cones", "hyperbolic"), ("gumbel_boxes", "euclidean")):
+        a1 = Args(graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path), experiment_id=f"det1_{m}",
+                  training_method=m, geometry=geom, root_node_label=0, embedding_dim=6, curvature=0.05, epochs=5,
+                  learning_rate=0.02, negative_samples=3, batch_size=16, eval_interval=0, write_tsv=False, seed=19, threads=1)
+        a2 = replace(a1, experiment_id=f"det2_{m}")
+        train(a1)
+        train(a2)
+        assert torch.equal(load_embedding(output_folder(a1, geom) / "embedding.pt")["embeddings"],
+                           load_embedding(output_folder(a2, geom) / "embedding.pt")["embeddings"])
+
+    # Bit-exact interrupted+resumed recovery with walk_fresh_epochs=True
+    Word2Vec = pytest.importorskip("gensim.models").Word2Vec
+    w1 = Args(graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path), experiment_id="wf_full",
+              training_method="deepwalk", geometry="euclidean", root_node_label=0, embedding_dim=4,
+              walks_per_node=2, walk_length=6, walk_window=2, walk_epochs=3, walk_fresh_epochs=True,
+              checkpoint_interval=1, eval_interval=0, write_tsv=False, seed=11, threads=1)
+    train(w1)
+    orig = Word2Vec.train
+    def stop_ep1(self, *a, **kw):
+        if self.context_walk_epoch == 1:
+            raise InterruptedError("ep1")
+        return orig(self, *a, **kw)
+    monkeypatch.setattr(Word2Vec, "train", stop_ep1)
+    w2 = replace(w1, experiment_id="wf_res")
+    with pytest.raises(InterruptedError):
+        train(w2)
+    monkeypatch.setattr(Word2Vec, "train", orig)
+    train(replace(w2, resume=True))
+    assert torch.equal(load_embedding(output_folder(w1, "euclidean") / "embedding.pt")["embeddings"],
+                       load_embedding(output_folder(w2, "euclidean") / "embedding.pt")["embeddings"])

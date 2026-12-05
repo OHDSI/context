@@ -87,6 +87,8 @@ def duckdb_omop_taxonomy(
     """Extract an OMOP taxonomy directly from read-only DuckDB vocabulary tables (zero patient tables)."""
     import duckdb
 
+    if not vocabulary_id:
+        raise ValueError("Specify vocabulary_id to select one OMOP taxonomy")
     if concept_policy not in ("standard", "active"):
         raise ValueError("concept_policy must be standard or active")
     if relationship_direction not in ("child_to_parent", "parent_to_child"):

@@ -2,7 +2,7 @@
 
 Train node embeddings from a parent–child taxonomy in Euclidean space or a Poincaré ball. Select one of fifteen methods with `--training_method` (twelve original methods plus three SOTA DAG-native methods: `transitive_sampled`, `entailment_cones`, and `gumbel_boxes`). Sampled neighbor ranking, transitive-closure sampled ranking, and landmark fitting each support both geometries, giving eighteen method and geometry combinations in total. Run `python -m context.ranking` to inspect empirical rankings and guidance for each use case. The default is sampled neighbor ranking in the Poincaré ball.
 
-For ten methods, `context` implements the algorithm using NumPy, SciPy, rustworkx or PyTorch, with HyPLL for sampled Poincaré training. For DeepWalk and node2vec, `context` generates the graph walks and Gensim’s `Word2Vec` trains the embeddings. Install the optional `walks` extra with `uv sync --frozen --extra walks` to enable these two methods.
+For thirteen methods, `context` implements the algorithm using NumPy, SciPy, rustworkx or PyTorch, with HyPLL for sampled Poincaré training. For DeepWalk and node2vec, `context` generates the graph walks and Gensim’s `Word2Vec` trains the embeddings. Install the optional `walks` extra with `uv sync --frozen --extra walks` to enable these two methods.
 
 [Package workflow](#package-overview) · [Method selection & ranking](#which-method-should-i-use) · [SOTA DAG methods](#sota-dag-methods) · [Python class diagram](#core-python-classes)
 
@@ -53,7 +53,7 @@ fiction,historical-fiction
 history,historical-fiction
 ```
 
-Run all twelve methods and four shuffled controls using Python 3.12 and the locked environment.
+Run all fifteen methods (eighteen representations) and four shuffled controls using Python 3.12 and the locked environment.
 
 ```sh
 uv sync --frozen --extra walks

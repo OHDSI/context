@@ -62,11 +62,11 @@ def validate_sota_settings(args):
 
 
 def _poincare_distance(u: torch.Tensor, v: torch.Tensor, c: float) -> torch.Tensor:
-    sq = torch.sum((u - v) ** 2, dim=-1)
+    sqrt_c = math.sqrt(c)
+    chord = torch.sqrt(torch.sum((u - v) ** 2, dim=-1) + 1e-12)
     du = torch.clamp(1.0 - c * torch.sum(u * u, dim=-1), min=1e-6)
     dv = torch.clamp(1.0 - c * torch.sum(v * v, dim=-1), min=1e-6)
-    arg = torch.clamp(1.0 + 2.0 * c * sq / (du * dv), min=1.0 + 1e-6)
-    return torch.acosh(arg) / math.sqrt(c)
+    return (2.0 / sqrt_c) * torch.asinh(sqrt_c * chord / torch.sqrt(du * dv))
 
 
 def _project_ball_(weight: torch.Tensor, c: float, max_scaled_norm: float = 0.985, root_idx: int | None = None):
@@ -84,7 +84,12 @@ def cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.
 
     Returns zero when `child` lies strictly inside `parent`'s entailment cone.
     """
-    sqrt_c = math.sqrt(float(curvature))
+    c = float(curvature)
+    if not math.isfinite(c) or c <= 0:
+        raise ValueError("curvature must be finite and positive")
+    if not math.isfinite(aperture) or not (0.0 < aperture < 1.0):
+        raise ValueError("aperture must lie in (0, 1)")
+    sqrt_c = math.sqrt(c)
     zp = parent * sqrt_c
     zc = child * sqrt_c
     eps = 1e-6
@@ -136,6 +141,8 @@ def box_intersection(
     min_a: torch.Tensor, max_a: torch.Tensor, min_b: torch.Tensor, max_b: torch.Tensor, beta: float = 0.05
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Smooth Gumbel box intersection `(min_int, max_int)` for multi-parent queries."""
+    if not math.isfinite(beta) or beta <= 0:
+        raise ValueError("beta must be finite and positive")
     min_int = beta * torch.logaddexp(min_a / beta, min_b / beta)
     max_int = -beta * torch.logaddexp(-max_a / beta, -max_b / beta)
     return min_int, max_int
@@ -150,6 +157,8 @@ def box_log_probability(
     temp: float = 0.25,
 ) -> torch.Tensor:
     """Smooth Gumbel log P(parent | child) = log Vol(Box(p) cap Box(c)) - log Vol(Box(c)) <= 0."""
+    if not math.isfinite(temp) or temp <= 0:
+        raise ValueError("temp must be finite and positive")
     min_int, max_int = box_intersection(parent_min, parent_max, child_min, child_max, beta=beta)
 
     def _log_vol(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
@@ -422,7 +431,9 @@ def _run_entailment_cones(dag, dataset, args, root, device):
     emb = nn.Embedding(n, d).to(device)
     with torch.no_grad():
         emb.weight.copy_(init_w.to(device))
-    _project_cones_(emb.weight, c, r_min=r_min, r_max=0.985, root_idx=root)
+    # Only pin root to inner cone boundary if it is a top-level DAG root (in-degree 0)
+    cone_root = root if (root is not None and dag["min_depth"][root] == 0) else None
+    _project_cones_(emb.weight, c, r_min=r_min, r_max=0.985, root_idx=cone_root)
 
     direct_p, direct_c = dag["direct_p"], dag["direct_c"]
     mh_p, mh_c = dag["mh_anc"], dag["mh_desc"]
@@ -482,7 +493,7 @@ def _run_entailment_cones(dag, dataset, args, root, device):
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
-            _project_cones_(emb.weight, c, r_min=r_min, r_max=0.985, root_idx=root)
+            _project_cones_(emb.weight, c, r_min=r_min, r_max=0.985, root_idx=cone_root)
             total_loss += loss.detach() * len(p_np)
         sched.step()
         avg_loss = float(total_loss.item()) / len(anc)
