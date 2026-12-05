@@ -523,7 +523,8 @@ def _run_gumbel_boxes(dag, args, root, device):
                 if root is not None:
                     centers.weight[root].zero_()
                 depth_norm = torch.from_numpy(dag["min_depth"].astype(np.float32)).to(device).unsqueeze(1)
-                init_delta = torch.clamp(1.2 - 0.06 * depth_norm, min=0.25)
+                max_depth = float(max(1, int(dag["min_depth"].max())))
+                init_delta = 1.2 - 0.95 * (depth_norm / max_depth)
                 log_delta.weight.copy_(torch.log(torch.expm1(init_delta)).expand(n, box_dim))
 
     direct_p, direct_c = dag["direct_p"], dag["direct_c"]

@@ -39,7 +39,7 @@ Three DAG-native taxonomy methods complement the original twelve methods and sup
 - **`entailment_cones`** (Ganea et al. ICML 2018): Hyperbolic entailment cones in the Poincaré ball (`--geometry hyperbolic --curvature 0.05 --cone_aperture 0.1`), optionally warm-started via `--init_embedding`. Score directed subsumption with `context.sota.cone_energy(parent, child, curvature, aperture)`.
 - **`gumbel_boxes`** (Dasgupta et al. NeurIPS 2020): Smooth Gumbel box embeddings (`--geometry euclidean`, even `--embedding_dim` encoding `[center, log_delta]`). Decode boxes with `context.sota.split_box_coordinates`, intersect multiple parents with `context.sota.box_intersection`, and score directed containment $\log P(\text{parent}\mid\text{child})$ with `context.sota.box_log_probability`.
 
-For OMOP vocabularies stored in DuckDB, `context.taxonomy.duckdb_omop_taxonomy(duckdb_path, root=441840)` extracts the active hierarchy read-only from `cdm.concept` and `cdm.concept_relationship` without opening patient tables. For clinical downstream controls, `context.controls.permute_embedding` accepts `observed_ids` and external `strata` maps.
+For OMOP vocabularies stored in any SQL database (PostgreSQL, SQLite, DuckDB, SQLAlchemy, etc.), pass an open DB-API 2.0 or SQLAlchemy connection to `context.taxonomy.sql_omop_taxonomy(connection, vocabulary_id=..., schema=...)` to extract the active hierarchy directly from `concept` and `concept_relationship` without opening patient tables. For downstream controls, `context.controls.permute_embedding` accepts `observed_ids` and external `strata` maps.
 
 ## Compare embedding methods on the same taxonomy
 

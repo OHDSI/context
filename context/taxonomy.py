@@ -1,12 +1,13 @@
 from pathlib import Path
 import re
+import sys
 
 import numpy as np
 import polars as pl
 
 from context.hierarchy import integer_id, select_taxonomy
 
-_SCHEMA_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _scan(path):
@@ -73,60 +74,157 @@ def rooted_snomed_edges(concept_file, relationship_file, concept_ids, root=None,
     return table.rows(), nodes.tolist(), summary
 
 
-def duckdb_omop_taxonomy(
-    duckdb_path,
+def _qualified_table(schema, table):
+    if not isinstance(table, str) or not _SQL_IDENT_RE.fullmatch(table):
+        raise ValueError(f"Invalid SQL table identifier: {table!r}")
+    if schema is None:
+        return table
+    if not isinstance(schema, str) or not _SQL_IDENT_RE.fullmatch(schema):
+        raise ValueError(f"Invalid SQL schema identifier: {schema!r}")
+    return f"{schema}.{table}"
+
+
+def _sql_paramstyle(connection):
+    """Detect DB-API 2.0 paramstyle (`qmark`, `format`/`pyformat`, or SQLAlchemy `named`)."""
+    mod = type(connection).__module__
+    if mod.startswith("sqlalchemy"):
+        return "sqlalchemy"
+    top = mod.split(".", 1)[0]
+    module = sys.modules.get(top)
+    style = getattr(module, "paramstyle", None)
+    if style in ("format", "pyformat"):
+        return "format"
+    if style in ("named",):
+        return "named"
+    return "qmark"
+
+
+def _sql_execute(connection, sql_qmark, params=()):
+    """Execute ANSI SQL with `?` placeholders across any DB-API 2.0 or SQLAlchemy connection."""
+    style = _sql_paramstyle(connection)
+    if style == "sqlalchemy":
+        from sqlalchemy import text
+        parts = sql_qmark.split("?")
+        rebuilt = parts[0] + "".join(f":p{i}{part}" for i, part in enumerate(parts[1:]))
+        bind = {f"p{i}": val for i, val in enumerate(params)}
+        result = connection.execute(text(rebuilt), bind)
+        return result, False
+    sql = sql_qmark.replace("?", "%s") if style == "format" else sql_qmark
+    if style == "named":
+        parts = sql_qmark.split("?")
+        sql = parts[0] + "".join(f":p{i}{part}" for i, part in enumerate(parts[1:]))
+        params = {f"p{i}": val for i, val in enumerate(params)}
+    if hasattr(connection, "cursor"):
+        cur = connection.cursor()
+        cur.execute(sql, params)
+        return cur, True
+    return connection.execute(sql, params), False
+
+
+def _fetch_column_int64(cursor):
+    chunks = []
+    while True:
+        rows = cursor.fetchmany(65536)
+        if not rows:
+            break
+        chunks.append(np.fromiter((int(r[0]) for r in rows), dtype=np.int64, count=len(rows)))
+    return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.int64)
+
+
+def _fetch_pairs_int64(cursor):
+    p_chunks, c_chunks = [], []
+    while True:
+        rows = cursor.fetchmany(65536)
+        if not rows:
+            break
+        p_chunks.append(np.fromiter((int(r[0]) for r in rows), dtype=np.int64, count=len(rows)))
+        c_chunks.append(np.fromiter((int(r[1]) for r in rows), dtype=np.int64, count=len(rows)))
+    if not p_chunks:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    return np.concatenate(p_chunks), np.concatenate(c_chunks)
+
+
+def sql_omop_taxonomy(
+    connection,
     concept_ids=None,
     root=None,
     scope="subtree",
-    vocabulary_id="SNOMED",
+    vocabulary_id=None,
     relationship_id="Is a",
     relationship_direction="child_to_parent",
     concept_policy="active",
-    schema="cdm",
+    schema=None,
+    concept_table="concept",
+    relationship_table="concept_relationship",
 ):
-    """Extract an OMOP taxonomy directly from read-only DuckDB vocabulary tables (zero patient tables)."""
-    import duckdb
+    """Extract an OMOP taxonomy from any DB-API 2.0 or SQLAlchemy connection (PostgreSQL, SQLite, DuckDB, etc.).
 
-    if not vocabulary_id:
-        raise ValueError("Specify vocabulary_id to select one OMOP taxonomy")
+    Queries only the `concept` and `concept_relationship` vocabulary tables; never opens patient tables.
+    """
     if concept_policy not in ("standard", "active"):
         raise ValueError("concept_policy must be standard or active")
     if relationship_direction not in ("child_to_parent", "parent_to_child"):
         raise ValueError("Choose the direction of the OMOP relationship")
-    if not isinstance(schema, str) or not _SCHEMA_RE.fullmatch(schema):
-        raise ValueError(f"Invalid SQL schema identifier: {schema!r}")
-    con = duckdb.connect(str(duckdb_path), read_only=True)
-    try:
-        std_clause = " AND standard_concept = 'S'" if concept_policy == "standard" else ""
-        valid = np.asarray(
-            con.execute(
-                f"SELECT DISTINCT concept_id::BIGINT AS concept_id FROM {schema}.concept "
-                f"WHERE vocabulary_id = ? AND coalesce(invalid_reason, '') = ''{std_clause} ORDER BY 1",
-                [vocabulary_id],
-            ).fetchnumpy()["concept_id"],
-            dtype=np.int64,
-        )
-        p_col, c_col = ("concept_id_2", "concept_id_1") if relationship_direction == "child_to_parent" else ("concept_id_1", "concept_id_2")
-        rel = con.execute(
-            f"SELECT {p_col}::BIGINT AS parent, {c_col}::BIGINT AS child FROM {schema}.concept_relationship "
-            f"WHERE relationship_id = ? AND coalesce(invalid_reason, '') = '' AND {p_col} IS NOT NULL AND {c_col} IS NOT NULL",
-            [relationship_id],
-        ).fetchnumpy()
-    finally:
-        con.close()
-    parents = np.asarray(rel["parent"], dtype=np.int64)
-    children = np.asarray(rel["child"], dtype=np.int64)
+    c_tbl = _qualified_table(schema, concept_table)
+    r_tbl = _qualified_table(schema, relationship_table)
     if root is not None:
         root = integer_id(root)
+
+    if not vocabulary_id:
+        if root is None:
+            sql = f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = ''"
+            params = ()
+        else:
+            sql = f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = '' AND concept_id = ?"
+            params = (root,)
+        cur, should_close = _sql_execute(connection, sql, params)
+        try:
+            vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None]
+        finally:
+            if should_close:
+                cur.close()
+        if len(vocabularies) != 1:
+            raise ValueError("Specify vocabulary_id to select one OMOP taxonomy")
+        vocabulary_id = vocabularies[0]
+
+    std_clause = " AND standard_concept = 'S'" if concept_policy == "standard" else ""
+    cur, should_close = _sql_execute(
+        connection,
+        f"SELECT DISTINCT concept_id FROM {c_tbl} "
+        f"WHERE vocabulary_id = ? AND COALESCE(invalid_reason, '') = ''{std_clause} ORDER BY concept_id",
+        (vocabulary_id,),
+    )
+    try:
+        valid = _fetch_column_int64(cur)
+    finally:
+        if should_close:
+            cur.close()
+
+    p_col, c_col = ("concept_id_2", "concept_id_1") if relationship_direction == "child_to_parent" else ("concept_id_1", "concept_id_2")
+    cur, should_close = _sql_execute(
+        connection,
+        f"SELECT {p_col}, {c_col} FROM {r_tbl} "
+        f"WHERE relationship_id = ? AND COALESCE(invalid_reason, '') = '' AND {p_col} IS NOT NULL AND {c_col} IS NOT NULL",
+        (relationship_id,),
+    )
+    try:
+        parents, children = _fetch_pairs_int64(cur)
+    finally:
+        if should_close:
+            cur.close()
+
     seeds = None if concept_ids is None else np.fromiter(map(integer_id, concept_ids), dtype=np.int64)
     if seeds is not None:
         seeds = seeds[seeds > 0]
     table, ids, summary = select_taxonomy(valid, parents, children, seeds, root, scope)
+    summary["excluded_by_concept_policy"] = summary.pop("excluded_unknown_ids")
     summary.update(
         vocabulary_id=vocabulary_id,
         relationship_id=relationship_id,
         relationship_direction=relationship_direction,
         concept_policy=concept_policy,
-        edge_source=f"DuckDB {schema}.concept_relationship, active {relationship_id} ({concept_policy} {vocabulary_id})",
+        edge_source=f"SQL {r_tbl}, active {relationship_id} ({concept_policy} {vocabulary_id})",
     )
+    if concept_policy == "standard":
+        summary["excluded_nonstandard_or_other_vocabulary"] = summary["excluded_by_concept_policy"]
     return table, ids, summary

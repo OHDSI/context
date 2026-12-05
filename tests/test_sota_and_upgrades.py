@@ -1,8 +1,8 @@
 import json
 from dataclasses import replace
+import sqlite3
 import warnings
 
-import duckdb
 import numpy as np
 import polars as pl
 import pytest
@@ -14,7 +14,7 @@ from context.controls import permute_embedding
 from context.dataset import GraphEdges
 from context.export import load_embedding
 from context.graph import Graph
-from context.ranking import METHOD_CATALOG, format_ranking_table, rank_methods, recommend_method
+from context.ranking import METHOD_CATALOG, REFERENCE_BENCHMARK, format_ranking_table, rank_methods, recommend_method
 from context.sota import (
     SOTA_METHODS,
     _poincare_distance,
@@ -26,7 +26,7 @@ from context.sota import (
     split_box_coordinates,
     transitive_closure_pairs,
 )
-from context.taxonomy import duckdb_omop_taxonomy
+from context.taxonomy import sql_omop_taxonomy
 from context.train import _validate, output_folder, train
 from context.walks import WalkCorpus
 
@@ -152,7 +152,7 @@ def test_sota_validation_guards():
         _validate(Args(training_method="gumbel_boxes", geometry="hyperbolic", embedding_dim=4))
 
 
-def test_surgical_fixes_walks_fastrp_warnings_controls_and_duckdb(dag_graph_file, tmp_path):
+def test_surgical_fixes_walks_fastrp_warnings_controls_and_sql(dag_graph_file, tmp_path):
     graph_path, _ = dag_graph_file
 
     # 1. directed=True warning on symmetric sampled
@@ -200,32 +200,31 @@ def test_surgical_fixes_walks_fastrp_warnings_controls_and_duckdb(dag_graph_file
     perm = np.load(tmp_path / "perm-obs/permutation.npy")
     assert perm[0] == 0 and perm[1] == 1
 
-    # 5. duckdb_omop_taxonomy read-only extraction
-    db_path = tmp_path / "vocab.duckdb"
-    con = duckdb.connect(str(db_path))
-    con.execute("CREATE SCHEMA cdm")
-    con.execute("CREATE TABLE cdm.concept (concept_id BIGINT, vocabulary_id VARCHAR, standard_concept VARCHAR, invalid_reason VARCHAR)")
-    con.execute("CREATE TABLE cdm.concept_relationship (concept_id_1 BIGINT, concept_id_2 BIGINT, relationship_id VARCHAR, invalid_reason VARCHAR)")
-    con.executemany("INSERT INTO cdm.concept VALUES (?, ?, ?, ?)", [
-        (441840, "SNOMED", "S", None),
-        (100, "SNOMED", "S", None),
-        (200, "SNOMED", "S", None),
-        (999, "SNOMED", "S", "D"),
+    # 5. Database-agnostic sql_omop_taxonomy on stdlib SQLite (zero external DB driver required)
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE concept (concept_id INTEGER, vocabulary_id TEXT, standard_concept TEXT, invalid_reason TEXT)")
+    con.execute("CREATE TABLE concept_relationship (concept_id_1 INTEGER, concept_id_2 INTEGER, relationship_id TEXT, invalid_reason TEXT)")
+    con.executemany("INSERT INTO concept VALUES (?, ?, ?, ?)", [
+        (10, "TAX", "S", None),
+        (20, "TAX", "S", None),
+        (30, "TAX", "S", ""),
+        (99, "TAX", "S", "D"),
     ])
-    con.executemany("INSERT INTO cdm.concept_relationship VALUES (?, ?, ?, ?)", [
-        (100, 441840, "Is a", None),
-        (200, 100, "Is a", None),
-        (999, 100, "Is a", None),
+    con.executemany("INSERT INTO concept_relationship VALUES (?, ?, ?, ?)", [
+        (20, 10, "Is a", None),
+        (30, 20, "Is a", ""),
+        (99, 20, "Is a", None),
     ])
+    # Auto-detects single vocabulary when vocabulary_id=None and handles both NULL and '' invalid_reason
+    table, ids, summary = sql_omop_taxonomy(con, root=10, scope="subtree")
+    assert set(ids.tolist()) == {10, 20, 30}
+    assert set(table.rows()) == {(10, 20), (20, 30)}
+    assert summary["vocabulary_id"] == "TAX" and "SQL" in summary["edge_source"]
     con.close()
-    table, ids, summary = duckdb_omop_taxonomy(db_path, root=441840, scope="subtree")
-    assert set(ids.tolist()) == {441840, 100, 200}
-    assert set(table.rows()) == {(441840, 100), (100, 200)}
-    assert "DuckDB" in summary["edge_source"]
 
 
 def test_method_ranking_catalog_complete():
-    assert len(METHOD_CATALOG) == 18
+    assert len(METHOD_CATALOG) == 18 and REFERENCE_BENCHMARK["nodes"] > 0
     methods = {row["method"] for row in METHOD_CATALOG}
     assert {"sampled", "landmark", *SOTA_METHODS}.issubset(methods)
     for crit in ("overall", "local_1hop", "global_metric", "asymmetric_subsumption", "multiparent_dag", "low_dim", "speed"):
@@ -266,19 +265,52 @@ def test_masked_negatives_zero_leakage_on_dense_chain():
     assert np.all(negs == 5)
 
 
-def test_duckdb_omop_taxonomy_empty_string_and_schema_validation(tmp_path):
-    db_path = tmp_path / "vocab_empty.duckdb"
-    con = duckdb.connect(str(db_path))
-    con.execute("CREATE SCHEMA cdm")
-    con.execute("CREATE TABLE cdm.concept (concept_id BIGINT, vocabulary_id VARCHAR, standard_concept VARCHAR, invalid_reason VARCHAR)")
-    con.execute("CREATE TABLE cdm.concept_relationship (concept_id_1 BIGINT, concept_id_2 BIGINT, relationship_id VARCHAR, invalid_reason VARCHAR)")
-    con.executemany("INSERT INTO cdm.concept VALUES (?, ?, ?, ?)", [(1, "SNOMED", "S", ""), (2, "SNOMED", "S", ""), (3, "SNOMED", "S", "D")])
-    con.executemany("INSERT INTO cdm.concept_relationship VALUES (?, ?, ?, ?)", [(2, 1, "Is a", ""), (3, 2, "Is a", "")])
-    con.close()
-    table, ids, _ = duckdb_omop_taxonomy(db_path, root=1, scope="subtree")
+def test_sql_omop_taxonomy_schema_postgres_paramstyle_and_injection_guard():
+    # Schema-qualified extraction via stdlib sqlite3 ATTACH (no external DB needed)
+    con = sqlite3.connect(":memory:")
+    con.execute("ATTACH DATABASE ':memory:' AS vocab")
+    con.execute("CREATE TABLE vocab.concept (concept_id INTEGER, vocabulary_id TEXT, standard_concept TEXT, invalid_reason TEXT)")
+    con.execute("CREATE TABLE vocab.concept_relationship (concept_id_1 INTEGER, concept_id_2 INTEGER, relationship_id TEXT, invalid_reason TEXT)")
+    con.executemany("INSERT INTO vocab.concept VALUES (?, ?, ?, ?)", [(1, "V1", "S", ""), (2, "V1", "S", ""), (3, "V1", "S", "D")])
+    con.executemany("INSERT INTO vocab.concept_relationship VALUES (?, ?, ?, ?)", [(2, 1, "Is a", ""), (3, 2, "Is a", "")])
+    table, ids, _ = sql_omop_taxonomy(con, root=1, scope="subtree", vocabulary_id="V1", schema="vocab")
     assert set(ids.tolist()) == {1, 2} and set(table.rows()) == {(1, 2)}
+
+    # Rejects unsafe SQL identifiers
     with pytest.raises(ValueError, match="schema"):
-        duckdb_omop_taxonomy(db_path, root=1, schema="cdm; DROP TABLE cdm.concept")
+        sql_omop_taxonomy(con, root=1, vocabulary_id="V1", schema="vocab; DROP TABLE vocab.concept")
+    with pytest.raises(ValueError, match="table"):
+        sql_omop_taxonomy(con, root=1, vocabulary_id="V1", concept_table="concept; --")
+
+    # Verify PostgreSQL/psycopg-style %s paramstyle adapter works identically
+    class _PgCursor:
+        def __init__(self, inner):
+            self._inner = inner
+        def execute(self, sql, params=()):
+            assert "?" not in sql
+            self._inner.execute(sql.replace("%s", "?"), params)
+        def fetchall(self):
+            return self._inner.fetchall()
+        def fetchmany(self, n):
+            return self._inner.fetchmany(n)
+        def close(self):
+            self._inner.close()
+
+    class _PgConn:
+        def cursor(self):
+            return _PgCursor(con.cursor())
+
+    import sys, types
+    fake_pg = types.ModuleType("_fake_pg_driver")
+    fake_pg.paramstyle = "format"
+    sys.modules["_fake_pg_driver"] = fake_pg
+    _PgConn.__module__ = "_fake_pg_driver"
+    try:
+        t_pg, ids_pg, _ = sql_omop_taxonomy(_PgConn(), root=1, scope="subtree", vocabulary_id="V1", schema="vocab")
+        assert set(ids_pg.tolist()) == {1, 2} and set(t_pg.rows()) == {(1, 2)}
+    finally:
+        sys.modules.pop("_fake_pg_driver", None)
+        con.close()
 
 
 @pytest.mark.parametrize("method,geom", [
