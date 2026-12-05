@@ -47,7 +47,15 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
         raise ValueError("matching must be none or degree")
     groups = _degree_groups(source, graph_file, ids, meta) if matching == "degree" else np.zeros(len(ids), dtype=np.int64)
     if strata is not None:
-        ext = np.array([int(strata.get(cid, -1)) for cid in ids], dtype=np.int64)
+        raw_vals = [strata.get(cid, None) for cid in ids]
+        codes, lookup = [], {}
+        for val in raw_vals:
+            code = lookup.get(val)
+            if code is None:
+                code = len(lookup)
+                lookup[val] = code
+            codes.append(code)
+        ext = np.asarray(codes, dtype=np.int64)
         span = int(groups.max() - groups.min() + 2) if len(groups) else 1
         groups = ext * span + (groups - groups.min())
     fixed = {row for row in (meta.get("root_index"), meta.get("graph_root_index")) if row is not None}
@@ -93,6 +101,9 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
                     "rows_observed": int(len(eligible)), "rows_with_changed_vector": different,
                     "changed_vector_fraction": round(different / max(len(eligible), 1), 6),
                     "permutation_sha256": file_sha(stage / "permutation.npy")}
+            for key in ("representation_format", "box_dim", "box_beta", "box_temp", "cone_aperture"):
+                if key in meta:
+                    info[key] = meta[key]
             export_embedding(stage, model, ids, labels, meta.get("selected_epoch"), graph_root_index=meta.get("graph_root_index"),
                              provenance=info, write_tsv=write_tsv)
             stage.rename(destination)

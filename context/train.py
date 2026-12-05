@@ -12,7 +12,7 @@ from filelock import FileLock
 
 from context.args import Args
 from context.classical import METHODS, fit_classical, validate_settings
-from context.sota import SOTA_METHODS, fit_sota, validate_sota_settings
+from context.sota import SOTA_METHODS, fit_sota, transitive_closure_pairs, validate_sota_settings
 from context.dataset import GraphEdges, GraphEmbeddingDataset
 from context.eval import evaluate_model
 from context.export import concept_labels, export_embedding, file_sha, load_model, save_checkpoint
@@ -260,6 +260,7 @@ def _train_geometries(args, fixed_rates, selection_identity):
         geometries = ("hyperbolic", "euclidean") if args.geometry == "both" else (args.geometry,)
         records = []
         basis = None
+        closure = None
         for geometry in geometries:
             settings = geometry_settings(args, geometry)
             destination = output_folder(settings, geometry)
@@ -292,7 +293,9 @@ def _train_geometries(args, fixed_rates, selection_identity):
                             basis = landmark_distances(dataset, root, budget, settings.seed)
                         model, details = fit_coordinates(basis, settings, root)
                     elif settings.training_method in SOTA_METHODS:
-                        model, details = fit_sota(dataset, settings, root, stage)
+                        if closure is None:
+                            closure = transitive_closure_pairs(dataset)
+                        model, details = fit_sota(dataset, settings, root, stage, closure=closure)
                     else:
                         model, details = fit_classical(dataset, settings, root, stage)
                     fitted = _export_representation(settings, dataset, model, details, root, labels, stage, graph_digest, partition, selection_identity)

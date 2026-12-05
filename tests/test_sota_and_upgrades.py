@@ -303,6 +303,31 @@ def test_sota_full_lifecycle_split_refit_and_permute(method, geom, dag_graph_fil
     refit_dir = output_folder(replace(opts, experiment_id=f"refit_{method}"), geom)
     refit_rec = json.loads((refit_dir / "training.json").read_text())
     assert refit_rec["training_scope"] == "full_graph_refit"
-    # Degree-matched permutation control works seamlessly on exported SOTA artifact
+    # Degree-matched permutation control works seamlessly on exported SOTA artifact and preserves format metadata
     info = permute_embedding(refit_dir / "embedding.pt", tmp_path / f"perm_{method}", matching="degree", graph_file=graph_path, seed=3)
-    assert info["rows_observed"] == 14 and load_embedding(tmp_path / f"perm_{method}/embedding.pt", geometry=geom)
+    assert info["rows_observed"] == 14
+    perm_art = load_embedding(tmp_path / f"perm_{method}/embedding.pt", geometry=geom)
+    if method == "gumbel_boxes":
+        assert perm_art["metadata"]["representation_format"] == "gumbel_box_center_log_delta"
+    elif method == "entailment_cones":
+        assert perm_art["metadata"]["representation_format"] == "hyperbolic_entailment_cone"
+
+
+def test_controls_string_and_tuple_strata_and_high_lr_warning(dag_graph_file, tmp_path):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _validate(Args(training_method="gumbel_boxes", geometry="euclidean", embedding_dim=8))
+    assert any("Adam" in str(w.message) for w in caught)
+
+    graph_path, _ = dag_graph_file
+    opts = Args(graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path), experiment_id="strata_src",
+                training_method="random", geometry="euclidean", root_node_label=0, embedding_dim=4, eval_interval=0, write_tsv=False, seed=2)
+    train(opts)
+    src_pt = output_folder(opts, "euclidean") / "embedding.pt"
+    info = permute_embedding(
+        src_pt, tmp_path / "perm_str", seed=4, matching="none",
+        observed_ids=[1, 2, 3, 4], strata={1: ("hi", "A"), 2: ("hi", "A"), 3: ("lo", "B"), 4: ("lo", "B")},
+    )
+    assert info["rows_observed"] == 4 and info["changed_vector_fraction"] == 1.0
+    perm = np.load(tmp_path / "perm_str/permutation.npy")
+    assert {int(perm[1]), int(perm[2])} == {1, 2} and {int(perm[3]), int(perm[4])} == {3, 4}

@@ -1,6 +1,7 @@
 from collections import deque
 import math
 from pathlib import Path
+import warnings
 
 import numpy as np
 import torch
@@ -50,6 +51,14 @@ def validate_sota_settings(args):
         raise ValueError("Poincaré curvature magnitude must be finite and positive")
     if args.transitive_samples_per_epoch is not None and args.transitive_samples_per_epoch < 0:
         raise ValueError("transitive_samples_per_epoch must be nonnegative")
+    if args.learning_rate > 0.5:
+        warnings.warn(
+            f"{method} optimizes with Adam, where learning_rate={args.learning_rate:g} is unusually large "
+            "(the default 6.144 is calibrated for Riemannian SGD). Prefer ~0.03 (transitive_sampled), "
+            "~0.008 (entailment_cones), or ~0.02 (gumbel_boxes).",
+            UserWarning,
+            stacklevel=2,
+        )
 
 
 def _poincare_distance(u: torch.Tensor, v: torch.Tensor, c: float) -> torch.Tensor:
@@ -290,7 +299,7 @@ def _run_transitive_sampled(dag, *, geometry, dim, curvature, root, euclidean_ro
         return emb.weight.detach().cpu().numpy().astype(np.float32), []
 
     opt = torch.optim.Adam(emb.parameters(), lr=lr)
-    warmup = min(10, max(1, epochs // 5))
+    warmup = min(10, epochs // 5)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs - warmup), eta_min=lr * 0.05)
     losses = []
 
@@ -319,14 +328,14 @@ def _run_transitive_sampled(dag, *, geometry, dim, curvature, root, euclidean_ro
         perm = rng.permutation(len(src))
         src, pos = src[perm], pos[perm]
 
-        if ep <= warmup:
+        if warmup and ep <= warmup:
             for pg in opt.param_groups:
                 pg["lr"] = lr * 0.1 * (ep / warmup)
-        elif ep == warmup + 1:
+        elif warmup and ep == warmup + 1:
             for pg in opt.param_groups:
                 pg["lr"] = lr
 
-        ep_loss, batches = 0.0, 0
+        total_loss = torch.zeros((), device=device)
         for start in range(0, len(src), batch_size):
             end = min(start + batch_size, len(src))
             s_np, p_np = src[start:end], pos[start:end]
@@ -346,7 +355,7 @@ def _run_transitive_sampled(dag, *, geometry, dim, curvature, root, euclidean_ro
                     d_pos = d_pos * distance_scale
                     d_neg = d_neg * distance_scale
             logits = torch.cat([-d_pos.unsqueeze(1), -d_neg], dim=1)
-            loss = F.cross_entropy(logits, torch.zeros(len(s_np), dtype=torch.long, device=device))
+            loss = (torch.logsumexp(logits, dim=1) - logits[:, 0]).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -355,12 +364,14 @@ def _run_transitive_sampled(dag, *, geometry, dim, curvature, root, euclidean_ro
             elif anchor is not None:
                 with torch.no_grad():
                     emb.weight[anchor].zero_()
-            ep_loss += float(loss.item())
-            batches += 1
+            total_loss += loss.detach() * len(s_np)
 
         if ep > warmup:
             sched.step()
-        losses.append(ep_loss / max(batches, 1))
+        avg_loss = float(total_loss.item()) / len(src)
+        if not math.isfinite(avg_loss):
+            raise FloatingPointError("Non-finite transitive_sampled embedding loss")
+        losses.append(avg_loss)
 
     return emb.weight.detach().cpu().numpy().astype(np.float32), losses
 
@@ -440,7 +451,7 @@ def _run_entailment_cones(dag, dataset, args, root, device):
         perm = rng.permutation(len(anc))
         anc, desc = anc[perm], desc[perm]
 
-        ep_loss, batches = 0.0, 0
+        total_loss = torch.zeros((), device=device)
         for start in range(0, len(anc), args.batch_size):
             end = min(start + args.batch_size, len(anc))
             p_np, c_np = anc[start:end], desc[start:end]
@@ -464,20 +475,20 @@ def _run_entailment_cones(dag, dataset, args, root, device):
                 if args.cone_distance_weight > 0:
                     d_pos = _poincare_distance(xp_v, xc_v, c)
                     d_neg = _poincare_distance(xp_v.unsqueeze(1), xn_v, c)
-                    dist_loss = F.cross_entropy(
-                        torch.cat([-d_pos.unsqueeze(1), -d_neg], dim=1),
-                        torch.zeros(len(vp_np), dtype=torch.long, device=device),
-                    )
+                    logits = torch.cat([-d_pos.unsqueeze(1), -d_neg], dim=1)
+                    dist_loss = (torch.logsumexp(logits, dim=1) - logits[:, 0]).mean()
                     loss = loss + float(args.cone_distance_weight) * dist_loss
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             _project_cones_(emb.weight, c, r_min=r_min, r_max=0.985, root_idx=root)
-            ep_loss += float(loss.item())
-            batches += 1
+            total_loss += loss.detach() * len(p_np)
         sched.step()
-        losses.append(ep_loss / max(batches, 1))
+        avg_loss = float(total_loss.item()) / len(anc)
+        if not math.isfinite(avg_loss):
+            raise FloatingPointError("Non-finite entailment_cones loss")
+        losses.append(avg_loss)
 
     return emb.weight.detach().cpu().numpy().astype(np.float32), losses
 
@@ -538,7 +549,7 @@ def _run_gumbel_boxes(dag, args, root, device):
         perm = rng.permutation(len(anc))
         anc, desc = anc[perm], desc[perm]
 
-        ep_loss, batches = 0.0, 0
+        total_loss = torch.zeros((), device=device)
         for start in range(0, len(anc), args.batch_size):
             end = min(start + args.batch_size, len(anc))
             p_np, c_np = anc[start:end], desc[start:end]
@@ -573,22 +584,24 @@ def _run_gumbel_boxes(dag, args, root, device):
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
-            ep_loss += float(loss.item())
-            batches += 1
+            total_loss += loss.detach() * len(p_np)
         sched.step()
-        losses.append(ep_loss / max(batches, 1))
+        avg_loss = float(total_loss.item()) / len(anc)
+        if not math.isfinite(avg_loss):
+            raise FloatingPointError("Non-finite gumbel_boxes loss")
+        losses.append(avg_loss)
 
     mu_np = centers.weight.detach().cpu().numpy().astype(np.float32)
     delta_np = (F.softplus(log_delta.weight.detach().cpu()) + 1e-4).numpy().astype(np.float32)
     return np.concatenate([mu_np, np.log(delta_np)], axis=1).astype(np.float32), losses
 
 
-def fit_sota(dataset, args, root, stage):
+def fit_sota(dataset, args, root, stage, *, closure=None):
     """Fit one of the SOTA taxonomy methods (`transitive_sampled`, `entailment_cones`, `gumbel_boxes`)."""
     del stage
     if dataset.num_nodes == 0:
         raise ValueError("A nonempty graph is required")
-    dag = transitive_closure_pairs(dataset)
+    dag = transitive_closure_pairs(dataset) if closure is None else closure
     device = torch.device(args.device)
     method = args.training_method
     n, d = dataset.num_nodes, args.embedding_dim
@@ -602,6 +615,8 @@ def fit_sota(dataset, args, root, stage):
             batch_size=args.batch_size, n_neg=args.negative_samples, tc_cap=tc_cap,
             device=device, seed=args.seed,
         )
+        if not np.isfinite(points).all():
+            raise FloatingPointError("transitive_sampled produced nonfinite coordinates")
         anchor = None if (args.geometry == "euclidean" and args.euclidean_root == "trainable") else root
         with torch.random.fork_rng(devices=[]):
             model = create_embedding(n, d, args.geometry, args.curvature, anchor, args.euclidean_distance_scale)
@@ -619,6 +634,8 @@ def fit_sota(dataset, args, root, stage):
 
     if method == "entailment_cones":
         points, losses = _run_entailment_cones(dag, dataset, args, root, device)
+        if not np.isfinite(points).all():
+            raise FloatingPointError("entailment_cones produced nonfinite coordinates")
         with torch.random.fork_rng(devices=[]):
             model = create_embedding(n, d, "hyperbolic", args.curvature, None, args.euclidean_distance_scale)
         with torch.no_grad():
@@ -637,6 +654,8 @@ def fit_sota(dataset, args, root, stage):
         return model.eval(), details
 
     points, losses = _run_gumbel_boxes(dag, args, root, device)
+    if not np.isfinite(points).all():
+        raise FloatingPointError("gumbel_boxes produced nonfinite coordinates")
     with torch.random.fork_rng(devices=[]):
         model = create_embedding(n, d, "euclidean", args.curvature, None, args.euclidean_distance_scale)
     with torch.no_grad():
