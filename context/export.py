@@ -141,6 +141,10 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
                 "effective_curvature_magnitude": info["curvature"], "distance_scale": info["distance_scale"],
                 "dimensions": info["embedding_dim"], "nodes": len(ids), "dtype": str(values.dtype),
                 "selected_epoch": epoch, "graph_root_index": graph_root_index, "root_index": root}
+    if model.geometry == "hyperbolic" and info["curvature"] is not None:
+        scaled_r = torch.linalg.vector_norm(values.double(), dim=-1) * (float(info["curvature"]) ** 0.5)
+        manifest["max_scaled_radius"] = round(float(scaled_r.max().item()), 6) if len(scaled_r) else 0.0
+        manifest["boundary_saturated_gt_0_99_frac"] = round(float((scaled_r > 0.99).double().mean().item()), 6) if len(scaled_r) else 0.0
     _validate_export(ids, values, manifest)
     output = folder / "embedding.pt"
     atomic_save({"format_version": 1, **info, "graph_root_index": graph_root_index, "epoch": epoch,

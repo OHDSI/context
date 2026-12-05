@@ -12,7 +12,7 @@ from context.export import atomic_save, file_sha
 
 def fit_identity(args, graph_digest, fixed_rates, selection_identity):
     locations = {"resume", "checkpoint_interval", "output_directory", "experiment_id", "graph_file", "concept_map",
-                 "relationship_file_path", "hierarchy_file_path", "concept_id_file", "edges", "nodes"}
+                 "relationship_file_path", "hierarchy_file_path", "concept_id_file", "edges", "nodes", "init_embedding"}
     settings = {name: value for name, value in vars(args).items() if name not in locations}
     if settings["root_node_label"] is not None:
         settings["root_node_label"] = str(settings["root_node_label"])

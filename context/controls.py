@@ -36,7 +36,7 @@ def _degree_groups(source, graph_file, ids, metadata):
     return incoming * (outgoing_bin.max() + 1) + outgoing_bin
 
 
-def permute_embedding(source, destination, *, seed=1, matching="none", graph_file=None, write_tsv=False):
+def permute_embedding(source, destination, *, seed=1, matching="none", graph_file=None, observed_ids=None, strata=None, write_tsv=False):
     source, destination = Path(source), Path(destination)
     source_sha = file_sha(source)
     payload = load_embedding(source)
@@ -46,8 +46,24 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
     if matching not in ("none", "degree"):
         raise ValueError("matching must be none or degree")
     groups = _degree_groups(source, graph_file, ids, meta) if matching == "degree" else np.zeros(len(ids), dtype=np.int64)
-    fixed = [row for row in (meta.get("root_index"), meta.get("graph_root_index")) if row is not None]
-    eligible = np.flatnonzero(~np.isin(np.arange(len(ids)), fixed))
+    if strata is not None:
+        raw_vals = [strata.get(cid, None) for cid in ids]
+        codes, lookup = [], {}
+        for val in raw_vals:
+            code = lookup.get(val)
+            if code is None:
+                code = len(lookup)
+                lookup[val] = code
+            codes.append(code)
+        ext = np.asarray(codes, dtype=np.int64)
+        span = int(groups.max() - groups.min() + 2) if len(groups) else 1
+        groups = ext * span + (groups - groups.min())
+    fixed = {row for row in (meta.get("root_index"), meta.get("graph_root_index")) if row is not None}
+    if observed_ids is not None:
+        obs_set = set(observed_ids)
+        eligible = np.array([i for i, cid in enumerate(ids) if i not in fixed and cid in obs_set], dtype=np.int64)
+    else:
+        eligible = np.flatnonzero(~np.isin(np.arange(len(ids)), sorted(fixed)))
     order = eligible[np.argsort(groups[eligible], kind="stable")]
     cuts = np.flatnonzero(np.diff(groups[order])) + 1
     permutation = np.arange(len(ids), dtype=np.int64)
@@ -82,7 +98,12 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
                     "source_sha256": source_sha, "graph_sha256": meta.get("graph_sha256"),
                     "source_training_scope": meta.get("training_scope"), "split_sha256": meta.get("split_sha256"),
                     "matching": matching, "seed": seed, "rows_reassigned": int(np.count_nonzero(permutation != np.arange(len(ids)))),
-                    "rows_with_changed_vector": different, "permutation_sha256": file_sha(stage / "permutation.npy")}
+                    "rows_observed": int(len(eligible)), "rows_with_changed_vector": different,
+                    "changed_vector_fraction": round(different / max(len(eligible), 1), 6),
+                    "permutation_sha256": file_sha(stage / "permutation.npy")}
+            for key in ("representation_format", "box_dim", "box_beta", "box_temp", "cone_aperture"):
+                if key in meta:
+                    info[key] = meta[key]
             export_embedding(stage, model, ids, labels, meta.get("selected_epoch"), graph_root_index=meta.get("graph_root_index"),
                              provenance=info, write_tsv=write_tsv)
             stage.rename(destination)

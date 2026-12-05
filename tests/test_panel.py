@@ -7,6 +7,7 @@ from context import panel
 from context.classical import METHODS
 from context.export import load_embedding
 from context.graph import Graph
+from context.sota import SOTA_METHODS
 
 
 @pytest.fixture
@@ -34,8 +35,8 @@ def vocabulary(tmp_path):
 
 def test_packaged_template_contains_every_method():
     settings = [arm["settings"] for arm in panel.plan()["arms"]]
-    assert {arm["training_method"] for arm in settings} == {"sampled", "landmark", *METHODS}
-    assert {arm["training_method"] for arm in settings if arm["geometry"] == "both"} == {"sampled", "landmark"}
+    assert {arm["training_method"] for arm in settings} == {"sampled", "landmark", *METHODS, *SOTA_METHODS}
+    assert {arm["training_method"] for arm in settings if arm["geometry"] == "both"} == {"sampled", "landmark", "transitive_sampled"}
 
 
 @pytest.mark.parametrize("change", ["repeated_arm", "reserved_name", "mixed_partition", "mixed_width", "duplicate_shuffle", "owned_path"])

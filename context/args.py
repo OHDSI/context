@@ -65,11 +65,12 @@ class Args:
     write_tsv: bool = field(default=True, metadata={"help": "Write projector TSV files alongside the ID-keyed tensor export."})
     threads: int | None = field(default=None, metadata={"help": "CPU threads used by PyTorch during fitting."})
     keep_eval_models: bool = field(default=True, metadata={"help": "Retain checkpoints from every scored epoch in addition to the selected model."})
-    training_method: Literal["sampled", "landmark", "random", "adjacency_svd", "laplacian", "fastrp", "ancestor", "hope", "deepwalk", "node2vec", "order", "graph_autoencoder"] = "sampled"
+    training_method: Literal["sampled", "landmark", "random", "adjacency_svd", "laplacian", "fastrp", "ancestor", "hope", "deepwalk", "node2vec", "order", "graph_autoencoder", "transitive_sampled", "entailment_cones", "gumbel_boxes"] = "sampled"
     landmarks: int | None = field(default=None, metadata={"help": "Graph landmark budget. Default is max(64, 2 × embedding dimension + 1), capped at the number of concepts."})
     landmark_edge_length: float | None = field(default=None, metadata={"help": "Target distance per training-graph hop. By default use one for Euclidean and an automatically bounded length for hyperbolic space."})
     diffusion_steps: int = 3
     degree_exponent: float = -0.5
+    fastrp_identity_mix: float = field(default=0.0, metadata={"help": "Optional hop-0 concept identity residual in [0, 1] for FastRP to break leaf ties."})
     ancestor_decay: float = 0.5
     ancestor_mix: float = 0.5
     katz_beta: float = 0.1
@@ -80,6 +81,7 @@ class Args:
     walk_length: int = 24
     walk_window: int = 5
     walk_epochs: int = 5
+    walk_fresh_epochs: bool = field(default=False, metadata={"help": "Reseed walk generation per epoch (checkpoint-safe) instead of repeating one fixed walk corpus."})
     walk_negatives: int = 5
     return_p: float = 1.0
     inout_q: float = 0.5
@@ -88,3 +90,10 @@ class Args:
     gae_lr: float = 0.01
     gae_edge_budget: int = 32768
     gae_negatives: int = 1
+    transitive_samples_per_epoch: int | None = field(default=None, metadata={"help": "Optional per-epoch cap on multi-hop transitive pairs for SOTA methods."})
+    cone_aperture: float = field(default=0.1, metadata={"help": "Aperture constant K in (0, 0.9) for hyperbolic entailment cones."})
+    cone_margin: float = field(default=0.25, metadata={"help": "Negative angle-excess margin for hyperbolic entailment cones."})
+    cone_distance_weight: float = field(default=0.15, metadata={"help": "Auxiliary Poincaré distance weight during entailment cone optimization."})
+    init_embedding: str | None = field(default=None, metadata={"help": "Optional hyperbolic embedding.pt path to warm-start entailment cones."})
+    box_beta: float = field(default=0.05, metadata={"help": "Gumbel intersection temperature for smooth box embeddings."})
+    box_temp: float = field(default=0.25, metadata={"help": "Softplus volume temperature for smooth box embeddings."})

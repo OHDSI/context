@@ -1,6 +1,7 @@
 import json
 import math
 import shutil
+import warnings
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from filelock import FileLock
 
 from context.args import Args
 from context.classical import METHODS, fit_classical, validate_settings
+from context.sota import SOTA_METHODS, fit_sota, transitive_closure_pairs, validate_sota_settings
 from context.dataset import GraphEdges, GraphEmbeddingDataset
 from context.eval import evaluate_model
 from context.export import concept_labels, export_embedding, file_sha, load_model, save_checkpoint
@@ -85,6 +87,15 @@ def _validate(args):
             raise ValueError("Landmark shortest paths and spectral fitting run on CPU. Use --device cpu.")
     elif args.training_method == "sampled":
         _validate_sampled(args)
+        if args.directed:
+            warnings.warn(
+                "sampled uses symmetric L2/Poincaré distances; directed=True only masks forward edges "
+                "and pushes internal nodes away from their parents during negative sampling. Use directed=False.",
+                UserWarning,
+                stacklevel=2,
+            )
+    elif args.training_method in SOTA_METHODS:
+        validate_sota_settings(args)
     elif args.training_method in METHODS:
         validate_settings(args)
     else:
@@ -245,14 +256,19 @@ def _train_geometries(args, fixed_rates, selection_identity):
             labels = (concept_labels(dataset.concept_ids, args.concept_map) if args.concept_map else
                       [display_labels.get(node, str(node)) for node in dataset.concept_ids])
         label_digest = file_sha(args.concept_map) if args.concept_map else None
+        init_digest = file_sha(args.init_embedding) if args.init_embedding else None
         geometries = ("hyperbolic", "euclidean") if args.geometry == "both" else (args.geometry,)
         records = []
         basis = None
+        closure = None
         for geometry in geometries:
             settings = geometry_settings(args, geometry)
             destination = output_folder(settings, geometry)
             destination.mkdir(parents=True, exist_ok=True)
-            identity = fit_identity(settings, graph_digest, fixed_rates, {"selection": selection_identity, "labels": label_digest})
+            extra_id = {"selection": selection_identity, "labels": label_digest}
+            if init_digest is not None:
+                extra_id["init_embedding"] = init_digest
+            identity = fit_identity(settings, graph_digest, fixed_rates, extra_id)
             stage = matching_stage(destination, identity) if args.resume else None
             if args.resume:
                 cached = completed_records(stage if stage is not None else destination, identity)
@@ -276,6 +292,10 @@ def _train_geometries(args, fixed_rates, selection_identity):
                             budget = settings.landmarks or max(64, 2 * settings.embedding_dim + 1)
                             basis = landmark_distances(dataset, root, budget, settings.seed)
                         model, details = fit_coordinates(basis, settings, root)
+                    elif settings.training_method in SOTA_METHODS:
+                        if closure is None:
+                            closure = transitive_closure_pairs(dataset)
+                        model, details = fit_sota(dataset, settings, root, stage, closure=closure)
                     else:
                         model, details = fit_classical(dataset, settings, root, stage)
                     fitted = _export_representation(settings, dataset, model, details, root, labels, stage, graph_digest, partition, selection_identity)

@@ -185,7 +185,7 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
 
 def main():
     parser = argparse.ArgumentParser(description="Prepare matched concept embeddings from one taxonomy.")
-    parser.add_argument("--template", type=Path, help="Panel JSON. Defaults to the bundled twelve-method template.")
+    parser.add_argument("--template", type=Path, help="Panel JSON. Defaults to the bundled fifteen-method template.")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--edges", type=Path, help="Parent-child CSV or TSV")
     inputs.add_argument("--graph", type=Path, help="Trusted context graph pickle")
