@@ -21,6 +21,7 @@ class WalkCorpus:
         self.degree = np.diff(adjacency.indptr)
         self.active = np.flatnonzero(self.degree)
         self.args = args
+        self.epoch_offset = 0
         biased = args.training_method == "node2vec" and (args.return_p != 1 or args.inout_q != 1)
         self.keys = None
         if biased:
@@ -61,7 +62,8 @@ class WalkCorpus:
         return chosen
 
     def __iter__(self):
-        rng = np.random.default_rng(self.args.seed)
+        offset = self.epoch_offset if getattr(self.args, "walk_fresh_epochs", False) else 0
+        rng = np.random.default_rng(self.args.seed + offset)
         for _ in range(self.args.walks_per_node):
             order = rng.permutation(self.active)
             for start in range(0, len(order), 2048):
@@ -101,6 +103,7 @@ def walk_coordinates(dataset, args, stage):
         model.build_vocab(corpus)
         model.context_walk_epoch = 0
     for epoch in range(model.context_walk_epoch + 1, args.walk_epochs + 1):
+        corpus.epoch_offset = epoch - 1
         span = .025 - .0001
         model.train(corpus, total_examples=model.corpus_count, epochs=1, start_alpha=.025 - span * (epoch - 1) / args.walk_epochs,
                     end_alpha=.025 - span * epoch / args.walk_epochs)

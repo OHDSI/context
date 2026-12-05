@@ -1,0 +1,235 @@
+import json
+from dataclasses import replace
+import warnings
+
+import duckdb
+import numpy as np
+import polars as pl
+import pytest
+import rustworkx as rx
+import torch
+
+from context.args import Args
+from context.controls import permute_embedding
+from context.dataset import GraphEdges
+from context.export import load_embedding
+from context.graph import Graph
+from context.ranking import METHOD_CATALOG, format_ranking_table, rank_methods, recommend_method
+from context.sota import (
+    SOTA_METHODS,
+    box_intersection,
+    box_log_probability,
+    cone_energy,
+    fit_sota,
+    split_box_coordinates,
+    transitive_closure_pairs,
+)
+from context.taxonomy import duckdb_omop_taxonomy
+from context.train import _validate, output_folder, train
+from context.walks import WalkCorpus
+
+
+@pytest.fixture
+def dag_graph_file(tmp_path):
+    """Multi-parent 15-node clinical-style DAG (root 0, depth 3, diamond intersections)."""
+    edges = [
+        (0, 1), (0, 2), (0, 3),
+        (1, 4), (1, 5), (2, 5), (2, 6), (3, 7), (3, 8),
+        (4, 9), (5, 10), (6, 10), (5, 11), (7, 12), (8, 13), (8, 14),
+    ]
+    df = pl.DataFrame([(p, c, 1) for p, c in edges], schema=["parent", "child", "weight"], orient="row")
+    graph = Graph(df)
+    path = tmp_path / "dag.pkl"
+    graph.save(path)
+    return path, edges
+
+
+def test_transitive_closure_exact_and_rejects_cycles():
+    g = rx.PyDiGraph()
+    g.add_nodes_from([10, 20, 30, 40])
+    g.add_edges_from_no_data([(0, 1), (1, 2), (0, 3), (3, 2)])
+    dag = transitive_closure_pairs(GraphEdges(g, directed=True))
+    tc = set(zip(dag["tc_anc"].tolist(), dag["tc_desc"].tolist()))
+    assert tc == {(0, 1), (1, 2), (0, 2), (0, 3), (3, 2)}
+    mh = set(zip(dag["mh_anc"].tolist(), dag["mh_desc"].tolist()))
+    assert mh == {(0, 2)}
+
+    cyclic = rx.PyDiGraph()
+    cyclic.add_nodes_from([0, 1])
+    cyclic.add_edges_from_no_data([(0, 1), (1, 0)])
+    with pytest.raises(ValueError, match="acyclic"):
+        transitive_closure_pairs(GraphEdges(cyclic, directed=True))
+
+
+def test_transitive_sampled_both_geometries_and_resume(dag_graph_file, tmp_path):
+    graph_path, _ = dag_graph_file
+    opts = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="trans", training_method="transitive_sampled", geometry="both",
+        root_node_label=0, embedding_dim=8, curvature=0.05, epochs=15, learning_rate=0.03,
+        negative_samples=5, batch_size=32, eval_interval=0, write_tsv=False, seed=7,
+    )
+    train(opts)
+    for geom in ("hyperbolic", "euclidean"):
+        art = load_embedding(output_folder(opts, geom) / "embedding.pt", geometry=geom)
+        assert art["embeddings"].shape == (15, 8)
+        assert torch.isfinite(art["embeddings"]).all()
+        assert art["root_index"] == 0 and torch.count_nonzero(art["embeddings"][0]) == 0
+        if geom == "hyperbolic":
+            assert art["metadata"]["boundary_saturated_gt_0_99_frac"] == 0.0
+    # Resume hits verified cache without error
+    train(replace(opts, resume=True))
+
+
+def test_entailment_cones_asymmetric_subsumption(dag_graph_file, tmp_path):
+    graph_path, edges = dag_graph_file
+    opts = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="cones", training_method="entailment_cones", geometry="hyperbolic",
+        root_node_label=0, embedding_dim=8, curvature=0.05, epochs=40, learning_rate=0.02,
+        negative_samples=4, batch_size=32, eval_interval=0, write_tsv=False, seed=11,
+    )
+    train(opts)
+    art = load_embedding(output_folder(opts, "hyperbolic") / "embedding.pt", geometry="hyperbolic")
+    pts = art["embeddings"].double()
+    assert pts.shape == (15, 8) and art["metadata"]["representation_format"] == "hyperbolic_entailment_cone"
+    assert art["metadata"]["graph_root_index"] == 0 and art["root_index"] is None
+    p_idx = torch.tensor([p for p, _ in edges])
+    c_idx = torch.tensor([c for _, c in edges])
+    e_fwd = cone_energy(pts[p_idx], pts[c_idx], curvature=0.05, aperture=0.1)
+    e_rev = cone_energy(pts[c_idx], pts[p_idx], curvature=0.05, aperture=0.1)
+    assert float(e_fwd.mean()) < float(e_rev.mean()) * 0.5
+
+
+def test_gumbel_boxes_asymmetric_and_multiparent_intersection(dag_graph_file, tmp_path):
+    graph_path, edges = dag_graph_file
+    opts = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="boxes", training_method="gumbel_boxes", geometry="euclidean",
+        root_node_label=0, embedding_dim=12, epochs=60, learning_rate=0.03,
+        negative_samples=4, batch_size=32, eval_interval=0, write_tsv=False, seed=13,
+    )
+    train(opts)
+    art = load_embedding(output_folder(opts, "euclidean") / "embedding.pt", geometry="euclidean")
+    assert art["embeddings"].shape == (15, 12)
+    assert art["metadata"]["representation_format"] == "gumbel_box_center_log_delta"
+    assert art["metadata"]["box_dim"] == 6
+    lo, hi = split_box_coordinates(art["embeddings"].double())
+    p_idx = torch.tensor([p for p, _ in edges])
+    c_idx = torch.tensor([c for _, c in edges])
+    lp_fwd = box_log_probability(lo[p_idx], hi[p_idx], lo[c_idx], hi[c_idx])
+    lp_rev = box_log_probability(lo[c_idx], hi[c_idx], lo[p_idx], hi[p_idx])
+    assert float(lp_fwd.mean()) > float(lp_rev.mean()) + 1.0
+    # Multi-parent node 5 has parents 1 and 2; test smooth intersection box helper
+    lo_int, hi_int = box_intersection(lo[1], hi[1], lo[2], hi[2])
+    p_child = float(torch.exp(box_log_probability(lo_int, hi_int, lo[5], hi[5])))
+    p_unrelated = float(torch.exp(box_log_probability(lo_int, hi_int, lo[13], hi[13])))
+    assert p_child > p_unrelated
+
+
+@pytest.mark.parametrize("method,geom", [
+    ("transitive_sampled", "hyperbolic"),
+    ("transitive_sampled", "euclidean"),
+    ("entailment_cones", "hyperbolic"),
+    ("gumbel_boxes", "euclidean"),
+])
+def test_sota_single_node_without_edges(method, geom, tmp_path):
+    g = rx.PyDiGraph()
+    g.add_node(42)
+    opts = Args(training_method=method, geometry=geom, embedding_dim=4, epochs=2, curvature=0.05)
+    model, _ = fit_sota(GraphEdges(g), opts, 0, tmp_path)
+    assert model.coordinates().shape == (1, 4) and torch.isfinite(model.coordinates()).all()
+
+
+def test_sota_validation_guards():
+    with pytest.raises(ValueError, match="hyperbolic"):
+        _validate(Args(training_method="entailment_cones", geometry="euclidean", embedding_dim=4))
+    with pytest.raises(ValueError, match="even"):
+        _validate(Args(training_method="gumbel_boxes", geometry="euclidean", embedding_dim=5))
+    with pytest.raises(ValueError, match="euclidean"):
+        _validate(Args(training_method="gumbel_boxes", geometry="hyperbolic", embedding_dim=4))
+
+
+def test_surgical_fixes_walks_fastrp_warnings_controls_and_duckdb(dag_graph_file, tmp_path):
+    graph_path, _ = dag_graph_file
+
+    # 1. directed=True warning on symmetric sampled
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _validate(Args(training_method="sampled", directed=True))
+    assert any("symmetric" in str(w.message).lower() for w in caught)
+
+    # 2. FastRP identity mix removes identical-parent leaf collisions
+    leaf_edges = [(0, 1), (1, 2), (1, 3), (1, 4)]
+    lg = Graph(pl.DataFrame([(p, c, 1) for p, c in leaf_edges], schema=["parent", "child", "weight"], orient="row"))
+    lp = tmp_path / "leaves.pkl"
+    lg.save(lp)
+    base = Args(graph_file=str(lp), graph_id="full", output_directory=str(tmp_path), experiment_id="frp0",
+                training_method="fastrp", geometry="euclidean", embedding_dim=8, eval_interval=0, write_tsv=False, seed=3)
+    train(base)
+    mix = replace(base, experiment_id="frp25", fastrp_identity_mix=0.25)
+    train(mix)
+    v0 = load_embedding(output_folder(base, "euclidean") / "embedding.pt")["embeddings"]
+    v25 = load_embedding(output_folder(mix, "euclidean") / "embedding.pt")["embeddings"]
+    assert torch.allclose(v0[2], v0[3])
+    assert not torch.allclose(v25[2], v25[3])
+
+    # 3. WalkCorpus fresh epochs opt-in
+    g = Graph.load(graph_path).full_graph
+    adj = GraphEdges(g).adjacency(False)
+    c_fixed = WalkCorpus(adj, Args(training_method="deepwalk", walks_per_node=2, walk_length=4, seed=5, walk_fresh_epochs=False))
+    c_fresh = WalkCorpus(adj, Args(training_method="deepwalk", walks_per_node=2, walk_length=4, seed=5, walk_fresh_epochs=True))
+    c_fixed.epoch_offset = 0
+    w0_fixed = list(c_fixed)
+    c_fixed.epoch_offset = 1
+    assert list(c_fixed) == w0_fixed
+    c_fresh.epoch_offset = 0
+    w0_fresh = list(c_fresh)
+    c_fresh.epoch_offset = 1
+    assert list(c_fresh) != w0_fresh
+
+    # 4. controls.py observed_ids + strata
+    src_pt = output_folder(mix, "euclidean") / "embedding.pt"
+    info = permute_embedding(
+        src_pt, tmp_path / "perm-obs", seed=9, matching="none",
+        observed_ids=[2, 3, 4], strata={2: 1, 3: 1, 4: 1},
+    )
+    assert info["rows_observed"] == 3 and info["changed_vector_fraction"] == 1.0
+    perm = np.load(tmp_path / "perm-obs/permutation.npy")
+    assert perm[0] == 0 and perm[1] == 1
+
+    # 5. duckdb_omop_taxonomy read-only extraction
+    db_path = tmp_path / "vocab.duckdb"
+    con = duckdb.connect(str(db_path))
+    con.execute("CREATE SCHEMA cdm")
+    con.execute("CREATE TABLE cdm.concept (concept_id BIGINT, vocabulary_id VARCHAR, standard_concept VARCHAR, invalid_reason VARCHAR)")
+    con.execute("CREATE TABLE cdm.concept_relationship (concept_id_1 BIGINT, concept_id_2 BIGINT, relationship_id VARCHAR, invalid_reason VARCHAR)")
+    con.executemany("INSERT INTO cdm.concept VALUES (?, ?, ?, ?)", [
+        (441840, "SNOMED", "S", None),
+        (100, "SNOMED", "S", None),
+        (200, "SNOMED", "S", None),
+        (999, "SNOMED", "S", "D"),
+    ])
+    con.executemany("INSERT INTO cdm.concept_relationship VALUES (?, ?, ?, ?)", [
+        (100, 441840, "Is a", None),
+        (200, 100, "Is a", None),
+        (999, 100, "Is a", None),
+    ])
+    con.close()
+    table, ids, summary = duckdb_omop_taxonomy(db_path, root=441840, scope="subtree")
+    assert set(ids.tolist()) == {441840, 100, 200}
+    assert set(table.rows()) == {(441840, 100), (100, 200)}
+    assert "DuckDB" in summary["edge_source"]
+
+
+def test_method_ranking_catalog_complete():
+    assert len(METHOD_CATALOG) == 18
+    methods = {row["method"] for row in METHOD_CATALOG}
+    assert {"sampled", "landmark", *SOTA_METHODS}.issubset(methods)
+    for crit in ("overall", "local_1hop", "global_metric", "asymmetric_subsumption", "multiparent_dag", "low_dim", "speed"):
+        ranked = rank_methods(crit)
+        assert len(ranked) == 18
+        assert ranked[0]["scores"][crit] >= ranked[-1]["scores"][crit]
+    assert recommend_method("asymmetric_subsumption")["method"] in ("gumbel_boxes", "entailment_cones")
+    assert recommend_method("global_metric")["method"] == "landmark"
+    assert "Method" in format_ranking_table("overall")

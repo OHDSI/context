@@ -1,10 +1,45 @@
 # OHDSI/context
 
-Train node embeddings from a parent–child taxonomy in Euclidean space or a Poincaré ball. Select one of twelve methods with `--training_method`. Sampled neighbor ranking and landmark fitting each support both geometries, giving fourteen method and geometry combinations in total. The default is sampled neighbor ranking in the Poincaré ball.
+Train node embeddings from a parent–child taxonomy in Euclidean space or a Poincaré ball. Select one of fifteen methods with `--training_method` (twelve original methods plus three SOTA DAG-native methods: `transitive_sampled`, `entailment_cones`, and `gumbel_boxes`). Sampled neighbor ranking, transitive-closure sampled ranking, and landmark fitting each support both geometries, giving eighteen method and geometry combinations in total. Run `python -m context.ranking` to inspect empirical rankings and guidance for each use case. The default is sampled neighbor ranking in the Poincaré ball.
 
 For ten methods, `context` implements the algorithm using NumPy, SciPy, rustworkx or PyTorch, with HyPLL for sampled Poincaré training. For DeepWalk and node2vec, `context` generates the graph walks and Gensim’s `Word2Vec` trains the embeddings. Install the optional `walks` extra with `uv sync --frozen --extra walks` to enable these two methods.
 
-[Package workflow](#package-overview) · [Python class diagram](#core-python-classes)
+[Package workflow](#package-overview) · [Method selection & ranking](#which-method-should-i-use) · [SOTA DAG methods](#sota-dag-methods) · [Python class diagram](#core-python-classes)
+
+## Which method should I use?
+
+All eighteen method–geometry pairs are retained for completeness and benchmarked on a 140,039-node active SNOMED CT `Clinical finding` DAG (`279,043` direct edges, `3,181,015` transitive pairs). Run `uv run --frozen python -m context.ranking --criterion <overall|local_1hop|global_metric|asymmetric_subsumption|multiparent_dag|low_dim|speed>` to query scores programmatically via `context.ranking`.
+
+| Rank | Method | Geometry | Tier | Overall | Best for | Key caveat |
+| ---: | --- | --- | --- | ---: | --- | --- |
+| 1 | `sampled` | `hyperbolic` | Recommended | 95 | Best all-round & #1 low-dim (`d=16`) single-vector embedding | Use `--curvature 0.02`–`0.05` on deep DAGs (`c=1.0` saturates float32 ball) & `--directed false` |
+| 2 | `transitive_sampled` | `hyperbolic` | Recommended | 93 | Multi-hop ancestry (`Anc2–4 AUROC 0.999`) in Poincaré ball | Requires an acyclic DAG; use `--curvature 0.05` |
+| 3 | `gumbel_boxes` | `euclidean` | Recommended | 92 | #1 directed subsumption (`AUROC 1.000`) & multi-parent intersections | Even `embedding_dim` (`[center, log_delta]`); use `context.sota.box_log_probability` |
+| 4 | `deepwalk` | `euclidean` | Recommended | 91 | #1 CPU-only Euclidean local+global balance (`SP 0.686`) | Pass `--walk_fresh_epochs true` and `--threads >= 4` |
+| 5 | `entailment_cones` | `hyperbolic` | Recommended | 90 | #1 single-vector Poincaré coordinates with directed entailment cones | Cone spreading lowers symmetric 1-hop kNN MRR; score with `context.sota.cone_energy` |
+| 6 | `transitive_sampled` | `euclidean` | Recommended | 89 | High-precision Euclidean (`1h-MRR 0.767`) + `Anc2–4 0.999` | Moderate global `SP-ρ` (`0.223`); fixes direct `sampled` Euclidean global collapse |
+| 7 | `sampled` | `euclidean` | Recommended | 87 | #1 1-hop local & multi-parent precision (`1h-MRR 0.900, MP-W 4.0`) | Global `SP-ρ` collapses (`-0.041`) without transitive closure |
+| 8 | `node2vec` | `euclidean` | Recommended | 85 | High-ancestry mid-dim (`d=32`) CPU walk embeddings (`Anc2–4 0.965`) | Prefer `--inout_q 1.0 --walk_fresh_epochs true` |
+| 9 | `landmark` | `hyperbolic` | Situational | 76 | #1 global shortest-path metric (`SP-ρ 0.934`) in ~40s CPU | Hard `34%` collision floor on identical-parent leaves |
+| 10 | `landmark` | `euclidean` | Situational | 74 | #2 global shortest-path metric (`SP-ρ 0.859`) in ~40s CPU | Same `34%` identical-parent leaf collision floor |
+| 11 | `fastrp` | `euclidean` | Situational | 68 | #1 ultra-fast prototyping (1–2s CPU) | Set `--fastrp_identity_mix 0.25` to eliminate `22.8%` leaf collisions |
+| 12 | `ancestor` | `euclidean` | Situational | 64 | Fast (1.3s CPU) zero-collision multi-parent pooling | Reach bounded by `--diffusion_steps` |
+| 13 | `laplacian` | `euclidean` | Situational | 56 | Smooth global spectral coordinates (~10s CPU) | `37%` leaf collisions; slow eigensolver at high `d` |
+| 14 | `order` | `euclidean` | Avoid (large DAG) | 44 | Exact coordinate-wise partial order baseline | Weak metric/multi-parent recall; prefer `gumbel_boxes` or `entailment_cones` |
+| 15 | `graph_autoencoder` | `euclidean` | Avoid (large DAG) | 30 | Small-graph GCN baseline | Global & ancestor collapse (`SP -0.174, Anc2–4 0.251`) on 140k DAG |
+| 16 | `hope` | `euclidean` | Avoid (large DAG) | 12 | Small shallow DAG Katz baseline | Collapses on deep 140k DAGs (`SP -0.483, MRR 0.008`) |
+| 17 | `adjacency_svd` | `euclidean` | Avoid (large DAG) | 10 | Small dense graph SVD baseline | Hub-dominated collapse (`SP -0.472, MRR 0.002`) on sparse taxonomies |
+| 18 | `random` | `euclidean` | Control | 1 | Mandatory null identity control | Intentionally edge-independent |
+
+## SOTA DAG methods
+
+Three DAG-native taxonomy methods complement the original twelve methods and support CPU, Apple MPS, and CUDA:
+
+- **`transitive_sampled`** (Nickel & Kiela 2017): Samples both direct edges and exact multi-hop transitive `(ancestor, descendant)` pairs with ancestor-masked negatives (`--geometry both|hyperbolic|euclidean`, recommended `--curvature 0.05`).
+- **`entailment_cones`** (Ganea et al. ICML 2018): Hyperbolic entailment cones in the Poincaré ball (`--geometry hyperbolic --curvature 0.05 --cone_aperture 0.1`), optionally warm-started via `--init_embedding`. Score directed subsumption with `context.sota.cone_energy(parent, child, curvature, aperture)`.
+- **`gumbel_boxes`** (Dasgupta et al. NeurIPS 2020): Smooth Gumbel box embeddings (`--geometry euclidean`, even `--embedding_dim` encoding `[center, log_delta]`). Decode boxes with `context.sota.split_box_coordinates`, intersect multiple parents with `context.sota.box_intersection`, and score directed containment $\log P(\text{parent}\mid\text{child})$ with `context.sota.box_log_probability`.
+
+For OMOP vocabularies stored in DuckDB, `context.taxonomy.duckdb_omop_taxonomy(duckdb_path, root=441840)` extracts the active hierarchy read-only from `cdm.concept` and `cdm.concept_relationship` without opening patient tables. For clinical downstream controls, `context.controls.permute_embedding` accepts `observed_ids` and external `strata` maps.
 
 ## Compare embedding methods on the same taxonomy
 

@@ -1,6 +1,7 @@
 import json
 import math
 import shutil
+import warnings
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from filelock import FileLock
 
 from context.args import Args
 from context.classical import METHODS, fit_classical, validate_settings
+from context.sota import SOTA_METHODS, fit_sota, validate_sota_settings
 from context.dataset import GraphEdges, GraphEmbeddingDataset
 from context.eval import evaluate_model
 from context.export import concept_labels, export_embedding, file_sha, load_model, save_checkpoint
@@ -85,6 +87,15 @@ def _validate(args):
             raise ValueError("Landmark shortest paths and spectral fitting run on CPU. Use --device cpu.")
     elif args.training_method == "sampled":
         _validate_sampled(args)
+        if args.directed:
+            warnings.warn(
+                "sampled uses symmetric L2/Poincaré distances; directed=True only masks forward edges "
+                "and pushes internal nodes away from their parents during negative sampling. Use directed=False.",
+                UserWarning,
+                stacklevel=2,
+            )
+    elif args.training_method in SOTA_METHODS:
+        validate_sota_settings(args)
     elif args.training_method in METHODS:
         validate_settings(args)
     else:
@@ -276,6 +287,8 @@ def _train_geometries(args, fixed_rates, selection_identity):
                             budget = settings.landmarks or max(64, 2 * settings.embedding_dim + 1)
                             basis = landmark_distances(dataset, root, budget, settings.seed)
                         model, details = fit_coordinates(basis, settings, root)
+                    elif settings.training_method in SOTA_METHODS:
+                        model, details = fit_sota(dataset, settings, root, stage)
                     else:
                         model, details = fit_classical(dataset, settings, root, stage)
                     fitted = _export_representation(settings, dataset, model, details, root, labels, stage, graph_digest, partition, selection_identity)

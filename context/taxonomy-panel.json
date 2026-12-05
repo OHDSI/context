@@ -18,7 +18,10 @@
     {"name": "topological-order", "settings": {"training_method": "order", "geometry": "euclidean"}},
     {"name": "graph-autoencoder", "settings": {"training_method": "graph_autoencoder", "geometry": "euclidean", "gae_hidden": 32, "gae_epochs": 50, "gae_edge_budget": 32768, "gae_lr": 0.01}},
     {"name": "deepwalk", "settings": {"training_method": "deepwalk", "geometry": "euclidean", "walks_per_node": 4, "walk_length": 24, "walk_window": 5, "walk_epochs": 5}},
-    {"name": "node2vec", "settings": {"training_method": "node2vec", "geometry": "euclidean", "walks_per_node": 4, "walk_length": 24, "walk_window": 5, "walk_epochs": 5, "walk_negatives": 5, "return_p": 1.0, "inout_q": 0.5}}
+    {"name": "node2vec", "settings": {"training_method": "node2vec", "geometry": "euclidean", "walks_per_node": 4, "walk_length": 24, "walk_window": 5, "walk_epochs": 5, "walk_negatives": 5, "return_p": 1.0, "inout_q": 0.5}},
+    {"name": "transitive-sampled", "settings": {"training_method": "transitive_sampled", "geometry": "both", "curvature": 0.05, "learning_rate": 0.03, "epochs": 40, "negative_samples": 16}},
+    {"name": "entailment-cones", "settings": {"training_method": "entailment_cones", "geometry": "hyperbolic", "curvature": 0.05, "learning_rate": 0.008, "epochs": 30, "negative_samples": 10}},
+    {"name": "gumbel-boxes", "settings": {"training_method": "gumbel_boxes", "geometry": "euclidean", "learning_rate": 0.02, "epochs": 40, "negative_samples": 10}}
   ],
   "permutations": [{"arm": "landmarks", "matching": "none", "seed": 521}, {"arm": "landmarks", "matching": "degree", "seed": 521}]
 }

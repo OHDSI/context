@@ -24,6 +24,8 @@ def validate_settings(args):
         raise ValueError("diffusion_steps must be positive")
     if method == "fastrp" and not math.isfinite(args.degree_exponent):
         raise ValueError("degree_exponent must be finite")
+    if method == "fastrp" and not (0 <= getattr(args, "fastrp_identity_mix", 0.0) <= 1):
+        raise ValueError("fastrp_identity_mix must lie in [0,1]")
     if method == "ancestor" and not (0 <= args.ancestor_mix <= 1 and 0 < args.ancestor_decay <= 1):
         raise ValueError("ancestor_mix must lie in [0,1] and ancestor_decay in (0,1]")
     if method == "hope" and (args.embedding_dim < 2 or not math.isfinite(args.katz_beta) or args.katz_beta <= 0):
@@ -76,9 +78,13 @@ def diffusion(dataset, args):
         for _ in range(args.diffusion_steps):
             moving = transition @ moving
             result += moving
-        return result / args.diffusion_steps, {"algorithm": "FastRP", "walk_direction": "undirected",
+        diffused = result / args.diffusion_steps
+        id_mix = float(getattr(args, "fastrp_identity_mix", 0.0))
+        if id_mix > 0:
+            diffused = (1.0 - id_mix) * diffused + id_mix * identity
+        return diffused, {"algorithm": "FastRP", "walk_direction": "undirected",
                "hop_weights": [1 / args.diffusion_steps] * args.diffusion_steps, "projection_density": 1/3,
-               "degree_exponent": args.degree_exponent}
+               "degree_exponent": args.degree_exponent, "fastrp_identity_mix": id_mix}
     moving = identity
     mass = np.ones(len(identity), dtype=np.float32)
     weighted = np.zeros_like(identity)

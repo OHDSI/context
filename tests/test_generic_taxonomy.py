@@ -104,7 +104,7 @@ def test_default_panel_handles_a_forest_without_a_universal_root(tmp_path):
     edges.write_text("parent,child\nA,B\nA,C\nX,Y\n")
     out = tmp_path / "panel"
     result = prepare(output=out, edges=edges)
-    assert len(result["representations"]) == 14 and len(result["controls"]) == 4
+    assert len(result["representations"]) == 18 and len(result["controls"]) == 4
     sources = {}
     for row in result["representations"] + result["controls"]:
         path = out / row["path"]
