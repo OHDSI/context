@@ -97,6 +97,11 @@ def validate_sota_settings(args):
 # Geometry-Orthogonal Primitives (Euclidean, Poincaré, Lorentz, Product, Cones, Disks, Boxes)
 # ---------------------------------------------------------------------------
 
+def _safe_norm(x: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
+    """NaN-safe Euclidean L2 norm (bounded gradient even when x == 0)."""
+    return torch.sqrt(torch.sum(x * x, dim=-1) + eps)
+
+
 def _poincare_distance(u: torch.Tensor, v: torch.Tensor, c: float) -> torch.Tensor:
     sqrt_c = math.sqrt(c)
     chord = torch.sqrt(torch.sum((u - v) ** 2, dim=-1) + 1e-12)
@@ -426,6 +431,34 @@ def _sample_masked_negatives(sources: np.ndarray, n_nodes: int, n_neg: int, bloc
     return negs
 
 
+def _inject_masked_siblings(
+    sources: np.ndarray,
+    negs: np.ndarray,
+    n_nodes: int,
+    blocked_sorted: np.ndarray,
+    sib_table: np.ndarray | None,
+    sib_len: np.ndarray | None,
+    hard_frac: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Replace up to `hard_frac` of negative slots with non-blocked sibling hard negatives."""
+    if sib_table is None or sib_len is None or hard_frac <= 0.0 or negs.shape[1] == 0:
+        return negs
+    n_hard = max(1, int(round(negs.shape[1] * hard_frac)))
+    lens = sib_len[sources]
+    has = lens > 0
+    if not np.any(has):
+        return negs
+    h_rows = np.flatnonzero(has)
+    slots = rng.integers(0, sib_table.shape[1], size=(len(h_rows), n_hard)) % lens[h_rows, None]
+    cand = sib_table[sources[h_rows, None], slots].astype(np.int64)
+    keys = sources[h_rows, None] * n_nodes + cand
+    pos = np.searchsorted(blocked_sorted, keys)
+    is_blocked = (pos < len(blocked_sorted)) & (blocked_sorted[np.minimum(pos, len(blocked_sorted) - 1)] == keys)
+    negs[h_rows, :n_hard] = np.where(is_blocked, negs[h_rows, :n_hard], cand)
+    return negs
+
+
 def _sample_hard_sibling_tensor(anchors: torch.Tensor, n_nodes: int, sib_table: torch.Tensor, sib_len: torch.Tensor, frac: float) -> torch.Tensor:
     unif = torch.randint(0, n_nodes, (len(anchors),), device=anchors.device, dtype=torch.long)
     if frac <= 0.0:
@@ -521,6 +554,7 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
 
     lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device) if basis is not None else None
     lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32)) if basis is not None else None
+    sib_table_np, sib_len_np = (build_sibling_table(dataset, seed=seed) if cfg.hard_negative_fraction > 0 else (None, None))
     co_p_t = torch.from_numpy(rel_bundle["co_attr_pairs"].astype(np.int64)).to(device) if (rel_bundle and len(rel_bundle["co_attr_pairs"])) else None
     dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
 
@@ -563,6 +597,7 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
                 hb = torch.from_numpy(hop_all[start:start + batch_size]).to(device)
                 fb = torch.from_numpy(fwd_all[start:start + batch_size]).to(device)
                 nb = _sample_masked_negatives(sb, n, n_neg, blocked, rng)
+                nb = _inject_masked_siblings(sb, nb, n, blocked, sib_table_np, sib_len_np, cfg.hard_negative_fraction, rng)
 
                 s_t = torch.from_numpy(sb).to(device)
                 d_t = torch.from_numpy(db).to(device)
@@ -584,12 +619,15 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
                 if cfg.radial_order_weight > 0 and fb.any():
                     if geom == "product" and prod_spec is not None:
                         s0, e0 = prod_spec[0][0]
-                        ru = torch.linalg.vector_norm(es[fb, s0:e0], dim=-1)
-                        rv = torch.linalg.vector_norm(ed[fb, s0:e0], dim=-1)
+                        bg0, bc0 = prod_spec[1][0], prod_spec[2][0]
+                        ru = _safe_norm(es[fb, s0:e0])
+                        rv = _safe_norm(ed[fb, s0:e0])
+                        r_step = (0.05 / math.sqrt(float(bc0))) if bg0 == "hyperbolic" else 0.1
                     else:
-                        ru = torch.linalg.vector_norm(es[fb], dim=-1)
-                        rv = torch.linalg.vector_norm(ed[fb], dim=-1)
-                    loss = loss + cfg.radial_order_weight * F.relu(ru - rv + 0.1 * hb[fb]).mean()
+                        ru = _safe_norm(es[fb])
+                        rv = _safe_norm(ed[fb])
+                        r_step = (0.05 / math.sqrt(float(curvature))) if geom == "hyperbolic" else 0.1
+                    loss = loss + cfg.radial_order_weight * F.relu(ru - rv + r_step * hb[fb]).mean()
                 if cfg.stress_weight > 0 and lm_rows_t is not None and lm_hops_t is not None:
                     bn = min(1024, len(sb))
                     ns = s_t[:bn]
@@ -604,13 +642,15 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
                     ri = torch.randint(0, len(co_p_t), (bs_r,), device=device)
                     ru_r, rv_r = co_p_t[ri, 0], co_p_t[ri, 1]
                     rn_r = torch.randint(0, n, (bs_r, min(10, n)), device=device)
+                    bad_rr = (rn_r == rv_r.unsqueeze(1)) | (rn_r == ru_r.unsqueeze(1))
                     eu_l = emb(ru_r)[:, s_last:e_last]
                     ev_l = emb(rv_r)[:, s_last:e_last]
                     en_l = emb(rn_r)[:, :, s_last:e_last]
                     dp_r = _geom_distance(eu_l, ev_l, bg_last, bc_last)
                     dn_r = _geom_distance(eu_l.unsqueeze(1).expand_as(en_l), en_l, bg_last, bc_last)
-                    loss = loss + 0.6 * F.cross_entropy(torch.cat([-dp_r.unsqueeze(1), -dn_r], dim=1) / 0.28,
-                                                        torch.zeros(bs_r, dtype=torch.long, device=device))
+                    logits_pr = torch.cat([-dp_r.unsqueeze(1), -dn_r], dim=1) / 0.28
+                    logits_pr[:, 1:] = logits_pr[:, 1:].masked_fill(bad_rr, -1e9)
+                    loss = loss + 0.6 * F.cross_entropy(logits_pr, torch.zeros(bs_r, dtype=torch.long, device=device))
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -792,8 +832,8 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                                 td_b = frac * (1.0 + 3.2 * sd)
                                 ta_b = frac * (1.0 + 3.2 * sa)
                             loss_rad = loss_rad + (
-                                F.smooth_l1_loss(torch.linalg.vector_norm(ed[:, s_b:e_b], dim=-1), td_b)
-                                + F.smooth_l1_loss(torch.linalg.vector_norm(ea[:, s_b:e_b], dim=-1), ta_b)
+                                F.smooth_l1_loss(_safe_norm(ed[:, s_b:e_b]), td_b)
+                                + F.smooth_l1_loss(_safe_norm(ea[:, s_b:e_b]), ta_b)
                             )
                         loss_rad = loss_rad / max(1, len(slices_p))
                     else:
@@ -801,7 +841,7 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                         base_r = (0.1 / math.sqrt(c)) if geom == "hyperbolic" else 1.0
                         tgt_d = base_r + rad_scale * sd
                         tgt_a = base_r + rad_scale * sa
-                        loss_rad = F.smooth_l1_loss(torch.linalg.vector_norm(ed, dim=-1), tgt_d) + F.smooth_l1_loss(torch.linalg.vector_norm(ea, dim=-1), tgt_a)
+                        loss_rad = F.smooth_l1_loss(_safe_norm(ed), tgt_d) + F.smooth_l1_loss(_safe_norm(ea), tgt_a)
                     loss = loss + cfg.depth_weight * (loss_ic + 0.7 * loss_rad)
 
                 if has_disk and raw_r is not None:
@@ -825,7 +865,7 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                     t_an = torch.randint(0, rel_bundle["n_attrs"], (bs_r, min(12, rel_bundle["n_attrs"])), device=device)
                     ecf = emb[t_cf]
                     lp_r = (ecf * attr_ctx[t_a]).sum(dim=-1, keepdim=True)
-                    ln_r = (ecf.unsqueeze(1) * attr_ctx[t_an]).sum(dim=-1)
+                    ln_r = (ecf.unsqueeze(1) * attr_ctx[t_an]).sum(dim=-1).masked_fill(t_an == t_a.unsqueeze(1), -1e9)
                     loss = loss + cfg.relation_weight * F.cross_entropy(torch.cat([lp_r, ln_r], dim=1), torch.zeros(bs_r, dtype=torch.long, device=device))
 
                 if cfg.relation_pair_weight > 0:
@@ -851,7 +891,7 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                     l_tn = torch.randint(0, lex_bundle["n_vocab"], (bs_l, min(12, lex_bundle["n_vocab"])), device=device)
                     ecf = emb[l_cf]
                     lp_l = (ecf * lex_ctx[l_tok]).sum(dim=-1, keepdim=True)
-                    ln_l = (ecf.unsqueeze(1) * lex_ctx[l_tn]).sum(dim=-1)
+                    ln_l = (ecf.unsqueeze(1) * lex_ctx[l_tn]).sum(dim=-1).masked_fill(l_tn == l_tok.unsqueeze(1), -1e9)
                     loss = loss + cfg.lexical_weight * F.cross_entropy(torch.cat([lp_l, ln_l], dim=1), torch.zeros(bs_l, dtype=torch.long, device=device))
 
                 opt.zero_grad(set_to_none=True)
@@ -999,7 +1039,8 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
                 neg_cone = _sample_hard_sibling_tensor(p_t, n, sib_table_t, sib_len_t, cfg.hard_negative_fraction)
                 en_c = emb(neg_cone)
                 e_neg = lorentz_cone_energy(ep, en_c, curvature=c, aperture=K) if geom == "lorentz" else cone_energy(ep, en_c, curvature=c, aperture=K)
-                loss = loss + 0.5 * F.relu(margin - e_neg).mean()
+                valid_cn = ((neg_cone != c_t) & (neg_cone != p_t)).float()
+                loss = loss + 0.5 * (F.relu(margin - e_neg) * valid_cn).sum() / valid_cn.sum().clamp(min=1.0)
 
                 if dist_w > 0.0:
                     valid_mask = has_neg[p_np]
@@ -1033,9 +1074,10 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
                     _project_cones_(emb.weight, c, r_min_p, 0.985, root)
                 else:
                     with torch.no_grad():
+                        max_norm_l = max(40.0, 4.0 * r_lo_l)
                         nrm = torch.linalg.vector_norm(emb.weight, dim=-1, keepdim=True).clamp(min=1e-6)
                         emb.weight.mul_(torch.clamp(r_lo_l / nrm, min=1.0))
-                        emb.weight.mul_(torch.clamp(40.0 / torch.linalg.vector_norm(emb.weight, dim=-1, keepdim=True).clamp(min=1e-6), max=1.0))
+                        emb.weight.mul_(torch.clamp(max_norm_l / torch.linalg.vector_norm(emb.weight, dim=-1, keepdim=True).clamp(min=1e-6), max=1.0))
                 total_loss += loss.detach() * len(p_np)
             sched.step()
             avg_loss = float(total_loss.item()) / len(anc)
@@ -1210,6 +1252,7 @@ def _run_gumbel_boxes(dag, dataset, args, cfg, root, device, rel_bundle=None):
 
     blocked = dag["blocked_sorted"]
     has_neg = dag["has_neg"]
+    sib_table_np, sib_len_np = (build_sibling_table(dataset, seed=args.seed) if cfg.hard_negative_fraction > 0 else (None, None))
     lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device) if basis is not None else None
     lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32)) if basis is not None else None
     tc_cap = 500_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
@@ -1244,6 +1287,7 @@ def _run_gumbel_boxes(dag, dataset, args, cfg, root, device, rel_bundle=None):
                 if np.any(valid_mask):
                     vp_np = p_np[valid_mask]
                     neg_np = _sample_masked_negatives(vp_np, n, args.negative_samples, blocked, rng)
+                    neg_np = _inject_masked_siblings(vp_np, neg_np, n, blocked, sib_table_np, sib_len_np, cfg.hard_negative_fraction, rng)
                     lo_pv, hi_pv = _box(torch.from_numpy(vp_np).to(device))
                     lo_nv, hi_nv = _box(torch.from_numpy(neg_np).to(device))
                     lp_neg = box_log_probability(
@@ -1256,8 +1300,8 @@ def _run_gumbel_boxes(dag, dataset, args, cfg, root, device, rel_bundle=None):
                         cp = centers(torch.from_numpy(vp_np).to(device))
                         cc = centers(torch.from_numpy(c_np[valid_mask]).to(device))
                         cn = centers(torch.from_numpy(neg_np).to(device))
-                        d_pos = torch.linalg.vector_norm(cp - cc, dim=-1, keepdim=True)
-                        d_neg = torch.linalg.vector_norm(cp.unsqueeze(1) - cn, dim=-1)
+                        d_pos = _safe_norm(cp - cc).unsqueeze(-1)
+                        d_neg = _safe_norm(cp.unsqueeze(1) - cn)
                         loss = loss + cfg.center_metric_weight * F.cross_entropy(
                             torch.cat([-d_pos, -d_neg], dim=1) / float(cfg.temperature),
                             torch.zeros(len(vp_np), dtype=torch.long, device=device),
@@ -1268,7 +1312,7 @@ def _run_gumbel_boxes(dag, dataset, args, cfg, root, device, rel_bundle=None):
                     ns = c_t[:bn]
                     lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
                     true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
-                    pred_d = torch.linalg.vector_norm(centers(ns) - centers(lm_rows_t[lcol]), dim=-1)
+                    pred_d = _safe_norm(centers(ns) - centers(lm_rows_t[lcol]))
                     loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
 
                 if triples_t is not None and cfg.relation_weight > 0:
@@ -1282,17 +1326,22 @@ def _run_gumbel_boxes(dag, dataset, args, cfg, root, device, rel_bundle=None):
                     d_na = F.softplus(attr_log_delta[t_na]) + 1e-4
                     lp_el_p = box_log_probability(attr_centers[t_a] - d_a, attr_centers[t_a] + d_a, mu_cf - d_cf, mu_cf + d_cf, beta, temp)
                     lp_el_n = box_log_probability(attr_centers[t_na] - d_na, attr_centers[t_na] + d_na, mu_cf - d_cf, mu_cf + d_cf, beta, temp)
-                    loss = loss + cfg.relation_weight * ((-lp_el_p).mean() + 0.5 * F.relu(lp_el_n + 2.5).mean())
+                    valid_na = (t_na != t_a).float()
+                    neg_el_term = (F.relu(lp_el_n + 2.5) * valid_na).sum() / valid_na.sum().clamp(min=1.0)
+                    loss = loss + cfg.relation_weight * ((-lp_el_p).mean() + 0.5 * neg_el_term)
 
                 if co_p_t is not None and cfg.relation_pair_weight > 0:
                     bs_co = min(1024, len(co_p_t))
                     ci = torch.randint(0, len(co_p_t), (bs_co,), device=device)
                     cu, cv = co_p_t[ci, 0], co_p_t[ci, 1]
                     cn_co = torch.randint(0, n, (bs_co, min(8, n)), device=device)
-                    d_cp = torch.linalg.vector_norm(centers(cu) - centers(cv), dim=-1, keepdim=True)
-                    d_cn = torch.linalg.vector_norm(centers(cu).unsqueeze(1) - centers(cn_co), dim=-1)
+                    bad_co = (cn_co == cv.unsqueeze(1)) | (cn_co == cu.unsqueeze(1))
+                    d_cp = _safe_norm(centers(cu) - centers(cv)).unsqueeze(-1)
+                    d_cn = _safe_norm(centers(cu).unsqueeze(1) - centers(cn_co))
+                    logits_co = torch.cat([-d_cp, -d_cn], dim=1) / 0.30
+                    logits_co[:, 1:] = logits_co[:, 1:].masked_fill(bad_co, -1e9)
                     loss = loss + cfg.relation_pair_weight * F.cross_entropy(
-                        torch.cat([-d_cp, -d_cn], dim=1) / 0.30,
+                        logits_co,
                         torch.zeros(bs_co, dtype=torch.long, device=device),
                     )
 

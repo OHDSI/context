@@ -137,8 +137,13 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     rng = np.random.default_rng(args.seed)
     w_init = model.coordinates().detach().cpu().clone()
     if cfg.jitter > 0:
-        jit_scale = cfg.jitter if geom != "hyperbolic" else min(cfg.jitter, 0.005 / math.sqrt(c))
-        w_init = w_init + torch.from_numpy(rng.normal(0.0, jit_scale, size=w_init.shape).astype(np.float32))
+        if geom == "product":
+            for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                j_blk = min(cfg.jitter, 0.005 / math.sqrt(bc)) if bg == "hyperbolic" else cfg.jitter
+                w_init[:, s:e] = w_init[:, s:e] + torch.from_numpy(rng.normal(0.0, j_blk, size=(n, e - s)).astype(np.float32))
+        else:
+            jit_scale = cfg.jitter if geom != "hyperbolic" else min(cfg.jitter, 0.005 / math.sqrt(c))
+            w_init = w_init + torch.from_numpy(rng.normal(0.0, jit_scale, size=w_init.shape).astype(np.float32))
         if root is not None and model.root_concept_index is not None:
             w_init[root].zero_()
         if geom == "hyperbolic":

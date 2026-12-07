@@ -45,6 +45,9 @@ class Args:
     )
     geometry_param: list[str] = field(
         default_factory=list,
+        action="extend",
+        nargs="+",
+        required=False,
         metadata={"help": "Optional repeatable geometry parameters as key=value (e.g. --geometry_param blocks=poincare:16@0.05,lorentz:32@0.05,euclidean:16)."},
     )
     seed: int = 1
@@ -90,6 +93,9 @@ class Args:
     ] = "sampled"
     param: list[str] = field(
         default_factory=list,
+        action="extend",
+        nargs="+",
+        required=False,
         metadata={"help": "Consistent repeatable method sub-parameters as key=value (e.g. --param pairs=transitive --param temperature=0.25)."},
     )
     method_params: str | None = field(

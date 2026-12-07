@@ -96,7 +96,7 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
             model.coordinates()[block].copy_(shuffled)
     labels = ids
     if write_tsv and (source.parent / "labels.tsv").is_file():
-        labels = pl.read_csv(source.parent / "labels.tsv", has_header=False, separator="\t", infer_schema=False).to_series().to_list()
+        labels = pl.read_csv(source.parent / "labels.tsv", has_header=False, separator="\t", quote_char=None, infer_schema=False).to_series().to_list()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(destination.parent / ("." + destination.name + ".lock")):
         if destination.exists():

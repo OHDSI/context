@@ -182,12 +182,16 @@ def load_extra_relationships(
         aid = attr_to_id.setdefault(akey, len(attr_to_id))
         raw_triples.append((u, rid, aid))
 
+    raw_triples = list(dict.fromkeys(raw_triples))
+    direct_pairs = list(dict.fromkeys(direct_pairs))
     if not raw_triples and not direct_pairs:
         return None
 
     # Apply hub_cap to filter ultra-generic attributes
     attr_counts = Counter(t[2] for t in raw_triples)
     kept_triples = [t for t in raw_triples if attr_counts[t[2]] <= hub_cap]
+    if not kept_triples and not direct_pairs:
+        return None
     # Compact attribute IDs
     uniq_attrs = sorted({t[2] for t in kept_triples})
     remap = {old: i for i, old in enumerate(uniq_attrs)}
@@ -197,6 +201,8 @@ def load_extra_relationships(
     by_attr: Dict[int, List[int]] = defaultdict(list)
     for u, _, a in triples_arr:
         by_attr[int(a)].append(int(u))
+    for a_id in list(by_attr.keys()):
+        by_attr[a_id] = list(dict.fromkeys(by_attr[a_id]))
     rng = np.random.default_rng(seed)
     valid = [lst for lst in by_attr.values() if 2 <= len(lst) <= hub_cap]
     co_pairs = []

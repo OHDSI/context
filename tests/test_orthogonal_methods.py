@@ -796,3 +796,165 @@ def test_audit2_leading_zero_ids_and_lorentz_refit(tmp_path):
     c_refit = load_embedding(tmp_path / "c_lor_refit" / "contrastive" / "lorentz" / "embedding.pt", geometry="lorentz")
     assert c_refit["metadata"]["training_scope"] == "full_graph_refit"
 
+
+def test_audit3_cli_repeated_param_and_geometry_param(rich_dag, tmp_path):
+    """Audit #3 regression: repeated --param and --geometry_param flags must accumulate (never overwrite)."""
+    import subprocess
+    import sys
+    import simple_parsing
+
+    a1 = simple_parsing.parse(
+        Args,
+        args=[
+            "--training_method", "dual_context", "--geometry", "lorentz",
+            "--param", "disk_weight=0.5", "--param", "temperature=0.33", "--param", "stress_weight=0.77",
+        ],
+    )
+    assert a1.param == ["disk_weight=0.5", "temperature=0.33", "stress_weight=0.77"]
+    a2 = simple_parsing.parse(
+        Args,
+        args=[
+            "--training_method", "contrastive", "--geometry", "product",
+            "--geometry_param", "block_geometries=lorentz,euclidean",
+            "--geometry_param", "block_dims=4,4",
+            "--param", "pairs=transitive", "temperature=0.4",
+        ],
+    )
+    assert a2.geometry_param == ["block_geometries=lorentz,euclidean", "block_dims=4,4"]
+    assert a2.param == ["pairs=transitive", "temperature=0.4"]
+    assert simple_parsing.parse(Args, args=[]).param == []
+
+    # End-to-end subprocess verification that all 3 repeated --param flags reach embedding.json
+    graph_path, _, _ = rich_dag
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "context",
+            "--graph_file", str(graph_path), "--graph_id", "full",
+            "--output_directory", str(tmp_path), "--experiment_id", "cli_rep",
+            "--training_method", "dual_context", "--geometry", "lorentz",
+            "--embedding_dim", "8", "--epochs", "2", "--learning_rate", "0.02",
+            "--negative_samples", "4", "--batch_size", "32", "--eval_interval", "0", "--write_tsv", "false",
+            "--param", "disk_weight=0.5", "--param", "temperature=0.33", "--param", "stress_weight=0.77", "--param", "landmarks=8",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert proc.returncode == 0
+    meta = json.loads((tmp_path / "cli_rep" / "dual_context" / "lorentz" / "embedding.json").read_text())
+    mp = meta["method_params"]
+    assert mp["disk_weight"] == pytest.approx(0.5)
+    assert mp["temperature"] == pytest.approx(0.33)
+    assert mp["stress_weight"] == pytest.approx(0.77)
+
+
+def test_audit3_relations_dedup_hub_cap_and_controls_quoted_labels_tsv(rich_dag, tmp_path):
+    """Audit #3 regression: deduplicate extra_relationships (zero self-pairs), handle hub_cap emptying, and quote-safe labels.tsv."""
+    from context.controls import permute_embedding
+    from context.relations import load_extra_relationships
+
+    # Duplicate rows for a single concept must NOT create a (u, u) self co-attribute pair
+    dup_rel = tmp_path / "dup_rel.csv"
+    dup_rel.write_text("source,relation,target\n1,finding_site,lung\n1,finding_site,lung\n1,finding_site,lung\n")
+    bundle = load_extra_relationships(dup_rel, [0, 1, 2], hub_cap=10, seed=7)
+    assert bundle is not None
+    assert len(bundle["triples"]) == 1
+    assert len(bundle["co_attr_pairs"]) == 0
+
+    # When every attribute exceeds hub_cap (and no direct pairs exist), return None cleanly instead of n_attrs=0
+    hub_rel = tmp_path / "hub_rel.csv"
+    hub_rel.write_text("source,relation,target\n0,finding_site,body\n1,finding_site,body\n2,finding_site,body\n")
+    assert load_extra_relationships(hub_rel, [0, 1, 2], hub_cap=2, seed=7) is None
+
+    # controls.permute_embedding(write_tsv=True) must handle leading/embedded quotes in labels.tsv
+    edges = tmp_path / "q_edges.csv"
+    edges.write_text("parent,child\nr,a\nr,b\na,c\nb,c\n")
+    nodes = tmp_path / "q_nodes.csv"
+    nodes.write_text('id,label\nr,"Root ""A"" 3"" gauge"\na,"""Leading quote"" finding"\nb,Plain B\nc,Leaf C\n')
+    src_args = Args(
+        edges=str(edges), nodes=str(nodes), output_directory=str(tmp_path), experiment_id="q_src",
+        training_method="svd", geometry="euclidean", param=["matrix=ic_tc"],
+        embedding_dim=4, eval_interval=0, write_tsv=True, seed=7,
+    )
+    train(src_args)
+    src_pt = output_folder(src_args, "euclidean") / "embedding.pt"
+    permute_embedding(src_pt, tmp_path / "q_perm", matching="none", seed=11, write_tsv=True)
+    assert (tmp_path / "q_perm" / "labels.tsv").is_file()
+
+
+def test_audit3_sota_hard_negatives_zero_weights_and_low_curvature_cones(rich_dag, tmp_path):
+    """Audit #3 regression: reject all-zero dual_context weights; wire hard_negatives in transitive/boxes; safe low-c Lorentz cones."""
+    graph_path, rel_path, _ = rich_dag
+
+    with pytest.raises(ValueError, match="at least one positive objective weight"):
+        resolve_method_config(Args(
+            training_method="dual_context", geometry="euclidean",
+            param=["ancestor_weight=0,local_weight=0,stress_weight=0,depth_weight=0,disk_weight=0"],
+        ))
+
+    # Root-anchored transitive contrastive with radial_order_weight & hard_negative_fraction (tests _safe_norm at root=0)
+    tr_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="tr_hneg_root", training_method="contrastive", geometry="lorentz",
+        root_node_label=0, param=["pairs=transitive,hard_negative_fraction=0.5,radial_order_weight=0.4,landmarks=8"],
+        embedding_dim=8, curvature=0.05, epochs=2, learning_rate=0.02, batch_size=32,
+        negative_samples=4, eval_interval=0, write_tsv=False, seed=7,
+    )
+    train(tr_args)
+    tr_art = load_embedding(output_folder(tr_args, "lorentz") / "embedding.pt", geometry="lorentz")
+    assert torch.isfinite(tr_art["embeddings"]).all()
+    assert torch.count_nonzero(tr_art["embeddings"][0]) == 0
+
+    # Boxes with hard_negative_fraction=0.5 + center_metric_weight + extra_relationships
+    bx_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="bx_hneg", training_method="boxes", geometry="euclidean",
+        extra_relationships=str(rel_path), param=["hard_negative_fraction=0.5,center_metric_weight=0.5,landmarks=8"],
+        embedding_dim=8, epochs=2, learning_rate=0.02, batch_size=32, negative_samples=4,
+        eval_interval=0, write_tsv=False, seed=7,
+    )
+    train(bx_args)
+    assert torch.isfinite(load_embedding(output_folder(bx_args, "euclidean") / "embedding.pt")["embeddings"]).all()
+
+    # Ultra-low curvature Lorentz cones (c=1e-5, K=0.25 -> r_lo_l ≈ 166 > 40) must NOT collapse inside cone apex!
+    c_low = 1e-5
+    k_ap = 0.25
+    cone_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="cones_low_c", training_method="cones", geometry="lorentz",
+        param=[f"aperture={k_ap},init_mode=random"], curvature=c_low,
+        embedding_dim=8, epochs=2, learning_rate=0.01, batch_size=32, negative_samples=4,
+        eval_interval=0, write_tsv=False, seed=7,
+    )
+    train(cone_args)
+    cone_art = load_embedding(output_folder(cone_args, "lorentz") / "embedding.pt", geometry="lorentz")
+    min_norm = float(torch.linalg.vector_norm(cone_art["embeddings"], dim=-1).min().item())
+    r_lo_expected = (2.1 * k_ap) / math.sqrt(c_low)
+    assert min_norm >= r_lo_expected * 0.99, f"Lorentz cones collapsed inside apex: min_norm={min_norm} < {r_lo_expected}"
+
+
+def test_audit3_per_method_config_field_wiring():
+    """Audit #3 invariant: every field of every canonical parent's *Config is wired in its trainer."""
+    import inspect
+    from dataclasses import fields as dc_fields
+    from context import autoencoder, classical, landmarks, sota, train as train_mod, walks
+    from context.methods import PARENT_METHODS
+
+    sources = {
+        "contrastive": inspect.getsource(train_mod._fit) + inspect.getsource(sota._run_transitive_sampled) + inspect.getsource(sota.fit_sota),
+        "dual_context": inspect.getsource(sota._run_dual_context) + inspect.getsource(sota.fit_sota),
+        "cones": inspect.getsource(sota._run_entailment_cones) + inspect.getsource(sota.fit_sota),
+        "disks": inspect.getsource(sota._run_disks) + inspect.getsource(sota.fit_sota),
+        "boxes": inspect.getsource(sota._run_gumbel_boxes) + inspect.getsource(sota.fit_sota),
+        "order": inspect.getsource(classical.order_coordinates) + inspect.getsource(classical._vendrov_order_coordinates),
+        "landmark": inspect.getsource(landmarks.fit_coordinates) + inspect.getsource(landmarks._refine_hydra_plus) + inspect.getsource(train_mod._train_geometries),
+        "walks": inspect.getsource(walks.WalkCorpus) + inspect.getsource(walks.walk_coordinates),
+        "svd": inspect.getsource(classical.fit_classical) + inspect.getsource(classical.ic_tc_svd_coordinates),
+        "laplacian": inspect.getsource(classical.laplacian_coordinates),
+        "diffusion": inspect.getsource(classical.diffusion),
+        "autoencoder": inspect.getsource(autoencoder.autoencoder_coordinates) + inspect.getsource(autoencoder._appnp_cosine_infonce),
+        "random": inspect.getsource(classical.fit_classical),
+    }
+    for name, spec in PARENT_METHODS.items():
+        missing = [f.name for f in dc_fields(spec.config_cls) if f.name not in sources[name]]
+        assert not missing, f"Parent {name!r} has unwired config fields: {missing}"
+
+

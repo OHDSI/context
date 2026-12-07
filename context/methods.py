@@ -473,6 +473,11 @@ class DualContextConfig:
             val = getattr(self, name)
             if not math.isfinite(val) or val < 0:
                 raise ValueError(f"dual_context '{name}' must be finite and nonnegative")
+        if self.ancestor_weight + self.local_weight + self.stress_weight + self.depth_weight + self.disk_weight <= 0:
+            raise ValueError(
+                "dual_context requires at least one positive objective weight "
+                "(ancestor_weight, local_weight, stress_weight, depth_weight, or disk_weight)"
+            )
         if self.landmarks < 2 or self.max_hop < 1 or self.hub_cap < 2:
             raise ValueError("dual_context requires landmarks >= 2, max_hop >= 1, hub_cap >= 2")
         if self.samples_per_epoch is not None and self.samples_per_epoch < 0:
