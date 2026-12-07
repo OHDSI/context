@@ -132,18 +132,31 @@ def effective_rank(embeddings: torch.Tensor) -> tuple[float, float]:
 
 def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
     """Return fraction of nodes sharing an identical rounded coordinate vector."""
+    if _is_bool(decimals) or not isinstance(decimals, (int, np.integer)):
+        raise ValueError("decimals must be an integer")
+    decimals = int(decimals)
     t = embeddings.detach().cpu()
-    if t.dtype in (torch.float16, torch.bfloat16):
-        t = t.float()
-    raw = t.numpy()
-    if len(raw) == 0:
+    if t.ndim != 2:
+        raise ValueError("Expected a 2-D embedding matrix")
+    if len(t) == 0:
         return 0.0
-    if decimals > 0 and np.issubdtype(raw.dtype, np.floating):
-        exact_int_thresh = 2.0 ** (52 if raw.dtype == np.float64 else 23)
-        need_round = np.isfinite(raw) & (np.abs(raw) < exact_int_thresh)
-        arr = raw.copy()
-        if need_round.any():
-            arr[need_round] = np.round(raw[need_round], decimals=decimals)
+    raw = t.double().numpy() if t.is_floating_point() else t.numpy()
+    if np.issubdtype(raw.dtype, np.floating):
+        if decimals > 0:
+            safe_max = 2.0 ** 52 if decimals <= 250 else (10.0 ** (305 - decimals) if decimals <= 610 else 0.0)
+            need_round = np.isfinite(raw) & (np.abs(raw) < safe_max)
+            arr = raw.copy()
+            if need_round.any():
+                arr[need_round] = np.round(raw[need_round], decimals=decimals)
+        elif decimals < 0:
+            neg_d = -decimals
+            if neg_d > 308:
+                arr = np.where(np.isfinite(raw), 0.0, raw)
+            else:
+                step = 10.0 ** neg_d
+                arr = np.where(np.isfinite(raw), np.round(raw / step), raw)
+        else:
+            arr = np.round(raw, decimals=0)
     else:
         arr = np.round(raw, decimals=decimals)
     arr[arr == 0] = 0.0

@@ -1,5 +1,4 @@
 from dataclasses import asdict
-import math
 
 import numpy as np
 from scipy import sparse
@@ -181,7 +180,6 @@ def walk_coordinates(dataset, args, stage):
     # hierarchical-softmax Huffman tree construction (which otherwise scrambles
     # codes or deadlocks worker threads whenever any node is isolated/held out).
     corpus = WalkCorpus(adj, args, cfg, n_primary=dataset.num_nodes, lexical_sentences=lex_sentences, str_tokens=True)
-    use_str = True
     hs = (cfg.objective == "hs") or (
         cfg.objective == "auto"
         and cfg.return_p == 1.0
@@ -227,10 +225,15 @@ def walk_coordinates(dataset, args, stage):
         except Exception as error:
             raise ValueError(f"Corrupt walk recovery checkpoint: {checkpoint}") from error
         epoch_done = getattr(model, "context_walk_epoch", None)
-        if isinstance(epoch_done, bool) or not isinstance(epoch_done, int) or epoch_done < 0:
+        if type(epoch_done) is not int or not (0 <= epoch_done <= cfg.epochs):
             raise ValueError(f"Malformed walk recovery checkpoint: {checkpoint}")
-        if not hasattr(model, "wv") or len(model.wv) == 0 or getattr(model, "corpus_count", 0) <= 0:
-            raise ValueError(f"Uninitialized walk recovery checkpoint: {checkpoint}")
+        corpus_count = getattr(model, "corpus_count", None)
+        if (
+            not hasattr(model, "wv") or len(model.wv) == 0
+            or type(corpus_count) is not int or corpus_count <= 0
+            or getattr(model.wv, "vector_size", None) != args.embedding_dim
+        ):
+            raise ValueError(f"Incompatible or uninitialized walk recovery checkpoint: {checkpoint}")
     else:
         model = Word2Vec(
             vector_size=args.embedding_dim, window=cfg.window, min_count=1, sg=1,

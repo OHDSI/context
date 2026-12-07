@@ -1,6 +1,7 @@
 from decimal import Decimal
 from pathlib import Path
 import re
+import sqlite3
 import sys
 
 import numpy as np
@@ -202,6 +203,9 @@ def sql_omop_taxonomy(
     r_tbl = _qualified_table(schema, relationship_table)
     if root is not None:
         root = integer_id(root)
+    if vocabulary_id is not None:
+        if not isinstance(vocabulary_id, str) or not vocabulary_id.strip():
+            raise ValueError("vocabulary_id must be a non-empty string")
 
     if not vocabulary_id:
         if root is None:
@@ -228,8 +232,13 @@ def sql_omop_taxonomy(
                     cur_probe.close()
             sample = sample_rows[0][0] if sample_rows else None
             if sample is not None:
-                is_numeric_col = isinstance(sample, (int, float, Decimal)) and not isinstance(sample, bool)
-                if is_numeric_col:
+                is_numeric_col = (
+                    isinstance(sample, (int, float, Decimal, np.integer, np.floating))
+                    and not isinstance(sample, (bool, np.bool_))
+                )
+                # On sqlite3 (dynamic per-row typing), `concept_id = ?` never aborts transactions and
+                # catches REAL rows even when row 1 is TEXT.
+                if is_numeric_col or isinstance(connection, sqlite3.Connection):
                     try:
                         cur, should_close = _sql_execute(
                             connection,
@@ -246,10 +255,13 @@ def sql_omop_taxonomy(
                     except Exception:
                         pass
                 # Always also run portable ANSI SQL canonicalized text match so VARCHAR/TEXT columns
-                # (leading zeros, +/- signs, tabs/whitespace, '-005'/'-0'/'+0') and mixed SQLite columns
+                # (leading zeros, +/- signs, whitespace/tabs/vt/ff, '-005'/'-0'/'+0') and mixed SQLite columns
                 # never silently miss ambiguous vocabularies.
-                norm_expr = "TRIM(REPLACE(REPLACE(REPLACE(CAST(concept_id AS VARCHAR), ?, ' '), ?, ' '), ?, ' '))"
-                ws_params = ("\t", "\n", "\r")
+                norm_expr = (
+                    "TRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
+                    "CAST(concept_id AS VARCHAR), ?, ' '), ?, ' '), ?, ' '), ?, ' '), ?, ' '))"
+                )
+                ws_params = ("\t", "\n", "\r", "\v", "\f")
                 if root == 0:
                     sql_txt = (
                         f"WITH _ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "

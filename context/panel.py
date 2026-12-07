@@ -23,7 +23,7 @@ def _read_template(template):
             or not isinstance(spec.get("arms"), list) or not spec["arms"] or not isinstance(spec.get("shared"), dict)):
         raise ValueError("Expected a context-representation-panel/1 template with at least one arm")
     shared = spec["shared"]
-    managed = {"experiment_id", "output_directory", "graph_file", "resume", "refit_from",
+    managed = {"experiment_id", "output_directory", "graph_file", "resume", "refit_from", "list_methods",
                "concept_id_file", "concept_map", "relationship_file_path", "hierarchy_file_path",
                "taxonomy_scope", "snomed_concepts", "edges", "nodes", "id_type", "vocabulary_id",
                "concept_policy", "relationship_id", "relationship_direction"}
@@ -36,7 +36,7 @@ def _read_template(template):
             raise ValueError("Each panel arm must be a dict with 'name' and 'settings'")
         name, settings = arm["name"], arm["settings"]
         if (not isinstance(name, str) or not name or name.startswith(".") or "/" in name or "\\" in name
-                or name.casefold() in used):
+                or "\x00" in name or name.casefold() in used):
             raise ValueError(f"Provide a distinct directory name for each arm: {name!r}")
         used.add(name.casefold())
         if not isinstance(settings, dict) or shared.keys() & settings.keys() or managed & (shared.keys() | settings.keys()):
@@ -65,7 +65,7 @@ def _read_template(template):
         if not isinstance(control, dict) or not all(k in control for k in ("arm", "matching", "seed")):
             raise ValueError("Each panel permutation must be a dict with 'arm', 'matching', and 'seed'")
         arm, matching, seed = control["arm"], control["matching"], control["seed"]
-        if arm not in options or matching not in ("degree", "none") or type(seed) is not int or seed < 0:
+        if not isinstance(arm, str) or arm not in options or matching not in ("degree", "none") or type(seed) is not int or seed < 0:
             raise ValueError("Invalid permutation source, matching scheme or seed")
         identity = (arm, matching, seed)
         if identity in permutations:
@@ -94,7 +94,10 @@ def _permutation(source, output, graph, arm, geometry, source_sha, control, writ
     payload = directory / "embedding.pt"
     if directory.exists():
         metadata = load_embedding(payload)["metadata"]
-        expected = (source_sha, seed, matching, file_sha(directory / "permutation.npy"))
+        perm_file = directory / "permutation.npy"
+        if not perm_file.is_file():
+            raise ValueError(f"Missing permutation index file in existing control directory: {directory}")
+        expected = (source_sha, seed, matching, file_sha(perm_file))
         if tuple(metadata[key] for key in ("source_sha256", "seed", "matching", "permutation_sha256")) != expected:
             raise ValueError(f"Existing permutation differs from the requested source or settings: {directory}")
     else:

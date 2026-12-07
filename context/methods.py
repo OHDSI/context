@@ -459,7 +459,18 @@ def resolve_product_geometry(args: Any) -> Tuple[list[tuple[int, int]], list[str
         merged.pop("blocks", None)
     merged.update(raw)
     cfg = ProductGeometryConfig(**merged)
-    return cfg.parse_blocks(int(getattr(args, "embedding_dim", 16)))
+    raw_dim = getattr(args, "embedding_dim", 16)
+    if (
+        isinstance(raw_dim, bool)
+        or str(getattr(raw_dim, "dtype", "")) in ("bool", "torch.bool")
+        or type(raw_dim).__name__ in ("bool", "bool_")
+        or not isinstance(raw_dim, int) and not (hasattr(raw_dim, "dtype") and str(raw_dim.dtype).startswith(("int", "uint")))
+    ):
+        raise ValueError(f"embedding_dim must be a positive integer, got {raw_dim!r}")
+    dim_int = int(raw_dim)
+    if dim_int < 1:
+        raise ValueError(f"embedding_dim must be positive, got {raw_dim!r}")
+    return cfg.parse_blocks(dim_int)
 
 
 # ---------------------------------------------------------------------------
@@ -1257,6 +1268,8 @@ def method_references(
 
 def resolve_method_spec(method: str) -> Tuple[MethodSpec, MethodPreset | None]:
     """Return `(parent_spec, preset_or_None)` for any canonical parent method or named preset."""
+    if not isinstance(method, str):
+        raise ValueError(f"training_method must be a string, got {method!r}")
     if method in PARENT_METHODS:
         return PARENT_METHODS[method], None
     if method in METHOD_PRESETS:
@@ -1445,9 +1458,24 @@ def resolve_method_config(args: Any, method: str | None = None, *, validate: boo
         if hasattr(args, legacy_attr):
             cur_v = getattr(args, legacy_attr)
             def_v = getattr(default_args, legacy_attr, None)
-            is_bool_cur = isinstance(cur_v, bool) or type(cur_v).__name__ == "bool_"
-            bool_mismatch = is_bool_cur and not isinstance(def_v, bool)
-            if cur_v is not None and (bool_mismatch or cur_v != def_v or values.get(cfg_field) is None):
+            is_bool_cur = (
+                isinstance(cur_v, bool)
+                or str(getattr(cur_v, "dtype", "")) in ("bool", "torch.bool")
+                or (type(cur_v).__module__ == "numpy" and type(cur_v).__name__ in ("bool", "bool_"))
+            )
+            if cur_v is None:
+                if def_v is not None:
+                    f = valid_fields[cfg_field]
+                    values[cfg_field] = _coerce_value(None, getattr(base_cfg, cfg_field), cfg_field, f.type)
+                continue
+            # Normalize NumPy non-bool integer/float scalars to native Python scalars for _coerce_value
+            if not is_bool_cur and type(cur_v).__module__ == "numpy" and getattr(cur_v, "ndim", 0) == 0:
+                if hasattr(cur_v, "dtype") and cur_v.dtype.kind in ("i", "u"):
+                    cur_v = int(cur_v)
+                elif hasattr(cur_v, "dtype") and cur_v.dtype.kind == "f":
+                    cur_v = float(cur_v)
+            type_mismatch = (is_bool_cur and not isinstance(def_v, bool)) or (isinstance(def_v, bool) and not isinstance(cur_v, bool))
+            if type_mismatch or cur_v != def_v or values.get(cfg_field) is None:
                 f = valid_fields[cfg_field]
                 values[cfg_field] = _coerce_value(cur_v, getattr(base_cfg, cfg_field), cfg_field, f.type)
 

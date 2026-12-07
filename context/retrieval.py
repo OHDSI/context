@@ -12,8 +12,12 @@ def edge_index(edges, num_nodes):
     return result
 
 
+def _is_bool_scalar(value) -> bool:
+    return isinstance(value, (bool, np.bool_)) or str(getattr(value, "dtype", "")) in ("bool", "torch.bool")
+
+
 def query_rows(adjacency, limit, seed):
-    if isinstance(limit, (bool, np.bool_)) or isinstance(seed, (bool, np.bool_)):
+    if _is_bool_scalar(limit) or _is_bool_scalar(seed):
         raise ValueError("Query limit and seed must be non-bool integers")
     eligible = np.flatnonzero(np.diff(adjacency.indptr))
     if limit < 0:
@@ -45,9 +49,10 @@ def _score_counts(scores, thresholds):
 from context.methods import normalize_geometry
 
 
-def _lorentz_delta_np(left, right, c, tl=None, tr=None):
-    """3-regime cancellation-free float64 delta = -c * <x, y>_L - 1 >= 0."""
+def _lorentz_sinh_half_np(left, right, c, tl=None, tr=None):
+    """3-regime cancellation- and overflow-free float64 s = sinh(sqrt(c)*d/2) = sqrt(delta/2) >= 0."""
     inv_c = 1.0 / c
+    sqrt_c = np.sqrt(c)
     u_sq = np.einsum("ij,ij->i", left, left)
     v_sq = np.einsum("ij,ij->i", right, right)
     if tl is None:
@@ -64,27 +69,46 @@ def _lorentz_delta_np(left, right, c, tl=None, tr=None):
         b_rad = tr + rv
         u_hat = left / ru[:, None]
         v_hat = right / rv[:, None]
-        delta_polar = (
-            np.square(a_rad[:, None] - b_rad[None, :]) / (2.0 * a_rad[:, None] * b_rad[None, :])
-            + 0.5 * c * (ru[:, None] * rv[None, :]) * cdist(u_hat, v_hat, metric="sqeuclidean")
-        )
+        s_rad = (a_rad[:, None] - b_rad[None, :]) / (2.0 * np.sqrt(a_rad)[:, None] * np.sqrt(b_rad)[None, :])
+        ang_unit = np.sqrt(np.maximum(cdist(u_hat, v_hat, metric="sqeuclidean"), 0.0))
+        s_ang = (0.5 * sqrt_c * np.sqrt(ru)[:, None] * np.sqrt(rv)[None, :]) * ang_unit
+        s_polar = np.hypot(s_rad, s_ang)
         if np.all(far_u) and np.all(far_v):
-            return delta_polar
+            return s_polar
     else:
-        delta_polar = None
-    delta_cart = np.maximum(
-        0.5 * c * (cdist(left, right, metric="sqeuclidean") - np.square(tl[:, None] - tr[None, :])),
-        0.0,
+        s_polar = None
+    near_u = ~far_u
+    near_v = ~far_v
+    lc = np.where(near_u[:, None], left, 0.0)
+    rc = np.where(near_v[:, None], right, 0.0)
+    tlc = np.sqrt(inv_c + np.einsum("ij,ij->i", lc, lc))
+    trc = np.sqrt(inv_c + np.einsum("ij,ij->i", rc, rc))
+    s_cart = np.sqrt(
+        np.maximum(0.25 * c * (cdist(lc, rc, metric="sqeuclidean") - np.square(tlc[:, None] - trc[None, :])), 0.0)
     )
-    if delta_polar is None and not np.any(far_u) and not np.any(far_v):
-        return delta_cart
-    delta_direct = np.maximum(c * (tl[:, None] * tr[None, :] - np.einsum("ik,jk->ij", left, right)) - 1.0, 0.0)
+    if s_polar is None and not np.any(far_u) and not np.any(far_v):
+        return s_cart
+    lf = np.where(far_u[:, None], left, 0.0)
+    rf = np.where(far_v[:, None], right, 0.0)
+    tlf = np.where(far_u, tl, 0.0)
+    trf = np.where(far_v, tr, 0.0)
+    tln = np.where(near_u, tl, 0.0)
+    trn = np.where(near_v, tr, 0.0)
+    dot_mixed = np.einsum("ik,jk->ij", lf, rc) + np.einsum("ik,jk->ij", lc, rf)
+    prod_t_mixed = (tlf[:, None] * trn[None, :]) + (tln[:, None] * trf[None, :])
+    s_direct = np.sqrt(np.maximum(0.5 * (c * (prod_t_mixed - dot_mixed) - 1.0), 0.0))
     both_far = far_u[:, None] & far_v[None, :]
-    both_near = (~far_u[:, None]) & (~far_v[None, :])
-    out = np.where(both_near, delta_cart, delta_direct)
-    if delta_polar is not None:
-        out = np.where(both_far, delta_polar, out)
+    both_near = near_u[:, None] & near_v[None, :]
+    out = np.where(both_near, s_cart, s_direct)
+    if s_polar is not None:
+        out = np.where(both_far, s_polar, out)
     return out
+
+
+def _lorentz_delta_np(left, right, c, tl=None, tr=None):
+    """Exact 3-regime float64 delta = 2 * sinh^2(sqrt(c)*d/2) >= 0."""
+    s = _lorentz_sinh_half_np(left, right, c, tl, tr)
+    return 2.0 * (s * s)
 
 
 def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block_spec=None):
@@ -94,7 +118,7 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
         scores = cdist(left, right, metric="sqeuclidean")
         return scores / right_meta[None, :]
     if geometry == "lorentz":
-        return _lorentz_delta_np(left, right, float(curvature), left_meta, right_meta)
+        return _lorentz_sinh_half_np(left, right, float(curvature), left_meta, right_meta)
     if geometry == "product":
         slices, geoms, curvs, weights = block_spec
         sq_tot = np.zeros((len(left), len(right)), dtype=np.float64)
@@ -106,20 +130,16 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
             elif bg_n == "hyperbolic":
                 c = float(bc)
                 sc = np.sqrt(c)
-                ml = np.maximum(1.0 - c * np.einsum("ij,ij->i", lb, lb), 1e-12)
-                mr = np.maximum(1.0 - c * np.einsum("ij,ij->i", rb, rb), 1e-12)
+                ml = 1.0 - c * np.einsum("ij,ij->i", lb, lb)
+                mr = 1.0 - c * np.einsum("ij,ij->i", rb, rb)
                 chord = cdist(lb, rb, metric="euclidean")
-                dk = (2.0 / sc) * np.arcsinh(sc * chord / np.sqrt(ml[:, None] * mr[None, :]))
+                dk = (2.0 / sc) * np.arcsinh(sc * chord / (np.sqrt(ml)[:, None] * np.sqrt(mr)[None, :]))
                 dk2 = dk * dk
             else:  # lorentz
                 c = float(bc)
                 sc = np.sqrt(c)
-                delta = _lorentz_delta_np(lb, rb, c)
-                big = delta > 1e14
-                d_s = np.where(big, 0.0, delta)
-                d_b = np.where(big, delta, 1.0)
-                ac = np.where(big, np.log(d_b) + np.log(2.0) + np.log1p(1.0 / d_b), np.log1p(d_s + np.sqrt(d_s * (d_s + 2.0))))
-                dk = ac / sc
+                s_val = _lorentz_sinh_half_np(lb, rb, c)
+                dk = (2.0 / sc) * np.arcsinh(s_val)
                 dk2 = dk * dk
             sq_tot += float(bw) * dk2
         return sq_tot
@@ -135,7 +155,7 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
     if not len(queries) or queries.min() < 0 or queries.max() >= len(points):
         raise ValueError("Eligible query rows are required")
     if (
-        isinstance(batch_size, (bool, np.bool_)) or isinstance(candidate_block, (bool, np.bool_))
+        _is_bool_scalar(batch_size) or _is_bool_scalar(candidate_block)
         or batch_size < 1 or candidate_block < 1
     ):
         raise ValueError("Ranking block sizes must be positive")
@@ -145,52 +165,70 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
         geometry = normalize_geometry(geometry)
     aux = None
     if geometry == "hyperbolic":
-        if curvature is None or isinstance(curvature, (bool, np.bool_)) or not np.isfinite(curvature) or curvature <= 0:
+        if curvature is None or _is_bool_scalar(curvature) or isinstance(curvature, (complex, np.complexfloating)) or not np.isfinite(curvature) or curvature <= 0:
             raise ValueError("Curvature must be finite and positive")
         with np.errstate(over="ignore", invalid="ignore"):
             aux = 1.0 - curvature * np.einsum("ij,ij->i", points, points)
         if not np.isfinite(aux).all() or (aux <= 0).any():
             raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif geometry == "lorentz":
-        if curvature is None or isinstance(curvature, (bool, np.bool_)) or not np.isfinite(curvature) or curvature <= 0:
+        if curvature is None or _is_bool_scalar(curvature) or isinstance(curvature, (complex, np.complexfloating)) or not np.isfinite(curvature) or curvature <= 0:
             raise ValueError("Curvature must be finite and positive")
         with np.errstate(over="ignore", invalid="ignore"):
             aux = np.sqrt((1.0 / float(curvature)) + np.einsum("ij,ij->i", points, points))
         if not np.isfinite(aux).all():
             raise ValueError("Lorentz coordinates overflow finite float64 hyperboloid time coordinate")
     elif geometry == "product":
-        if block_spec is None or len(block_spec) != 4:
+        if block_spec is None or not isinstance(block_spec, (list, tuple)) or len(block_spec) != 4:
             raise ValueError("Product geometry retrieval requires block_spec=(slices, geoms, curvs, weights)")
         slices, geoms, curvs, weights = block_spec
-        if not slices or not (len(slices) == len(geoms) == len(curvs) == len(weights)):
+        if (
+            not isinstance(slices, (list, tuple)) or not isinstance(geoms, (list, tuple))
+            or not isinstance(curvs, (list, tuple)) or not isinstance(weights, (list, tuple))
+            or not slices or not (len(slices) == len(geoms) == len(curvs) == len(weights))
+        ):
             raise ValueError("Product block_spec entries (slices, geoms, curvs, weights) must be non-empty and of equal length")
-        for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
+        norm_slices = []
+        for sl, bg, bc, bw in zip(slices, geoms, curvs, weights):
+            if not isinstance(sl, (list, tuple)) or len(sl) != 2:
+                raise ValueError(f"Invalid product block slice {sl!r}")
+            s, e = sl
             if (
-                isinstance(s, (bool, np.bool_)) or isinstance(e, (bool, np.bool_))
-                or not (isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= points.shape[1])
+                _is_bool_scalar(s) or _is_bool_scalar(e)
+                or not (isinstance(s, (int, np.integer)) and isinstance(e, (int, np.integer)) and 0 <= int(s) < int(e) <= points.shape[1])
             ):
                 raise ValueError(f"Product block slice {(s, e)!r} is out of bounds for width {points.shape[1]}")
-            if isinstance(bw, (bool, np.bool_)) or not np.isfinite(bw) or float(bw) <= 0:
+            norm_slices.append((int(s), int(e)))
+            if _is_bool_scalar(bw) or isinstance(bw, (complex, np.complexfloating)) or not np.isfinite(bw) or float(bw) <= 0:
                 raise ValueError("Product block weights must be finite and positive")
+            if not isinstance(bg, str):
+                raise ValueError(f"Unsupported product block geometry {bg!r}")
             bg_n = normalize_geometry(bg)
             if bg_n not in ("euclidean", "hyperbolic", "lorentz"):
                 raise ValueError(f"Unsupported product block geometry {bg!r}")
-            if bg_n == "hyperbolic":
-                if isinstance(bc, (bool, np.bool_)) or not np.isfinite(bc) or float(bc) <= 0:
+            if bg_n == "euclidean":
+                if _is_bool_scalar(bc) or isinstance(bc, (complex, np.complexfloating)) or bc is None or not np.isfinite(bc) or float(bc) != 0.0:
+                    raise ValueError(f"Euclidean product block curvature must be 0.0, got {bc!r}")
+            elif bg_n == "hyperbolic":
+                if _is_bool_scalar(bc) or isinstance(bc, (complex, np.complexfloating)) or bc is None or not np.isfinite(bc) or float(bc) <= 0:
                     raise ValueError("Poincaré product block curvature must be finite and positive")
-                blk = points[:, s:e]
+                blk = points[:, int(s):int(e)]
                 with np.errstate(over="ignore", invalid="ignore"):
                     m_blk = 1.0 - float(bc) * np.einsum("ij,ij->i", blk, blk)
                 if not np.isfinite(m_blk).all() or (m_blk <= 0).any():
                     raise ValueError("Poincaré product block coordinates lie outside the open Poincaré ball")
             elif bg_n == "lorentz":
-                if isinstance(bc, (bool, np.bool_)) or not np.isfinite(bc) or float(bc) <= 0:
+                if _is_bool_scalar(bc) or isinstance(bc, (complex, np.complexfloating)) or bc is None or not np.isfinite(bc) or float(bc) <= 0:
                     raise ValueError("Lorentz product block curvature must be finite and positive")
-                blk = points[:, s:e]
+                blk = points[:, int(s):int(e)]
                 with np.errstate(over="ignore", invalid="ignore"):
                     t_blk = np.sqrt((1.0 / float(bc)) + np.einsum("ij,ij->i", blk, blk))
                 if not np.isfinite(t_blk).all():
                     raise ValueError("Lorentz product block coordinates overflow finite float64 hyperboloid time coordinate")
+        sorted_sl = sorted(norm_slices)
+        for (_, pe), (cs, _) in zip(sorted_sl, sorted_sl[1:]):
+            if pe > cs:
+                raise ValueError(f"Product block_slices must not overlap: {norm_slices!r}")
     elif geometry != "euclidean":
         raise ValueError(f"Unsupported embedding geometry {geometry!r}")
     edge_rank_sum = macro_rank_sum = ap_sum = 0.0
@@ -243,8 +281,8 @@ def evaluate(points, geometry, targets, known, queries, curvature=1.0, distance_
     g = normalize_geometry(geometry)
     if (
         g not in ("euclidean", "hyperbolic", "lorentz", "product")
-        or isinstance(distance_scale, (bool, np.bool_)) or distance_scale is None
-        or not np.isfinite(distance_scale) or distance_scale <= 0
+        or _is_bool_scalar(distance_scale) or isinstance(distance_scale, (complex, np.complexfloating))
+        or distance_scale is None or not np.isfinite(distance_scale) or distance_scale <= 0
     ):
         raise ValueError("Expected a supported geometry and a positive distance scale")
     curv = curvature if g in ("hyperbolic", "lorentz") else None

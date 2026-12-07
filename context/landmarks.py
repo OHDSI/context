@@ -11,7 +11,7 @@ from scipy.sparse import bmat, csr_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
 
 from context.methods import normalize_geometry, resolve_method_config, resolve_product_geometry
-from context.model import create_embedding, lorentz_distance, safe_clamp_max, safe_clamp_min, scoped_torch_seed
+from context.model import _is_bool, create_embedding, lorentz_distance, safe_clamp_max, safe_clamp_min, scoped_torch_seed
 
 
 @dataclass
@@ -53,7 +53,9 @@ def landmark_distances(dataset, root, count, seed):
         bridges = csr_matrix((np.ones(components, dtype=bool), (representatives, np.zeros(components, dtype=int))),
                              shape=(n, 1))
         adjacency = bmat([[adjacency, bridges], [bridges.T, None]], format="csr")
-    priority = np.random.default_rng(seed).permutation(n)
+    if _is_bool(seed) or not isinstance(seed, (int, np.integer)) or int(seed) < 0:
+        raise ValueError("Landmark seed must be a non-negative integer")
+    priority = np.random.default_rng(int(seed)).permutation(n)
     pivot = int(priority[0]) if root is None else root
     rows = np.empty(min(count, n), dtype=np.intp)
     hops = np.empty((len(rows), n), dtype=np.int32)
@@ -175,7 +177,7 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
     opt = torch.optim.Adam([emb, dist_scale], lr=cfg.refine_lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.refine_epochs), eta_min=cfg.refine_lr * 0.1)
-    if isinstance(args.batch_size, bool) or args.batch_size < 1:
+    if _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1:
         raise ValueError("batch_size must be a positive integer for landmark Hydra+ refinement")
     n_neg = min(max(4, args.negative_samples), max(4, n - 1))
     bs = min(args.batch_size, len(src_np))
@@ -243,7 +245,7 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
                     lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
                     true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
                     pred_d = _pair_dist(emb[ns], emb[lm_rows_t[lcol]])
-                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / safe_clamp_min(true_d, 1.0)) ** 2).mean()
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 if geom == "hyperbolic" and emb.grad is not None:

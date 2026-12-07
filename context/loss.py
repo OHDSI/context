@@ -3,9 +3,11 @@ import math
 import torch
 from torch.nn import functional as F
 
+from context.model import _cast_back_lowp, _is_bool, _is_complex, _safe_upcast_lowp, safe_clamp
+
 
 def _check_temperature(temperature) -> float:
-    if isinstance(temperature, bool) or type(temperature).__name__ == "bool_" or temperature is None:
+    if temperature is None or _is_bool(temperature) or _is_complex(temperature) or getattr(temperature, "ndim", 0) != 0:
         raise ValueError("Softmax temperature must be finite and positive")
     try:
         t = float(temperature)
@@ -16,22 +18,22 @@ def _check_temperature(temperature) -> float:
     return t
 
 
-def _scale_distances(distances: torch.Tensor, temperature: float) -> torch.Tensor:
-    if temperature == 1.0:
-        return distances
-    max_val = 1e300 if distances.dtype == torch.float64 else 1e30
-    t_floor = 1e-305 if distances.dtype == torch.float64 else 1e-36
-    fmax = float(torch.finfo(distances.dtype).max)
+def _scale_shifted(shifted: torch.Tensor, temperature: float) -> torch.Tensor:
+    max_val = 1e300 if shifted.dtype == torch.float64 else 1e30
+    t_floor = 1e-305 if shifted.dtype == torch.float64 else 1e-36
+    fmax = float(torch.finfo(shifted.dtype).max)
     if temperature < t_floor:
-        return distances * 0.0 + torch.sign(distances.detach()) * max_val
+        return shifted * 0.0 + torch.sign(shifted.detach()) * max_val
     if temperature > fmax:
-        return distances * 0.0
+        return shifted * 0.0
+    if temperature == 1.0:
+        return safe_clamp(shifted, -max_val, max_val)
     bound = max_val * temperature
     if bound >= fmax:
-        return distances / temperature
-    in_range = distances.abs() <= bound
-    d_safe = torch.where(in_range, distances, torch.zeros_like(distances))
-    return torch.where(in_range, d_safe / temperature, torch.sign(distances) * max_val)
+        return safe_clamp(shifted / temperature, -max_val, max_val)
+    in_range = shifted.abs() <= bound
+    d_safe = torch.where(in_range, shifted, torch.zeros_like(shifted))
+    return torch.where(in_range, d_safe / temperature, shifted * 0.0 + torch.sign(shifted.detach()) * max_val)
 
 
 def candidate_loss(distances: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
@@ -39,13 +41,13 @@ def candidate_loss(distances: torch.Tensor, temperature: float = 1.0) -> torch.T
         raise ValueError("Expected [positive edges, 1 + negative samples] distances")
     t = _check_temperature(temperature)
     orig_dtype = distances.dtype
-    comp = distances.float() if orig_dtype in (torch.float16, torch.bfloat16) else distances
-    scaled = _scale_distances(comp, t)
-    loss = torch.logsumexp(scaled[:, :1] - scaled, dim=-1).mean()
-    if orig_dtype == torch.float16:
-        fmax = float(torch.finfo(orig_dtype).max)
-        loss = torch.minimum(torch.maximum(loss, loss.new_tensor(-fmax)), loss.new_tensor(fmax))
-    return loss.to(orig_dtype) if loss.dtype != orig_dtype else loss
+    comp = _safe_upcast_lowp(distances)
+    half_cap = 1e299 if comp.dtype == torch.float64 else 1e29
+    comp = safe_clamp(comp, -half_cap, half_cap)
+    diff = comp[:, :1] - comp
+    scaled = _scale_shifted(diff, t)
+    loss = torch.logsumexp(scaled, dim=-1).mean()
+    return _cast_back_lowp(loss, orig_dtype)
 
 
 def poincare_embeddings_loss(distances: torch.Tensor, targets: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
@@ -56,16 +58,14 @@ def poincare_embeddings_loss(distances: torch.Tensor, targets: torch.Tensor, tem
     if not distances.numel() or not targets.any(dim=-1).all():
         raise ValueError("Every candidate group requires a positive")
     orig_dtype = distances.dtype
-    comp = distances.float() if orig_dtype in (torch.float16, torch.bfloat16) else distances
-    logits = -_scale_distances(comp, t)
-    offset = logits.max(dim=-1, keepdim=True).values
-    logits = logits - offset
+    comp = _safe_upcast_lowp(distances)
+    half_cap = 1e299 if comp.dtype == torch.float64 else 1e29
+    comp = safe_clamp(comp, -half_cap, half_cap)
+    offset = comp.min(dim=-1, keepdim=True).values
+    logits = _scale_shifted(offset - comp, t)
     positive = logits.masked_fill(~targets, -torch.inf)
     loss = (torch.logsumexp(logits, dim=-1) - torch.logsumexp(positive, dim=-1)).mean()
-    if orig_dtype == torch.float16:
-        fmax = float(torch.finfo(orig_dtype).max)
-        loss = torch.minimum(torch.maximum(loss, loss.new_tensor(-fmax)), loss.new_tensor(fmax))
-    return loss.to(orig_dtype) if loss.dtype != orig_dtype else loss
+    return _cast_back_lowp(loss, orig_dtype)
 
 
 def poincare_original_loss(distances: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -74,4 +74,7 @@ def poincare_original_loss(distances: torch.Tensor, targets: torch.Tensor) -> to
     targets = targets.bool()
     if not targets.any() or targets.all():
         raise ValueError("Positive and negative targets are required")
-    return (F.softplus(distances[targets]).mean() + F.softplus(-distances[~targets]).mean()) / 2
+    orig_dtype = distances.dtype
+    comp = _safe_upcast_lowp(distances)
+    loss = (F.softplus(comp[targets]).mean() + F.softplus(-comp[~targets]).mean()) / 2
+    return _cast_back_lowp(loss, orig_dtype)

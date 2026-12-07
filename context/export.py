@@ -16,7 +16,7 @@ _LABEL_BREAK_RE = re.compile(r"[\t\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 from context.eval import _check_points, collision_rate, effective_rank, to_linear_features
 from context.methods import normalize_geometry
-from context.model import SUPPORTED_GEOMETRIES, create_embedding
+from context.model import SUPPORTED_GEOMETRIES, create_embedding, validate_product_spec
 
 _COORDINATE_MODELS = {
     "euclidean": "euclidean",
@@ -64,13 +64,15 @@ def load_model(path, device="cpu"):
             block_weights=checkpoint.get("block_weights"),
             has_radius_column=bool(checkpoint.get("has_radius_column", False)),
         )
+    if weight.dtype != model.coordinates().dtype:
+        model = model.to(dtype=weight.dtype)
     model.load_state_dict(checkpoint["state_dict"])
-    return model.to(device).eval()
+    return model.to(device=device).eval()
 
 
 def concept_labels(concept_ids, concept_map):
     if concept_map is None:
-        return concept_ids
+        return list(concept_ids)
     wanted = [str(i) for i in concept_ids]
     try:
         table = pl.scan_csv(concept_map, separator="\t", quote_char=None, infer_schema_length=0)
@@ -89,7 +91,7 @@ def concept_labels(concept_ids, concept_map):
             lookup[cid] = cname
         elif cid not in lookup:
             lookup[cid] = cname
-    return [lookup.get(str(i)) or str(i) for i in concept_ids]
+    return [lookup.get(w) or w for w in wanted]
 
 
 def file_sha(path):
@@ -154,45 +156,33 @@ def _validate_export(ids, values, info):
     expects_curvature = geom in ("hyperbolic", "lorentz")
     if (curvature is not None) != expects_curvature:
         raise ValueError("Curvature and embedding geometry disagree")
-    if expects_curvature and (isinstance(curvature, (bool, np.bool_)) or not isinstance(curvature, (int, float, np.number)) or not math.isfinite(float(curvature)) or float(curvature) <= 0):
+    if expects_curvature and (
+        isinstance(curvature, (bool, np.bool_))
+        or not isinstance(curvature, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(curvature)) or float(curvature) <= 0
+    ):
         raise ValueError("Curvature magnitude must be finite and positive")
     for key in ("root_index", "graph_root_index"):
         row = info.get(key)
-        if row is not None and (isinstance(row, bool) or not isinstance(row, int) or not 0 <= row < len(ids)):
+        if row is not None and (isinstance(row, (bool, np.bool_)) or not isinstance(row, int) or not 0 <= row < len(ids)):
             raise ValueError("Root row outside the embedding table")
     has_radius = info.get("representation_format") == "disk_center_plus_radius"
     if info.get("root_index") is not None:
         root_row = values[info["root_index"], :-1] if has_radius else values[info["root_index"]]
         if torch.count_nonzero(root_row):
             raise ValueError("The anchored root moved")
+    prod_validated = None
     if geom == "product":
-        slices = info.get("block_slices") or []
-        geoms = info.get("block_geoms") or []
-        curvs = info.get("block_curvatures") or []
-        weights = info.get("block_weights") or []
         coord_width = values.shape[1] - (1 if has_radius else 0)
-        if not slices or not (len(slices) == len(geoms) == len(curvs) == len(weights)):
-            raise ValueError("Product embedding metadata requires equal-length non-empty block_slices, block_geoms, block_curvatures, and block_weights")
-        for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
-            if (
-                isinstance(s, bool) or isinstance(e, bool)
-                or not (isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= coord_width)
-            ):
-                raise ValueError(f"Product block slice {(s, e)!r} is out of bounds for width {coord_width}")
-            if not isinstance(bw, (int, float)) or isinstance(bw, bool) or not (bw == bw and bw > 0 and bw != float("inf")):
-                raise ValueError("Product block weights must be finite and positive")
-            bg_n = normalize_geometry(bg)
-            if bg_n not in ("euclidean", "hyperbolic", "lorentz"):
-                raise ValueError(f"Unsupported product block geometry {bg!r}")
-            if bg_n in ("hyperbolic", "lorentz"):
-                if not isinstance(bc, (int, float)) or isinstance(bc, bool) or not (bc == bc and bc > 0 and bc != float("inf")):
-                    raise ValueError(f"Product {bg_n} block curvature must be finite and positive")
+        prod_validated = validate_product_spec(
+            info.get("block_slices"), info.get("block_geoms"),
+            info.get("block_curvatures"), info.get("block_weights"), coord_width,
+        )
     for block in values.split(32768):
         _check_points(block.double(), curvature, geometry=geom, has_radius_column=has_radius)
-        if geom == "product" and info.get("block_slices"):
+        if geom == "product" and prod_validated is not None:
             blk_coords = block[:, :-1] if has_radius else block
-            for (s, e), bg, bc in zip(info["block_slices"], info["block_geoms"], info["block_curvatures"]):
-                bg_n = normalize_geometry(bg)
+            for (s, e), bg_n, bc in zip(prod_validated[0], prod_validated[1], prod_validated[2]):
                 if bg_n in ("hyperbolic", "lorentz"):
                     _check_points(blk_coords[:, s:e].double(), float(bc), geometry=bg_n)
 
@@ -264,17 +254,28 @@ def load_embedding(path, *, geometry=None, curvature=None):
     if req_geom is not None and info["geometry"] != req_geom:
         raise ValueError("Embedding geometry differs from the requested geometry")
     if curvature is not None:
-        if isinstance(curvature, (bool, np.bool_)) or not isinstance(curvature, (int, float, np.number)) or not math.isfinite(float(curvature)):
+        if (
+            isinstance(curvature, (bool, np.bool_))
+            or not isinstance(curvature, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(curvature))
+        ):
             raise ValueError("Requested curvature must be finite")
         saved_c = info["effective_curvature_magnitude"]
-        if saved_c is None or isinstance(saved_c, (bool, np.bool_)) or not isinstance(saved_c, (int, float, np.number)):
+        if (
+            saved_c is None or isinstance(saved_c, (bool, np.bool_))
+            or not isinstance(saved_c, (int, float, np.integer, np.floating))
+        ):
             raise ValueError("Embedding curvature differs from the requested curvature")
         req_f64 = float(curvature)
         req_f32 = torch.tensor(req_f64, dtype=torch.float32).item()
-        if not (
+        matches = (
             math.isclose(float(saved_c), req_f64, rel_tol=1e-6, abs_tol=1e-12)
             or math.isclose(float(saved_c), req_f32, rel_tol=1e-6, abs_tol=1e-12)
-        ):
+        )
+        if not matches and isinstance(result["embeddings"], torch.Tensor) and result["embeddings"].dtype in (torch.float16, torch.bfloat16):
+            req_lp = torch.tensor(req_f64, dtype=result["embeddings"].dtype).item()
+            matches = math.isclose(float(saved_c), req_lp, rel_tol=1e-6, abs_tol=1e-12)
+        if not matches:
             raise ValueError("Embedding curvature differs from the requested curvature")
     _validate_export(result["concept_ids"], result["embeddings"], info)
     return result
@@ -302,7 +303,9 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
         if torch.count_nonzero(root_row):
             raise ValueError("The anchored root moved")
     if all(isinstance(i, Integral) and not isinstance(i, bool) for i in concept_ids):
-        ids = torch.tensor(concept_ids, dtype=torch.long)
+        if any(not (-(1 << 63) <= int(i) <= (1 << 63) - 1) for i in concept_ids):
+            raise ValueError("Integer concept IDs must fit in signed 64-bit range")
+        ids = torch.tensor([int(i) for i in concept_ids], dtype=torch.long)
     elif all(isinstance(i, str) for i in concept_ids):
         ids = list(concept_ids)
     else:

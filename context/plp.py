@@ -23,6 +23,12 @@ import polars as pl
 
 
 def _integer_id(value, field):
+    if getattr(value, "ndim", 0) != 0:
+        raise ValueError(f"Invalid {field}")
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        value = value.item()
+    elif hasattr(value, "item") and str(getattr(value, "dtype", "")).startswith("torch."):
+        value = value.item()
     if isinstance(value, (bytes, bytearray)):
         try:
             value = value.decode("utf-8")
@@ -33,7 +39,7 @@ def _integer_id(value, field):
             value = Decimal(value)
         except InvalidOperation:
             raise ValueError(f"Invalid {field}") from None
-    if (not isinstance(value, (Real, Decimal)) or isinstance(value, bool)
+    if (not isinstance(value, (Real, Decimal)) or isinstance(value, (bool, np.bool_))
             or (isinstance(value, Decimal) and not value.is_finite())
             or not (0 <= value <= 2**63 - 1) or value != int(value)):
         raise ValueError(f"Expected a nonnegative integer for {field}")
@@ -178,9 +184,11 @@ def _sources(data):
 def extract_plp_concepts(data, analysis_ids=None, root_concept_id=None, *, allow_partial=False):
     """Return sorted mapped concepts from one or more covariate dictionaries."""
     if analysis_ids is not None:
-        if isinstance(analysis_ids, (bool, np.bool_)):
+        if isinstance(analysis_ids, (bool, np.bool_)) or str(getattr(analysis_ids, "dtype", "")) in ("bool", "torch.bool"):
             raise ValueError(f"Expected an integer analysisId, got {analysis_ids!r}")
-        if isinstance(analysis_ids, (Real, Decimal, str, bytes, bytearray)):
+        if getattr(analysis_ids, "ndim", None) == 0:
+            analysis_ids = [analysis_ids.item()]
+        elif isinstance(analysis_ids, (Real, Decimal, str, bytes, bytearray)):
             analysis_ids = [analysis_ids]
         analysis_ids = tuple(sorted({_integer_id(i, "analysisId") for i in analysis_ids}))
     if root_concept_id is not None:
@@ -210,6 +218,13 @@ def extract_plp_concepts(data, analysis_ids=None, root_concept_id=None, *, allow
     return sorted(concepts)
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 def _input_files(source, existing_output):
     if isinstance(source, (str, PathLike)):
         archive = _covariates_path(source)
@@ -221,12 +236,19 @@ def _input_files(source, existing_output):
             if cur not in seen:
                 seen.add(cur)
                 candidates.append(cur)
-            if not cur.is_symlink():
+            try:
+                is_link = cur.is_symlink()
+            except OSError:
                 break
-            target = os.readlink(cur)
+            if not is_link:
+                break
+            try:
+                target = os.readlink(cur)
+            except OSError:
+                break
             cur = Path(target) if os.path.isabs(target) else (cur.parent / target)
-        resolved = archive.resolve()
-        if resolved not in seen:
+        resolved = _safe_resolve(archive)
+        if resolved is not None and resolved not in seen:
             candidates.append(resolved)
         for cand in candidates:
             if cand.name.casefold() == "covariates":
@@ -239,12 +261,21 @@ def _input_files(source, existing_output):
 
 
 def _check_output(sources, destination, allow_partial):
-    target = destination.resolve()
+    target = _safe_resolve(destination)
+    if target is None:
+        raise ValueError(f"Could not resolve output path {destination}")
     existing_output = target.is_file()
     for source in sources:
         try:
             for path in _input_files(source, existing_output):
-                if path.resolve() == target or (existing_output and path.exists() and path.samefile(target)):
+                path_res = _safe_resolve(path)
+                same = path_res is not None and path_res == target
+                if not same and existing_output:
+                    try:
+                        same = path.exists() and path.samefile(target)
+                    except (OSError, RuntimeError):
+                        same = False
+                if same:
                     raise ValueError("Output must differ from the PLP input and its backing files")
         except (sqlite3.ProgrammingError, duckdb.ConnectionException) as error:
             if not allow_partial or (existing_output and _engine(target)):

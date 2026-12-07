@@ -11,9 +11,8 @@ import torch
 from filelock import FileLock
 
 from context.args import Args
-from context.classical import METHODS, fit_classical, validate_settings
+from context.classical import fit_classical, validate_settings
 from context.methods import (
-    METHOD_SPECS,
     allowed_geometries,
     display_geometry,
     format_methods_table,
@@ -23,7 +22,7 @@ from context.methods import (
     resolve_method_spec,
     resolve_product_geometry,
 )
-from context.sota import SOTA_METHODS, fit_sota, transitive_closure_pairs, validate_sota_settings
+from context.sota import fit_sota, transitive_closure_pairs, validate_sota_settings
 from context.dataset import GraphEdges, GraphEmbeddingDataset
 from context.eval import evaluate_model
 from context.export import concept_labels, export_embedding, file_sha, load_model, save_checkpoint
@@ -91,6 +90,56 @@ def _validate(args):
     geom = normalize_geometry(args.geometry)
     if args.euclidean_root not in ("fixed", "trainable"):
         raise ValueError("euclidean_root must be fixed or trainable")
+    if not isinstance(args.output_directory, (str, Path)) or not str(args.output_directory) or "\x00" in str(args.output_directory):
+        raise ValueError("output_directory must be a non-empty path string")
+    if (
+        not isinstance(args.experiment_id, str) or not args.experiment_id
+        or args.experiment_id in (".", "..")
+        or "/" in args.experiment_id or "\\" in args.experiment_id or "\x00" in args.experiment_id
+        or Path(args.experiment_id).name != args.experiment_id
+    ):
+        raise ValueError("experiment_id must be a safe directory name")
+    if isinstance(args.device, torch.device):
+        pass
+    elif isinstance(args.device, str) and args.device:
+        try:
+            torch.device(args.device)
+        except (RuntimeError, TypeError, ValueError) as error:
+            raise ValueError(f"Invalid device {args.device!r}: {error}") from error
+    else:
+        raise ValueError(f"device must be a non-empty torch device string, got {args.device!r}")
+    for num_field in (
+        "epochs", "save_top", "batch_size", "embedding_dim", "negative_samples",
+        "eval_interval", "eval_queries", "checkpoint_interval", "threads",
+        "learning_rate", "curvature", "euclidean_distance_scale", "validation_fraction",
+        "seed", "query_seed", "split_seed", "burn_in_epochs", "burn_in_lr_divisor",
+        "lr_reduce_patience", "early_stop_patience", "lr_reduce_factor",
+    ):
+        val = getattr(args, num_field, None)
+        if isinstance(val, (bool, np.bool_)) or str(getattr(val, "dtype", "")) in ("bool", "torch.bool"):
+            raise ValueError(f"{num_field} must be numeric, not bool")
+    for int_field in (
+        "epochs", "save_top", "batch_size", "embedding_dim", "negative_samples",
+        "eval_interval", "eval_queries", "checkpoint_interval",
+        "seed", "query_seed", "split_seed", "burn_in_epochs",
+        "lr_reduce_patience", "early_stop_patience",
+    ):
+        val = getattr(args, int_field, None)
+        if not isinstance(val, (int, np.integer)):
+            raise ValueError(f"{int_field} must be an integer, got {val!r}")
+    for seed_field in ("seed", "query_seed", "split_seed"):
+        if int(getattr(args, seed_field)) < 0:
+            raise ValueError(f"{seed_field} must be non-negative")
+    if args.threads is not None and not isinstance(args.threads, (int, np.integer)):
+        raise ValueError(f"threads must be a positive integer, got {args.threads!r}")
+    for float_field in ("validation_fraction", "learning_rate", "burn_in_lr_divisor", "lr_reduce_factor"):
+        val = getattr(args, float_field, None)
+        if not isinstance(val, (int, float, np.integer, np.floating)) or not math.isfinite(float(val)):
+            raise ValueError(f"{float_field} must be a finite number, got {val!r}")
+    for opt_float in ("curvature", "euclidean_distance_scale"):
+        val = getattr(args, opt_float, None)
+        if val is not None and (not isinstance(val, (int, float, np.integer, np.floating)) or not math.isfinite(float(val))):
+            raise ValueError(f"{opt_float} must be a finite number, got {val!r}")
     spec, _ = resolve_method_spec(args.training_method)
     cfg = resolve_method_config(args)
     allowed = allowed_geometries(args.training_method)
@@ -107,36 +156,13 @@ def _validate(args):
         resolve_product_geometry(args)
     elif getattr(args, "geometry_param", None):
         raise ValueError(f"--geometry_param is only supported with --geometry product (got --geometry {args.geometry!r})")
-    for num_field in (
-        "epochs", "save_top", "batch_size", "embedding_dim", "negative_samples",
-        "eval_interval", "eval_queries", "checkpoint_interval", "threads",
-        "learning_rate", "curvature", "euclidean_distance_scale", "validation_fraction",
-        "seed", "query_seed", "split_seed", "burn_in_epochs", "burn_in_lr_divisor",
-        "lr_reduce_patience", "early_stop_patience", "lr_reduce_factor",
-    ):
-        val = getattr(args, num_field, None)
-        if isinstance(val, (bool, np.bool_)):
-            raise ValueError(f"{num_field} must be numeric, not bool")
-    for int_field in (
-        "epochs", "save_top", "batch_size", "embedding_dim", "negative_samples",
-        "eval_interval", "eval_queries", "checkpoint_interval",
-        "seed", "query_seed", "split_seed", "burn_in_epochs",
-        "lr_reduce_patience", "early_stop_patience",
-    ):
-        val = getattr(args, int_field, None)
-        if not isinstance(val, (int, np.integer)):
-            raise ValueError(f"{int_field} must be an integer, got {val!r}")
-    if args.threads is not None and not isinstance(args.threads, (int, np.integer)):
-        raise ValueError(f"threads must be a positive integer, got {args.threads!r}")
-    if not isinstance(args.validation_fraction, (int, float, np.number)) or not math.isfinite(float(args.validation_fraction)):
-        raise ValueError(f"validation_fraction must be a finite number in [0, 0.5), got {args.validation_fraction!r}")
     if geom in ("hyperbolic", "lorentz", "both") and (
-        args.curvature is None or not isinstance(args.curvature, (int, float, np.number))
+        args.curvature is None or not isinstance(args.curvature, (int, float, np.integer, np.floating))
         or not math.isfinite(args.curvature) or args.curvature <= 0
     ):
         raise ValueError("Curvature magnitude must be finite and positive")
     if geom in ("euclidean", "both") and (
-        args.euclidean_distance_scale is None or not isinstance(args.euclidean_distance_scale, (int, float, np.number))
+        args.euclidean_distance_scale is None or not isinstance(args.euclidean_distance_scale, (int, float, np.integer, np.floating))
         or not math.isfinite(args.euclidean_distance_scale)
         or args.euclidean_distance_scale <= 0
     ):
@@ -201,7 +227,7 @@ def _validate(args):
     if (
         not isinstance(args.model_file, str) or not args.model_file
         or args.model_file in (".", "..")
-        or "/" in args.model_file or "\\" in args.model_file
+        or "/" in args.model_file or "\\" in args.model_file or "\x00" in args.model_file
         or Path(args.model_file).name != args.model_file
     ):
         raise ValueError("model_file must be a filename")
@@ -245,11 +271,15 @@ def _args_with_defaults(args):
     for k, v in values.items():
         if isinstance(v, Path):
             cleaned[k] = str(v)
+        elif isinstance(v, np.integer) and not isinstance(v, (bool, np.bool_)):
+            cleaned[k] = int(v)
+        elif isinstance(v, np.floating) and not isinstance(v, (bool, np.bool_)):
+            cleaned[k] = float(v)
         elif k in ("param", "geometry_param") and v is None:
             cleaned[k] = []
         elif k in ("param", "geometry_param") and isinstance(v, str):
             cleaned[k] = [v]
-        elif k in ("param", "geometry_param") and not isinstance(v, list):
+        elif k in ("param", "geometry_param") and isinstance(v, tuple):
             cleaned[k] = list(v)
         else:
             cleaned[k] = v

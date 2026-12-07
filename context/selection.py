@@ -44,7 +44,10 @@ class GraphPartition:
 
 def split_edges(dataset, args):
     raw_vf = args.validation_fraction
-    if isinstance(raw_vf, (bool, np.bool_)) or not isinstance(raw_vf, (int, float, np.number)):
+    if (
+        isinstance(raw_vf, (bool, np.bool_))
+        or not isinstance(raw_vf, (int, float, np.integer, np.floating))
+    ):
         raise ValueError("validation_fraction must lie strictly between 0 and 0.5")
     vf = float(raw_vf)
     if not (0.0 < vf < 0.5):

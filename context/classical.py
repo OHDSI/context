@@ -13,7 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from context.methods import normalize_geometry, resolve_method_config, resolve_method_spec
-from context.model import create_embedding, scoped_torch_seed
+from context.model import _is_bool, create_embedding, safe_clamp_min, scoped_torch_seed
 from context.relations import build_sibling_table, compute_dag_depth_and_ic
 
 
@@ -33,11 +33,15 @@ def validate_settings(args):
     )
     if normalize_geometry(args.geometry) != "euclidean" or (not allow_gpu and str(args.device) != "cpu"):
         raise ValueError(f"{args.training_method} produces native Euclidean vectors on CPU. Use --geometry euclidean --device cpu.")
-    if args.embedding_dim < 1:
+    if _is_bool(args.embedding_dim) or not isinstance(args.embedding_dim, (int, np.integer)) or args.embedding_dim < 1:
         raise ValueError("embedding_dim must be positive")
-    if parent == "order" and cfg.mode == "vendrov" and (isinstance(args.batch_size, bool) or args.batch_size < 1):
+    if parent == "order" and cfg.mode == "vendrov" and (
+        _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1
+    ):
         raise ValueError("order (mode=vendrov) requires a positive batch_size")
-    if parent == "autoencoder" and cfg.decoder == "cosine_infonce" and (isinstance(args.batch_size, bool) or args.batch_size < 1):
+    if parent == "autoencoder" and cfg.decoder == "cosine_infonce" and (
+        _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1
+    ):
         raise ValueError("autoencoder (decoder=cosine_infonce) requires a positive batch_size")
     if parent == "svd" and cfg.matrix in ("katz", "ppr") and args.embedding_dim < 2:
         raise ValueError("HOPE / STRAP-PPR requires at least two coordinates and a finite, positive katz_beta")
@@ -185,7 +189,7 @@ def _vendrov_order_coordinates(dataset, args, cfg):
         opt = torch.optim.Adam([raw], lr=cfg.lr)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.epochs), eta_min=cfg.lr * 0.1)
         cap = 900_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
-        if isinstance(args.batch_size, bool) or args.batch_size < 1:
+        if _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1:
             raise ValueError("order (mode=vendrov) requires a positive batch_size")
         bs = min(args.batch_size, max(1, min(len(anc_all), cap) if cap > 0 else len(anc_all)))
 
@@ -217,7 +221,7 @@ def _vendrov_order_coordinates(dataset, args, cfg):
                 e_rev = (F.relu(ec_v - ep_v) ** 2).sum(dim=-1)
                 e_neg = (F.relu(ep_v.unsqueeze(1) - en_v) ** 2).sum(dim=-1)
                 valid_neg = ((negs != ch.unsqueeze(1)) & (negs != p.unsqueeze(1))).float()
-                neg_loss = (F.relu(cfg.margin - e_neg) * valid_neg).sum() / valid_neg.sum().clamp(min=1.0)
+                neg_loss = (F.relu(cfg.margin - e_neg) * valid_neg).sum() / safe_clamp_min(valid_neg.sum(), 1.0)
                 loss = e_pos.mean() + 0.5 * F.relu(cfg.margin - e_rev).mean() + neg_loss
                 if cfg.local_pull_weight > 0:
                     loss = loss + cfg.local_pull_weight * ((ep_v - ec_v) ** 2).sum(dim=-1).mean()

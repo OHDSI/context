@@ -90,9 +90,14 @@ class GraphEdges(Dataset):
 class GraphEmbeddingDataset(GraphEdges):
     def __init__(self, graph: rx.PyDiGraph, device=torch.device("cpu"), num_negative_samples=10,
                  directed=False, seed=None):
-        if num_negative_samples < 1:
+        if (
+            isinstance(num_negative_samples, (bool, np.bool_))
+            or str(getattr(num_negative_samples, "dtype", "")) in ("bool", "torch.bool")
+            or not isinstance(num_negative_samples, (int, np.integer))
+            or num_negative_samples < 1
+        ):
             raise ValueError("At least one negative sample is required")
-        self.num_negative_samples = num_negative_samples
+        self.num_negative_samples = int(num_negative_samples)
         self._seed = seed
         super().__init__(graph, device=device, directed=directed)
 

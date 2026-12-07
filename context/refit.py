@@ -1,24 +1,37 @@
+from collections.abc import Mapping
 import json
 import math
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
+
 from context.args import Args
 from context.export import file_sha
+from context.model import _is_bool, _is_complex
 from context.train import _args_with_defaults, _train, output_folder
 
 
 def refit(args, learning_rates, selection_identity):
     from context.methods import normalize_geometry, resolve_method_config, resolve_method_spec
 
+    if selection_identity is not None and not isinstance(selection_identity, dict):
+        raise ValueError("selection_identity must be a dict or None")
     settings = replace(_args_with_defaults(args), validation_fraction=0, eval_interval=0, retrieval_direction="observed")
     if normalize_geometry(settings.geometry) == "both":
         raise ValueError("Choose the selected geometry for the full-graph refit")
-    if learning_rates is None or isinstance(learning_rates, (str, bytes)) or not hasattr(learning_rates, "__iter__"):
+    if (
+        learning_rates is None
+        or isinstance(learning_rates, (str, bytes, Mapping))
+        or not hasattr(learning_rates, "__iter__")
+    ):
         raise ValueError("learning_rates must be an iterable of positive finite floats")
     rates = []
     for rate in learning_rates:
-        if isinstance(rate, bool) or type(rate).__name__ == "bool_" or not isinstance(rate, (int, float)):
+        if (
+            _is_bool(rate) or _is_complex(rate)
+            or not isinstance(rate, (int, float, np.integer, np.floating))
+        ):
             raise ValueError(f"Expected numeric learning rate, got {rate!r}")
         rates.append(float(rate))
     spec, _ = resolve_method_spec(settings.training_method)
@@ -40,6 +53,12 @@ def refit_selected(selection_folder, args):
 
     if normalize_geometry(getattr(args, "geometry", "hyperbolic")) == "both":
         raise ValueError("Choose the selected geometry for the full-graph refit")
+    if not isinstance(getattr(args, "output_directory", None), (str, Path)) or not str(args.output_directory):
+        raise ValueError("output_directory must be a non-empty path")
+    if not isinstance(getattr(args, "experiment_id", None), str) or not args.experiment_id:
+        raise ValueError("experiment_id must be a non-empty string")
+    if args.graph_file is not None and not isinstance(args.graph_file, (str, Path)):
+        raise ValueError("graph_file must be a path string")
     selection_folder = Path(selection_folder).resolve()
     selection_path = selection_folder / "training.json"
     try:
@@ -60,14 +79,24 @@ def refit_selected(selection_folder, args):
         saved = Args(**record["settings"])
     except TypeError as error:
         raise ValueError(f"Malformed selection settings in {selection_path}: {error}") from error
+    if saved.graph_file is not None and not isinstance(saved.graph_file, (str, Path)):
+        raise ValueError("Malformed selection settings: graph_file must be a string or None")
+    if not isinstance(saved.output_directory, (str, Path)) or not isinstance(saved.experiment_id, str):
+        raise ValueError("Malformed selection settings: output_directory and experiment_id must be strings")
+    spec, _ = resolve_method_spec(saved.training_method)
+    cfg = resolve_method_config(saved)
     selected = replace(saved, output_directory=args.output_directory, experiment_id=args.experiment_id,
                        graph_file=args.graph_file or saved.graph_file, edges=None, nodes=None, device=args.device, resume=args.resume,
                        concept_map=args.concept_map or saved.concept_map, refit_from=None)
     if args.graph_file is None and (not selected.graph_file or not Path(selected.graph_file).is_file()):
-        if not isinstance(saved.output_directory, str) or not isinstance(saved.experiment_id, str):
-            raise ValueError("Malformed selection settings: output_directory and experiment_id must be strings")
         relative = output_folder(saved, saved.geometry).relative_to(Path(saved.output_directory) / saved.experiment_id)
-        local_base = selection_folder.parents[len(relative.parts) - 1] if relative.parts else selection_folder
+        if relative.parts:
+            idx = len(relative.parts) - 1
+            if idx >= len(selection_folder.parents):
+                raise ValueError("Supply graph_file to locate the graph used for selection")
+            local_base = selection_folder.parents[idx]
+        else:
+            local_base = selection_folder
         candidate = local_base / "graph.pkl"
         if not candidate.is_file():
             raise ValueError("Supply graph_file to locate the graph used for selection")
@@ -78,11 +107,9 @@ def refit_selected(selection_folder, args):
     rates = record["learning_rates"]
     if not isinstance(rates, list):
         raise ValueError("Malformed selection training.json: learning_rates must be a list")
-    spec, _ = resolve_method_spec(saved.training_method)
-    cfg = resolve_method_config(saved)
     is_direct_contrastive = spec.name == "contrastive" and cfg.pairs == "direct"
     if is_direct_contrastive:
-        if isinstance(epoch, bool) or not isinstance(epoch, int) or not (1 <= epoch <= len(rates)):
+        if _is_bool(epoch) or not isinstance(epoch, int) or not (1 <= epoch <= len(rates)):
             raise ValueError(
                 f"Invalid selected_epoch {epoch!r} for learning_rates trace of length {len(rates)}"
             )

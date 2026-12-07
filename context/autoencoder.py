@@ -9,7 +9,12 @@ from torch.nn import functional as F
 
 from context.export import atomic_save
 from context.methods import resolve_method_config
-from context.model import scoped_torch_seed
+from context.model import _is_bool, safe_clamp_min, scoped_torch_seed
+
+
+def _safe_l2_normalize(x: torch.Tensor) -> torch.Tensor:
+    """MPSGraph-safe L2 normalization avoiding PyTorch 2.5 F.normalize clamp_min(1e-12) cache collisions."""
+    return x / safe_clamp_min(torch.linalg.vector_norm(x, dim=-1, keepdim=True), 1e-12)
 
 
 def normalized_graph(adjacency):
@@ -83,9 +88,9 @@ def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
         lin1 = nn.Linear(d, d).to(device)
         opt = torch.optim.Adam([base] + list(lin1.parameters()), lr=cfg.lr)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.epochs), eta_min=cfg.lr * 0.1)
-        if isinstance(args.batch_size, (bool, np.bool_)) or args.batch_size < 1:
+        if _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1:
             raise ValueError("autoencoder (decoder=cosine_infonce) requires a positive batch_size")
-        bs = min(max(64, args.batch_size), len(e_src))
+        bs = min(max(64, int(args.batch_size)), len(e_src))
         n_neg = max(4, cfg.negatives)
 
         for _ in range(cfg.epochs):
@@ -97,7 +102,7 @@ def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
                 negs = torch.randint(0, n, (len(u), n_neg), device=device)
                 bad_neg = (negs == v.unsqueeze(1)) | (negs == u.unsqueeze(1))
                 h0 = base + 0.3 * F.gelu(lin1(base))
-                z = F.normalize(propagate(h0), dim=-1)
+                z = _safe_l2_normalize(propagate(h0))
                 sim_pos = (z[u] * z[v]).sum(dim=-1, keepdim=True)
                 sim_neg = (z[u].unsqueeze(1) * z[negs]).sum(dim=-1)
                 logits = torch.cat([sim_pos, sim_neg], dim=1) / float(cfg.temperature)
@@ -113,7 +118,7 @@ def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
 
     with torch.no_grad():
         h0 = base + 0.3 * F.gelu(lin1(base))
-        values = F.normalize(propagate(h0), dim=-1).cpu().numpy().astype(np.float32)
+        values = _safe_l2_normalize(propagate(h0)).cpu().numpy().astype(np.float32)
     details = {
         "algorithm": "APPNP residual graph autoencoder",
         "decoder": "cosine_infonce",
@@ -163,7 +168,7 @@ def autoencoder_coordinates(dataset, args, stage):
             raise ValueError(f"Corrupt autoencoder recovery checkpoint: {checkpoint}") from error
         if not isinstance(saved, dict) or any(k not in saved for k in ("epoch", "model", "optimizer", "rng")):
             raise ValueError(f"Malformed autoencoder recovery checkpoint: {checkpoint}")
-        if stage_identity is not None and saved.get("identity") is not None and saved["identity"] != stage_identity:
+        if stage_identity is not None and saved.get("identity") != stage_identity:
             raise ValueError("Recovery checkpoint belongs to another run")
         ep_val = saved["epoch"]
         if isinstance(ep_val, bool) or not isinstance(ep_val, int) or ep_val < 0:

@@ -10,10 +10,11 @@ import simple_parsing
 from context.args import Args
 from context.export import file_sha
 from context.recovery import completed_records, fit_identity
-from context.train import graph_for_run, geometry_settings, output_folder, train
+from context.train import _args_with_defaults, graph_for_run, geometry_settings, output_folder, train
 
 
 def cached_metrics(settings, graph_digest):
+    settings = geometry_settings(_args_with_defaults(settings), settings.geometry)
     folder = output_folder(settings, settings.geometry)
     if not (folder / "training.json").is_file():
         return None

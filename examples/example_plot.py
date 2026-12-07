@@ -5,8 +5,12 @@ import polars as pl
 
 
 def plot_geometry(data, geometry):
-    dimensions = sorted(data["embedding_dim"].unique().to_list())
-    negatives = sorted(data["negative_samples"].unique().to_list())
+    if data.height == 0:
+        raise ValueError("No metrics rows to plot")
+    dimensions = sorted(data["embedding_dim"].drop_nulls().unique().to_list())
+    negatives = sorted(data["negative_samples"].drop_nulls().unique().to_list())
+    if not dimensions or not negatives:
+        raise ValueError("Metrics require non-null embedding_dim and negative_samples values")
     if "loss" in data.columns:
         loss_num = data.select(pl.col("loss").cast(pl.Float64, strict=False)).to_series()
         finite_loss = loss_num.filter(loss_num.is_not_null() & loss_num.is_finite())
@@ -52,7 +56,7 @@ def plot_geometry(data, geometry):
                 if subset.height:
                     handles = ax.lines + (loss_ax.lines if loss_ax is not None else [])
                     ax.legend(handles=handles, fontsize="small")
-    fig.suptitle(geometry.capitalize())
+    fig.suptitle(str(geometry if geometry is not None else "unknown").capitalize())
     fig.tight_layout()
 
 
@@ -63,6 +67,8 @@ def main():
     data = pl.read_csv(args.metrics)
     if "geometry" not in data.columns:
         data = data.with_columns(pl.lit("hyperbolic").alias("geometry"))
+    else:
+        data = data.with_columns(pl.col("geometry").cast(pl.String).fill_null("unknown"))
     for (geometry,), group in data.partition_by(["geometry"], as_dict=True).items():
         plot_geometry(group, geometry)
     plt.show()

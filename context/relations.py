@@ -14,7 +14,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import polars as pl
-import torch
 
 _TOKEN_RE = re.compile(r"[a-z]{3,}")
 _STOPWORDS = {

@@ -36,8 +36,11 @@ from context.methods import (
     resolve_product_geometry,
 )
 from context.model import (
+    _cast_back_lowp,
     _check_curvature,
     _is_bool,
+    _is_complex,
+    _safe_upcast_lowp,
     create_embedding,
     lorentz_distance,
     lorentz_to_poincare,
@@ -88,10 +91,13 @@ def validate_sota_settings(args):
         raise ValueError("boxes (gumbel_boxes) requires an even embedding_dim >= 2 (center + log_delta)")
     if geom == "product":
         resolve_product_geometry(args)
-    if min(args.epochs, args.batch_size, args.embedding_dim, args.negative_samples) < 1:
-        raise ValueError("epochs, batch_size, embedding_dim and negative_samples must be positive")
+    for int_f in ("epochs", "batch_size", "embedding_dim", "negative_samples"):
+        v = getattr(args, int_f)
+        if _is_bool(v) or not isinstance(v, (int, np.integer)) or v < 1:
+            raise ValueError("epochs, batch_size, embedding_dim and negative_samples must be positive")
     if (
-        _is_bool(args.learning_rate) or not isinstance(args.learning_rate, (int, float))
+        _is_bool(args.learning_rate) or _is_complex(args.learning_rate)
+        or not isinstance(args.learning_rate, (int, float, np.integer, np.floating))
         or not math.isfinite(args.learning_rate) or args.learning_rate <= 0
     ):
         raise ValueError("learning_rate must be finite and positive")
@@ -118,7 +124,7 @@ def _safe_norm(x: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
 
 
 def _check_distance_scale(distance_scale) -> float:
-    if distance_scale is None or _is_bool(distance_scale) or getattr(distance_scale, "ndim", 0) != 0:
+    if distance_scale is None or _is_bool(distance_scale) or _is_complex(distance_scale) or getattr(distance_scale, "ndim", 0) != 0:
         raise ValueError("distance_scale must be finite and positive")
     try:
         ds = float(distance_scale)
@@ -130,11 +136,18 @@ def _check_distance_scale(distance_scale) -> float:
 
 
 def _poincare_distance(u: torch.Tensor, v: torch.Tensor, c: float) -> torch.Tensor:
+    orig_dtype = torch.result_type(u, v)
+    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    c = _check_curvature(c, dtype=comp_dtype)
+    u_c = _safe_upcast_lowp(u).to(comp_dtype)
+    v_c = _safe_upcast_lowp(v).to(comp_dtype)
     sqrt_c = math.sqrt(c)
-    chord = torch.sqrt(torch.sum((u - v) ** 2, dim=-1) + 1e-12)
-    du = safe_clamp_min(1.0 - c * torch.sum(u * u, dim=-1), 1e-6)
-    dv = safe_clamp_min(1.0 - c * torch.sum(v * v, dim=-1), 1e-6)
-    return (2.0 / sqrt_c) * torch.asinh(sqrt_c * chord / torch.sqrt(du * dv))
+    eps = 1e-24 if comp_dtype == torch.float64 else 1e-12
+    chord = torch.sqrt(torch.sum((u_c - v_c) ** 2, dim=-1) + eps)
+    du = safe_clamp_min(1.0 - c * torch.sum(u_c * u_c, dim=-1), 1e-6)
+    dv = safe_clamp_min(1.0 - c * torch.sum(v_c * v_c, dim=-1), 1e-6)
+    out = (2.0 / sqrt_c) * torch.asinh(sqrt_c * chord / torch.sqrt(du * dv))
+    return _cast_back_lowp(out, orig_dtype)
 
 
 def _geom_distance(u: torch.Tensor, v: torch.Tensor, geometry: str, curvature: float = 0.05,
@@ -148,25 +161,38 @@ def _geom_distance(u: torch.Tensor, v: torch.Tensor, geometry: str, curvature: f
     if g == "product":
         if prod_spec is None or not isinstance(prod_spec, (list, tuple)) or len(prod_spec) != 4:
             raise ValueError("Product geometry requires prod_spec=(slices, geoms, curvs, weights)")
-        slices, bgeoms, bcurvs, bweights = validate_product_spec(*prod_spec, u.shape[-1])
-        sq = torch.zeros(u.shape[:-1], dtype=u.dtype, device=u.device)
+        orig_dtype = torch.result_type(u, v)
+        comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+        u_c = _safe_upcast_lowp(u).to(comp_dtype)
+        v_c = _safe_upcast_lowp(v).to(comp_dtype)
+        slices, bgeoms, bcurvs, bweights = validate_product_spec(*prod_spec, u_c.shape[-1])
+        sq = torch.zeros(u_c.shape[:-1], dtype=comp_dtype, device=u_c.device)
+        eps_e = 1e-24 if comp_dtype == torch.float64 else 1e-12
         for (s, e), bg, bc, bw in zip(slices, bgeoms, bcurvs, bweights):
-            ub, vb = u[..., s:e], v[..., s:e]
+            ub, vb = u_c[..., s:e], v_c[..., s:e]
             if bg == "lorentz":
                 dk = lorentz_distance(ub, vb, bc)
             elif bg == "hyperbolic":
                 dk = _poincare_distance(ub, vb, bc)
             else:
-                dk = torch.sqrt(torch.sum((ub - vb) ** 2, dim=-1) + 1e-12)
+                dk = torch.sqrt(torch.sum((ub - vb) ** 2, dim=-1) + eps_e)
             sq = sq + float(bw) * (dk * dk)
         if torch.is_grad_enabled():
-            eps = 1e-24 if sq.dtype == torch.float64 else 1e-14
-            return torch.sqrt(safe_clamp_min(sq, 0.0) + eps)
-        return torch.sqrt(safe_clamp_min(sq, 0.0))
+            eps = 1e-24 if comp_dtype == torch.float64 else 1e-14
+            out = torch.sqrt(safe_clamp_min(sq, 0.0) + eps)
+        else:
+            out = torch.sqrt(safe_clamp_min(sq, 0.0))
+        return _cast_back_lowp(out, orig_dtype)
     if g == "euclidean":
         ds = _check_distance_scale(distance_scale)
-        d_e = torch.sqrt(torch.sum((u - v) ** 2, dim=-1) + 1e-12)
-        return d_e if ds == 1.0 else d_e * ds
+        orig_dtype = torch.result_type(u, v)
+        comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+        u_c = _safe_upcast_lowp(u).to(comp_dtype)
+        v_c = _safe_upcast_lowp(v).to(comp_dtype)
+        eps_e = 1e-24 if comp_dtype == torch.float64 else 1e-12
+        d_e = torch.sqrt(torch.sum((u_c - v_c) ** 2, dim=-1) + eps_e)
+        out = d_e if ds == 1.0 else d_e * ds
+        return _cast_back_lowp(out, orig_dtype)
     raise ValueError(f"Unsupported geometry {geometry!r}")
 
 
@@ -237,12 +263,19 @@ def _project_geom_(weight: torch.Tensor, geometry: str, curvature: float | None,
 
 def cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.05, aperture: float = 0.1) -> torch.Tensor:
     """Poincaré Hyperbolic Entailment Cone energy E(parent, child) >= 0 (Ganea et al., ICML 2018)."""
-    c = _check_curvature(curvature)
-    if _is_bool(aperture) or aperture is None or not math.isfinite(float(aperture)) or not (0.0 < float(aperture) < 1.0):
-        raise ValueError("aperture must lie in (0, 1)")
-    aperture = float(aperture)
     orig_dtype = torch.result_type(parent, child)
     comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    c = _check_curvature(curvature, dtype=comp_dtype)
+    if _is_bool(aperture) or _is_complex(aperture) or aperture is None or getattr(aperture, "ndim", 0) != 0:
+        raise ValueError("aperture must lie in (0, 1)")
+    try:
+        aperture = float(aperture)
+    except (TypeError, ValueError) as error:
+        raise ValueError("aperture must lie in (0, 1)") from error
+    if not math.isfinite(aperture) or not (0.0 < aperture < 1.0):
+        raise ValueError("aperture must lie in (0, 1)")
+    parent = _safe_upcast_lowp(parent)
+    child = _safe_upcast_lowp(child)
     if parent.dtype != comp_dtype:
         parent = parent.to(comp_dtype)
     if child.dtype != comp_dtype:
@@ -277,12 +310,19 @@ def cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.
 
 def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.05, aperture: float = 0.1) -> torch.Tensor:
     """MERU Lorentzian Entailment Cone energy E(parent, child) >= 0 (Desai & Nickel, ICML 2023)."""
-    c = _check_curvature(curvature)
-    if _is_bool(aperture) or aperture is None or not math.isfinite(float(aperture)) or not (0.0 < float(aperture) < 1.0):
-        raise ValueError("aperture must lie in (0, 1)")
-    aperture = float(aperture)
     orig_dtype = torch.result_type(parent, child)
     comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    c = _check_curvature(curvature, dtype=comp_dtype)
+    if _is_bool(aperture) or _is_complex(aperture) or aperture is None or getattr(aperture, "ndim", 0) != 0:
+        raise ValueError("aperture must lie in (0, 1)")
+    try:
+        aperture = float(aperture)
+    except (TypeError, ValueError) as error:
+        raise ValueError("aperture must lie in (0, 1)") from error
+    if not math.isfinite(aperture) or not (0.0 < aperture < 1.0):
+        raise ValueError("aperture must lie in (0, 1)")
+    parent = _safe_upcast_lowp(parent)
+    child = _safe_upcast_lowp(child)
     if parent.dtype != comp_dtype:
         parent = parent.to(comp_dtype)
     if child.dtype != comp_dtype:
@@ -385,7 +425,7 @@ def disk_subsumption_margin(
     ds = _check_distance_scale(distance_scale)
     if g in ("hyperbolic", "lorentz"):
         curvature = _check_curvature(curvature)
-    if parent.shape[-1] < 2 or child.shape[-1] < 2:
+    if parent.ndim < 1 or child.ndim < 1 or parent.shape[-1] < 2 or child.shape[-1] < 2:
         raise ValueError("Disk coordinates must have trailing dimension >= 2 (center + radius)")
     d = _geom_distance(parent[..., :-1], child[..., :-1], geometry=g, curvature=curvature, distance_scale=ds)
     return parent[..., -1] - (d + child[..., -1])
@@ -439,7 +479,7 @@ def split_box_coordinates(embeddings: torch.Tensor) -> tuple[torch.Tensor, torch
         raise ValueError("Gumbel box embeddings must have an even trailing dimension")
     half = embeddings.shape[-1] // 2
     center = embeddings[..., :half]
-    delta = torch.exp(embeddings[..., half:].clamp(min=-10.0, max=6.0))
+    delta = torch.exp(safe_clamp(embeddings[..., half:], -10.0, 6.0))
     return center - delta, center + delta
 
 
@@ -452,7 +492,13 @@ def _stable_logaddexp(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def box_intersection(
     min_a: torch.Tensor, max_a: torch.Tensor, min_b: torch.Tensor, max_b: torch.Tensor, beta: float = 0.05
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if isinstance(beta, bool) or not math.isfinite(beta) or beta <= 0:
+    if beta is None or _is_bool(beta) or _is_complex(beta) or getattr(beta, "ndim", 0) != 0:
+        raise ValueError("beta must be finite and positive")
+    try:
+        beta = float(beta)
+    except (TypeError, ValueError) as error:
+        raise ValueError("beta must be finite and positive") from error
+    if not math.isfinite(beta) or beta <= 0:
         raise ValueError("beta must be finite and positive")
     min_int = beta * _stable_logaddexp(min_a / beta, min_b / beta)
     max_int = -beta * _stable_logaddexp(-max_a / beta, -max_b / beta)
@@ -467,7 +513,13 @@ def box_log_probability(
     beta: float = 0.05,
     temp: float = 0.25,
 ) -> torch.Tensor:
-    if isinstance(temp, bool) or not math.isfinite(temp) or temp <= 0:
+    if temp is None or _is_bool(temp) or _is_complex(temp) or getattr(temp, "ndim", 0) != 0:
+        raise ValueError("temp must be finite and positive")
+    try:
+        temp = float(temp)
+    except (TypeError, ValueError) as error:
+        raise ValueError("temp must be finite and positive") from error
+    if not math.isfinite(temp) or temp <= 0:
         raise ValueError("temp must be finite and positive")
     min_int, max_int = box_intersection(parent_min, parent_max, child_min, child_max, beta=beta)
 
@@ -792,7 +844,7 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
                 logits = torch.cat([-d_pos.unsqueeze(1), -d_neg], dim=1) / float(cfg.temperature)
                 ce = F.cross_entropy(logits, torch.zeros(len(sb), dtype=torch.long, device=device), reduction="none")
                 if cfg.hop_weighting == "inverse":
-                    wh = 1.0 / hb.clamp(min=1.0)
+                    wh = 1.0 / safe_clamp_min(hb, 1.0)
                     loss = (ce * wh).sum() / wh.sum()
                 else:
                     loss = ce.mean()
@@ -817,7 +869,7 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
                     lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
                     true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
                     pred_d = _dist(emb(ns), emb(lm_rows_t[lcol]))
-                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / safe_clamp_min(true_d, 1.0)) ** 2).mean()
                 if co_p_t is not None and geom == "product" and prod_spec is not None and len(prod_spec[0]) >= 2:
                     s_last, e_last = prod_spec[0][-1]
                     bg_last, bc_last = prod_spec[1][-1], prod_spec[2][-1]
@@ -904,7 +956,7 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
         params = [emb, anc_ctx, dist_scale] + list(ic_head.parameters())
 
         if has_disk:
-            init_r = torch.clamp(4.5 - 0.30 * torch.from_numpy(min_depth.astype(np.float32)).to(device), min=0.2)
+            init_r = safe_clamp_min(4.5 - 0.30 * torch.from_numpy(min_depth.astype(np.float32)).to(device), 0.2)
             raw_r = nn.Parameter(torch.log(torch.expm1(init_r)))
             params.append(raw_r)
         else:
@@ -975,7 +1027,7 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                     dn = _dist(ed.unsqueeze(1).expand_as(en), en)
                     logits_mh = (torch.cat([-dp.unsqueeze(1), -dn], dim=1) / float(cfg.temperature))
                     logits_mh[:, 1:] = logits_mh[:, 1:].masked_fill(bad_neg, -1e9)
-                    wh = 1.0 / h.clamp(min=1.0)
+                    wh = 1.0 / safe_clamp_min(h, 1.0)
                     loss_mh = (
                         F.cross_entropy(logits_mh, torch.zeros(len(des), dtype=torch.long, device=device), reduction="none") * wh
                     ).sum() / wh.sum()
@@ -997,7 +1049,7 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                     lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
                     true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
                     pred_d = _dist(emb[ns], emb[lm_rows_t[lcol]])
-                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / safe_clamp_min(true_d, 1.0)) ** 2).mean()
 
                 if cfg.depth_weight > 0:
                     loss_ic = F.mse_loss(ic_head(ed), torch.stack([ic_t[des], depth_norm[des]], dim=-1))
@@ -1034,7 +1086,7 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                     ra, rd, rn = F.softplus(raw_r[a]) + 1e-4, F.softplus(raw_r[des]) + 1e-4, F.softplus(raw_r[sib_neg]) + 1e-4
                     d_ad = _dist(ea, ed)
                     d_an = _dist(ea, emb[sib_neg])
-                    neg_term = (F.relu((ra - (d_an + rn)) + cfg.disk_margin) * valid_sn).sum() / valid_sn.sum().clamp(min=1.0)
+                    neg_term = (F.relu((ra - (d_an + rn)) + cfg.disk_margin) * valid_sn).sum() / safe_clamp_min(valid_sn.sum(), 1.0)
                     loss_disk = (
                         F.relu(0.1 - (ra - (d_ad + rd))).mean()
                         + 0.5 * F.relu((rd - (d_ad + ra)) + cfg.disk_margin).mean()
@@ -1223,7 +1275,7 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
                 en_c = emb(safe_neg)
                 e_neg = lorentz_cone_energy(ep, en_c, curvature=c, aperture=K) if geom == "lorentz" else cone_energy(ep, en_c, curvature=c, aperture=K)
                 valid_cn = valid_mask_cn.float()
-                loss = loss + 0.5 * (F.relu(margin - e_neg) * valid_cn).sum() / valid_cn.sum().clamp(min=1.0)
+                loss = loss + 0.5 * (F.relu(margin - e_neg) * valid_cn).sum() / safe_clamp_min(valid_cn.sum(), 1.0)
 
                 if dist_w > 0.0:
                     valid_mask = has_neg[p_np]
@@ -1245,7 +1297,7 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
                     lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
                     true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
                     pred_d = _geom_distance(emb(ns), emb(lm_rows_t[lcol]), geom, c)
-                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / safe_clamp_min(true_d, 1.0)) ** 2).mean()
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -1299,7 +1351,7 @@ def _run_disks(dag, dataset, args, cfg, root, device):
             z0 = torch.randn(n, d - 1) * scale0
             _project_geom_(z0, geom, c if geom in ("hyperbolic", "lorentz") else None, None)
         centers = nn.Parameter(z0.to(device))
-        init_r = torch.clamp(5.0 - 0.35 * torch.from_numpy(min_depth.astype(np.float32)).to(device), min=0.2)
+        init_r = safe_clamp_min(5.0 - 0.35 * torch.from_numpy(min_depth.astype(np.float32)).to(device), 0.2)
         raw_r = nn.Parameter(torch.log(torch.expm1(init_r)))
         dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
 
@@ -1336,7 +1388,7 @@ def _run_disks(dag, dataset, args, cfg, root, device):
                 d_pc = _geom_distance(zp, zc, geom, c, dist_mult)
                 d_pn0 = _geom_distance(zp, zn0, geom, c, dist_mult)
                 valid_dn = ((disk_neg != ch) & (disk_neg != p)).float()
-                neg_disk_term = (F.relu((rp - (d_pn0 + rn0)) + cfg.margin) * valid_dn).sum() / valid_dn.sum().clamp(min=1.0)
+                neg_disk_term = (F.relu((rp - (d_pn0 + rn0)) + cfg.margin) * valid_dn).sum() / safe_clamp_min(valid_dn.sum(), 1.0)
 
                 loss = (
                     F.relu(0.1 - (rp - (d_pc + rc))).mean()
@@ -1348,7 +1400,7 @@ def _run_disks(dag, dataset, args, cfg, root, device):
                     d_negs = _geom_distance(zp.unsqueeze(1).expand_as(centers[negs]), centers[negs], geom, c, dist_mult)
                     logits_d = torch.cat([-d_pc.unsqueeze(1), -d_negs], dim=1) / float(cfg.temperature)
                     logits_d[:, 1:] = logits_d[:, 1:].masked_fill(bad_neg, -1e9)
-                    wh = 1.0 / h.clamp(min=1.0)
+                    wh = 1.0 / safe_clamp_min(h, 1.0)
                     loss_nce = (
                         F.cross_entropy(logits_d, torch.zeros(len(p), dtype=torch.long, device=device), reduction="none") * wh
                     ).sum() / wh.sum()
@@ -1359,7 +1411,7 @@ def _run_disks(dag, dataset, args, cfg, root, device):
                     lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
                     true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
                     pred_d = _geom_distance(centers[ns], centers[lm_rows_t[lcol]], geom, c, dist_mult)
-                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / safe_clamp_min(true_d, 1.0)) ** 2).mean()
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -1489,7 +1541,7 @@ def _run_gumbel_boxes(dag, dataset, args, cfg, root, device, rel_bundle=None):
                     lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
                     true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
                     pred_d = _safe_norm(centers(ns) - centers(lm_rows_t[lcol]))
-                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / safe_clamp_min(true_d, 1.0)) ** 2).mean()
 
                 if triples_t is not None and cfg.relation_weight > 0:
                     bs_el = min(2048, len(triples_t))
@@ -1503,7 +1555,7 @@ def _run_gumbel_boxes(dag, dataset, args, cfg, root, device, rel_bundle=None):
                     lp_el_p = box_log_probability(attr_centers[t_a] - d_a, attr_centers[t_a] + d_a, mu_cf - d_cf, mu_cf + d_cf, beta, temp)
                     lp_el_n = box_log_probability(attr_centers[t_na] - d_na, attr_centers[t_na] + d_na, mu_cf - d_cf, mu_cf + d_cf, beta, temp)
                     valid_na = (t_na != t_a).float()
-                    neg_el_term = (F.relu(lp_el_n + 2.5) * valid_na).sum() / valid_na.sum().clamp(min=1.0)
+                    neg_el_term = (F.relu(lp_el_n + 2.5) * valid_na).sum() / safe_clamp_min(valid_na.sum(), 1.0)
                     loss = loss + cfg.relation_weight * ((-lp_el_p).mean() + 0.5 * neg_el_term)
 
                 if co_p_t is not None and cfg.relation_pair_weight > 0:
