@@ -17,6 +17,7 @@ from context.methods import (
     allowed_geometries,
     display_geometry,
     format_methods_table,
+    method_references,
     normalize_geometry,
     resolve_method_config,
     resolve_method_spec,
@@ -382,8 +383,17 @@ def _train_geometries(args, fixed_rates, selection_identity):
 
 def _export_representation(args, dataset, model, details, root, labels, stage, graph_digest, partition, selection_identity):
     spec, _ = resolve_method_spec(args.training_method)
+    cfg = resolve_method_config(args, validate=False)
     scope = "held_out_edge_selection" if partition else ("full_graph_refit" if selection_identity else "full_graph_reconstruction")
+    refs = method_references(
+        args.training_method,
+        args.geometry,
+        config=cfg,
+        has_extra_relations=bool(getattr(args, "extra_relationships", None)),
+        has_lexical=bool(getattr(args, "synonyms_file", None)),
+    )
     provenance = {"training_method": args.training_method, "parent_method": spec.name, "method_family": spec.family,
+                  "references": [r.to_dict() for r in refs],
                   "graph_sha256": graph_digest, "training_scope": scope,
                   "selection_identity": selection_identity, "seed": args.seed, **details}
     records, counts = [], {}
@@ -597,7 +607,9 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
         best_path = next(path for _, epoch, path in kept if epoch == best_epoch)
     selected = load_model(best_path)
     mode = "held_out_edge_selection" if partition else ("full_graph_refit" if fixed_rates else "full_graph_reconstruction")
+    refs = method_references(args.training_method, args.geometry, config=cfg)
     provenance = {"training_method": args.training_method, "parent_method": spec.name, "method_family": spec.family,
+                  "references": [r.to_dict() for r in refs],
                   "graph_sha256": graph_digest, "training_scope": mode, "seed": args.seed,
                   "selection_identity": selection_identity, "method_params": asdict(cfg)}
     split_counts = {}

@@ -39,7 +39,7 @@ def _build_alias_table(indptr, indices, degree, gamma):
 
 
 class WalkCorpus:
-    def __init__(self, adjacency, args, cfg=None, *, n_primary=None, lexical_sentences=None):
+    def __init__(self, adjacency, args, cfg=None, *, n_primary=None, lexical_sentences=None, str_tokens=False):
         self.adjacency = adjacency
         self.degree = np.diff(adjacency.indptr)
         self.n_primary = adjacency.shape[0] if n_primary is None else int(n_primary)
@@ -47,6 +47,8 @@ class WalkCorpus:
         self.args = args
         self.cfg = resolve_method_config(args, validate=False) if cfg is None else cfg
         self.lexical_sentences = lexical_sentences or []
+        self.use_str = bool(str_tokens or self.lexical_sentences)
+        self._str_tokens = [f"N{i}" for i in range(adjacency.shape[0])] if self.use_str else None
         self.epoch_offset = 0
         self.alias_prob = None
         self.alias_idx = None
@@ -102,7 +104,8 @@ class WalkCorpus:
     def __iter__(self):
         offset = self.epoch_offset if self.cfg.fresh_epochs else 0
         rng = np.random.default_rng(self.args.seed + offset)
-        use_str = bool(self.lexical_sentences)
+        use_str = self.use_str
+        tokens = self._str_tokens
         for _ in range(self.cfg.walks_per_node):
             order = rng.permutation(self.active)
             for start in range(0, len(order), 2048):
@@ -113,8 +116,8 @@ class WalkCorpus:
                     previous = walks[:, i - 2] if i > 1 else None
                     walks[:, i] = self.step(previous, walks[:, i - 1], rng)
                 if use_str:
-                    for row in walks:
-                        yield [f"N{int(x)}" for x in row]
+                    for row in walks.tolist():
+                        yield [tokens[x] for x in row]
                 else:
                     yield from walks.tolist()
         if self.lexical_sentences:
@@ -170,8 +173,12 @@ def walk_coordinates(dataset, args, stage):
         for idx, toks in lex_bundle["node_tokens"].items():
             lex_sentences.append([f"N{idx}"] + [f"W_{t}" for t in toks])
 
-    corpus = WalkCorpus(adj, args, cfg, n_primary=dataset.num_nodes, lexical_sentences=lex_sentences)
-    use_str = bool(lex_sentences)
+    # Always emit string tokens ("N<idx>") to Gensim so integer vocab keys never
+    # collide with positional indices inside KeyedVectors.set_vecattr() during
+    # hierarchical-softmax Huffman tree construction (which otherwise scrambles
+    # codes or deadlocks worker threads whenever any node is isolated/held out).
+    corpus = WalkCorpus(adj, args, cfg, n_primary=dataset.num_nodes, lexical_sentences=lex_sentences, str_tokens=True)
+    use_str = True
     hs = (cfg.objective == "hs") or (
         cfg.objective == "auto"
         and cfg.return_p == 1.0

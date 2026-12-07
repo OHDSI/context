@@ -211,7 +211,7 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
     atomic_save({"format_version": 1, **info, "graph_root_index": graph_root_index, "epoch": epoch,
                  "concept_ids": ids, "embeddings": values, "metadata": manifest}, output)
     checksum = file_sha(output)
-    output.with_suffix(".json").write_text(json.dumps({**manifest, "payload_sha256": checksum}, indent=2) + "\n")
+    output.with_suffix(".json").write_text(json.dumps({**manifest, "payload_sha256": checksum}, indent=2, allow_nan=False) + "\n")
     if write_tsv:
         pl.DataFrame(values.numpy(), orient="row").write_csv(folder / "vec.tsv", separator="\t", include_header=False)
         pl.DataFrame({"label": labels}).write_csv(folder / "labels.tsv", separator="\t", include_header=False)

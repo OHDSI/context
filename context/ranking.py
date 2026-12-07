@@ -265,8 +265,9 @@ CRITERIA = ("overall", "local_1hop", "global_metric", "asymmetric_subsumption", 
 
 
 def rank_methods(criterion: str = "overall", *, include_controls: bool = True) -> list[dict]:
-    """Return all method-geometry pairs ranked descending by score for `criterion`, annotated with family and parent method."""
-    from context.methods import resolve_method_spec
+    """Return all method-geometry pairs ranked descending by score for `criterion`, annotated with family, parent method, and paper references."""
+    from context.args import Args
+    from context.methods import method_references, resolve_method_config, resolve_method_spec
 
     if criterion not in CRITERIA:
         raise ValueError(f"Unknown criterion {criterion!r}; choose from {', '.join(CRITERIA)}")
@@ -275,9 +276,14 @@ def rank_methods(criterion: str = "overall", *, include_controls: bool = True) -
         if not include_controls and row["tier"] == "control":
             continue
         spec, _ = resolve_method_spec(row["method"])
+        rec_args = Args(**row["recommended_args"])
+        rec_cfg = resolve_method_config(rec_args, validate=False)
         enriched = dict(row)
         enriched["family"] = spec.family
         enriched["parent_method"] = spec.name
+        enriched["references"] = [
+            r.to_dict() for r in method_references(row["method"], row["geometry"], config=rec_cfg)
+        ]
         rows.append(enriched)
     rows.sort(key=lambda r: (-r["scores"][criterion], -r["scores"]["overall"], r["method"], r["geometry"]))
     for rank, row in enumerate(rows, start=1):

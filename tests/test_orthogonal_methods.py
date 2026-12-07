@@ -612,3 +612,187 @@ def test_audit_panel_extra_relations_and_hydra_product_jitter(rich_dag, tmp_path
     assert len(res["controls"]) == 1
     perm_art = load_embedding(tmp_path / "panel_extra" / res["controls"][0]["path"], geometry="product")
     assert perm_art["metadata"]["block_geoms"] == ["hyperbolic", "euclidean"]
+
+
+def test_audit2_verified_paper_references_and_provenance(rich_dag, tmp_path):
+    """Audit #2: verified paper references are accurate per geometry/config, exported in JSON, and validated in ranking."""
+    from context.methods import PAPER_REFERENCES, PARENT_METHODS, format_methods_table, method_references, resolve_method_config
+    from context.ranking import METHOD_CATALOG, rank_methods
+    from context.train import _validate
+
+    # Every PAPER_REFERENCES entry is complete and uses https
+    assert len(PAPER_REFERENCES) >= 25
+    for key, ref in PAPER_REFERENCES.items():
+        assert ref.key == key
+        assert ref.authors and ref.title and ref.venue and ref.year >= 1940
+        assert ref.url.startswith("https://")
+
+    # Geometry- and mode-exact reference selection
+    cone_p = {r.key for r in method_references("cones", "poincare")}
+    assert cone_p == {"ganea2018cones", "nickel2017poincare"}
+    cone_l = {r.key for r in method_references("cones", "lorentz")}
+    assert cone_l == {"desai2023meru", "ganea2018cones", "nickel2018lorentz"}
+
+    disk_e = {r.key for r in method_references("disks", "euclidean")}
+    assert disk_e == {"kulmanov2019elem"}
+    disk_l = {r.key for r in method_references("disks", "lorentz")}
+    assert disk_l == {"suzuki2019disks", "nickel2018lorentz"}
+
+    svd_ic = {r.key for r in method_references("svd", "euclidean", config=resolve_method_config(Args(training_method="svd", geometry="euclidean", param=["matrix=ic_tc"])))}
+    assert svd_ic == {"sanchez2011ic", "halko2011rsvd"}
+    svd_ppr = {r.key for r in method_references("svd", "euclidean", config=resolve_method_config(Args(training_method="svd", geometry="euclidean", param=["matrix=ppr"])))}
+    assert svd_ppr == {"yin2019strap", "halko2011rsvd"}
+
+    anc_refs = method_references("diffusion", "euclidean", config=resolve_method_config(Args(training_method="diffusion", geometry="euclidean", param=["mode=ancestor"])))
+    assert anc_refs == ()
+    frp_refs = {r.key for r in method_references("diffusion", "euclidean", config=resolve_method_config(Args(training_method="diffusion", geometry="euclidean", param=["mode=fastrp"])))}
+    assert frp_refs == {"chen2019fastrp"}
+
+    ord_lin = {r.key for r in method_references("order", "euclidean", config=resolve_method_config(Args(training_method="order", geometry="euclidean", param=["mode=linext"])))}
+    assert ord_lin == {"dushnik1941order"}
+    ord_ven = {r.key for r in method_references("order", "euclidean", config=resolve_method_config(Args(training_method="order", geometry="euclidean", param=["mode=vendrov"])))}
+    assert ord_ven == {"vendrov2016order"}
+
+    dc_disk = {r.key for r in method_references(
+        "dual_context", "lorentz",
+        config=resolve_method_config(Args(training_method="dual_context", geometry="lorentz", param=["disk_weight=0.5"])),
+        has_extra_relations=True,
+    )}
+    assert {"edera2022anc2vec", "sanchez2011ic", "chen2021owl2vec", "suzuki2019disks", "nickel2018lorentz"} == dc_disk
+
+    # Every canonical parent has references or explicit provenance_note; --list_methods prints both
+    table = format_methods_table()
+    for name, spec in PARENT_METHODS.items():
+        assert spec.references or spec.provenance_note, f"{name} missing citation/origin"
+    assert "origin:  OHDSI/context composite" in table
+    assert "papers:" in table
+
+    # Every ranking.METHOD_CATALOG entry validates cleanly and includes structured references
+    for row in METHOD_CATALOG:
+        _validate(Args(**row["recommended_args"]))
+    ranked = rank_methods("overall")
+    by_pair = {(r["method"], r["geometry"]): r for r in ranked}
+    assert by_pair[("ancestor", "euclidean")]["references"] == []
+    assert by_pair[("random", "euclidean")]["references"] == []
+    assert any(ref["key"] == "desai2023meru" for ref in by_pair[("entailment_cones", "lorentz")]["references"])
+    assert all(ref["key"] != "desai2023meru" for ref in by_pair[("entailment_cones", "hyperbolic")]["references"])
+
+    # Exported embedding.json & training.json record run-exact references
+    graph_path, rel_path, _ = rich_dag
+    args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="ref_export", training_method="dual_context", geometry="lorentz",
+        extra_relationships=str(rel_path), param=["disk_weight=0.5,landmarks=8"],
+        embedding_dim=8, epochs=2, learning_rate=0.02, batch_size=32, negative_samples=4,
+        eval_interval=0, write_tsv=False, seed=7,
+    )
+    train(args)
+    folder = output_folder(args, "lorentz")
+    art = load_embedding(folder / "embedding.pt", geometry="lorentz")
+    ref_keys = {r["key"] for r in art["metadata"]["references"]}
+    assert {"edera2022anc2vec", "sanchez2011ic", "chen2021owl2vec", "suzuki2019disks", "nickel2018lorentz"} == ref_keys
+    tr_json = json.loads((folder / "training.json").read_text())
+    assert {r["key"] for r in tr_json["references"]} == ref_keys
+
+
+def test_audit2_walks_hs_with_isolates_and_validation_split(tmp_path):
+    """Audit #2 regression: DeepWalk (hs=1) must not scramble Huffman codes or deadlock Gensim on isolates/val splits."""
+    edges = tmp_path / "e.csv"
+    edges.write_text(
+        "parent,child\nr,a\nr,b\nr,c\na,a1\na,a2\nb,b1\nb,b2\nc,c1\n"
+        "a1,ab\nb1,ab\na2,ac\nc1,ac\nab,l1\nac,l2\nb2,l1\nc1,l2\n"
+    )
+    nodes = tmp_path / "n.csv"
+    nodes.write_text(
+        "id,label\nr,Root\na,A\nb,B\nc,C\na1,A1\na2,A2\nb1,B1\nb2,B2\nc1,C1\nab,AB\nac,AC\nl1,L1\nl2,L2\n"
+        "iso1,Isolate1\niso2,Isolate2\n"
+    )
+    args = Args(
+        edges=str(edges), nodes=str(nodes), output_directory=str(tmp_path), experiment_id="walks_val_iso",
+        training_method="walks", geometry="euclidean", embedding_dim=8,
+        param=["walks_per_node=2,walk_length=4,window=2,epochs=2,objective=hs"],
+        eval_interval=1, validation_fraction=0.2, split_policy="random",
+        write_tsv=False, threads=1, seed=7,
+    )
+    train(args)
+    art = load_embedding(output_folder(args, "euclidean") / "embedding.pt", geometry="euclidean")
+    assert art["embeddings"].shape == (15, 8)
+    assert torch.isfinite(art["embeddings"]).all()
+    # Active nodes received non-zero learned vectors while explicit isolates stayed zero
+    ids = art["concept_ids"]
+    assert torch.count_nonzero(art["embeddings"][ids.index("iso1")]) == 0
+    assert torch.count_nonzero(art["embeddings"][ids.index("r")]) > 0
+
+
+def test_audit2_resume_param_and_input_invalidation(rich_dag, tmp_path):
+    """Audit #2 regression: resume=True reuses exact runs and detects --param, --geometry_param, and --extra_relationships changes."""
+    graph_path, rel_path, _ = rich_dag
+    base = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="res_check", training_method="dual_context", geometry="product",
+        geometry_param=["blocks=lorentz:4@0.05,euclidean:4"],
+        param=["temperature=0.22,landmarks=8"], embedding_dim=8, epochs=2,
+        learning_rate=0.02, batch_size=32, negative_samples=4, eval_interval=0, write_tsv=False, seed=7,
+    )
+    train(base)
+    e1 = load_embedding(output_folder(base, "product") / "embedding.pt")["embeddings"]
+    # Identical resume reuses bit-identically
+    train(replace(base, resume=True))
+    e2 = load_embedding(output_folder(base, "product") / "embedding.pt")["embeddings"]
+    torch.testing.assert_close(e1, e2, rtol=0.0, atol=0.0)
+    # Changing --param raises ValueError
+    with pytest.raises(ValueError, match="No saved run matches"):
+        train(replace(base, resume=True, param=["temperature=0.40,landmarks=8"]))
+    # Changing --geometry_param raises ValueError
+    with pytest.raises(ValueError, match="No saved run matches"):
+        train(replace(base, resume=True, geometry_param=["blocks=poincare:4@0.05,euclidean:4"]))
+    # Adding --extra_relationships raises ValueError
+    with pytest.raises(ValueError, match="No saved run matches"):
+        train(replace(base, resume=True, extra_relationships=str(rel_path)))
+
+
+def test_audit2_leading_zero_ids_and_lorentz_refit(tmp_path):
+    """Audit #2 regression: leading-zero string IDs stay distinct across auxiliary files; refit_from works on Lorentz direct & SOTA."""
+    edges = tmp_path / "lz.csv"
+    edges.write_text("parent,child\n001,01\n001,1\n01,002\n1,02\n002,2\n02,2\n01,003\n1,004\n003,2\n004,2\n")
+    rels = tmp_path / "lz_r.csv"
+    rels.write_text("source,relation,target\n01,finding_site,002\n1,finding_site,02\n")
+    syns = tmp_path / "lz_s.csv"
+    syns.write_text("concept_id,text\n001,Root disorder\n01,Acute lung disorder\n1,Chronic heart disorder\n002,Lobe finding\n02,Valve finding\n2,Combined syndrome\n")
+
+    dc = Args(
+        edges=str(edges), extra_relationships=str(rels), synonyms_file=str(syns),
+        output_directory=str(tmp_path), experiment_id="lz_dc",
+        training_method="dual_context", geometry="lorentz", param=["disk_weight=0.5,landmarks=4"],
+        embedding_dim=4, epochs=2, learning_rate=0.02, batch_size=8, negative_samples=2,
+        eval_interval=1, validation_fraction=0.2, split_policy="random", write_tsv=False, seed=7,
+    )
+    train(dc)
+    sel_folder = output_folder(dc, "lorentz")
+    art = load_embedding(sel_folder / "embedding.pt", geometry="lorentz")
+    assert set(art["concept_ids"]) == {"001", "01", "1", "002", "02", "2", "003", "004"}
+
+    # Full-graph refit from SOTA selection
+    train(Args(
+        output_directory=str(tmp_path), experiment_id="lz_dc_refit",
+        refit_from=str(sel_folder), device="cpu", threads=1, write_tsv=False,
+    ))
+    refit_art = load_embedding(tmp_path / "lz_dc_refit" / "dual_context" / "lorentz" / "embedding.pt", geometry="lorentz")
+    assert refit_art["metadata"]["training_scope"] == "full_graph_refit"
+
+    # Direct contrastive in Lorentz + refit_from
+    c_sel = Args(
+        edges=str(edges), output_directory=str(tmp_path), experiment_id="c_lor_sel",
+        training_method="contrastive", geometry="lorentz", param=["pairs=direct,temperature=0.5"],
+        embedding_dim=4, epochs=2, learning_rate=0.02, optimizer="adam", burn_in=False,
+        batch_size=8, negative_samples=2, eval_interval=1, validation_fraction=0.2,
+        split_policy="random", write_tsv=False, keep_eval_models=False, seed=7,
+    )
+    train(c_sel)
+    train(Args(
+        output_directory=str(tmp_path), experiment_id="c_lor_refit",
+        refit_from=str(output_folder(c_sel, "lorentz")), device="cpu", threads=1, write_tsv=False,
+    ))
+    c_refit = load_embedding(tmp_path / "c_lor_refit" / "contrastive" / "lorentz" / "embedding.pt", geometry="lorentz")
+    assert c_refit["metadata"]["training_scope"] == "full_graph_refit"
+

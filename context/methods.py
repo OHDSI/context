@@ -37,6 +37,218 @@ GEOMETRY_ALIASES: Dict[str, str] = {
     "both": "both",
 }
 
+@dataclass(frozen=True)
+class Reference:
+    """Verified bibliographic reference for a geometry, method, or parameter regime."""
+    key: str
+    short: str
+    authors: str
+    year: int
+    title: str
+    venue: str
+    url: str
+    scope: str = "general"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "key": self.key,
+            "short": self.short,
+            "authors": self.authors,
+            "year": self.year,
+            "title": self.title,
+            "venue": self.venue,
+            "url": self.url,
+            "scope": self.scope,
+        }
+
+
+PAPER_REFERENCES: Dict[str, Reference] = {
+    "nickel2017poincare": Reference(
+        "nickel2017poincare", "Nickel & Kiela (NeurIPS 2017)",
+        "Maximilian Nickel, Douwe Kiela", 2017,
+        "Poincaré Embeddings for Learning Hierarchical Representations",
+        "NeurIPS 2017", "https://arxiv.org/abs/1705.08039", "poincare / contrastive",
+    ),
+    "nickel2018lorentz": Reference(
+        "nickel2018lorentz", "Nickel & Kiela (ICML 2018)",
+        "Maximilian Nickel, Douwe Kiela", 2018,
+        "Learning Continuous Hierarchies in the Lorentz Model of Hyperbolic Geometry",
+        "ICML 2018", "https://arxiv.org/abs/1806.03417", "lorentz / contrastive",
+    ),
+    "gu2019product": Reference(
+        "gu2019product", "Gu et al. (ICLR 2019)",
+        "Albert Gu, Frederic Sala, Beliz Gunel, Christopher Ré", 2019,
+        "Learning Mixed-Curvature Representations in Product Spaces",
+        "ICLR 2019", "https://openreview.net/forum?id=HJxeWnCcF7", "product geometry",
+    ),
+    "edera2022anc2vec": Reference(
+        "edera2022anc2vec", "Edera et al. (Briefings in Bioinformatics 2022)",
+        "Alejandro A. Edera, Diego H. Milone, Georgina Stegmayer", 2022,
+        "Anc2vec: embedding gene ontology terms by preserving ancestors relationships",
+        "Briefings in Bioinformatics 23(2), bbac003", "https://doi.org/10.1093/bib/bbac003",
+        "dual_context ancestor supervision",
+    ),
+    "sanchez2011ic": Reference(
+        "sanchez2011ic", "Sánchez et al. (Knowledge-Based Systems 2011)",
+        "David Sánchez, Montserrat Batet, David Isern", 2011,
+        "Ontology-based information content computation",
+        "Knowledge-Based Systems 24(2), 297-303", "https://doi.org/10.1016/j.knosys.2010.10.001",
+        "intrinsic IC weighting (ic_tc_svd, dual_context)",
+    ),
+    "ganea2018cones": Reference(
+        "ganea2018cones", "Ganea et al. (ICML 2018)",
+        "Octavian-Eugen Ganea, Gary Bécigneul, Thomas Hofmann", 2018,
+        "Hyperbolic Entailment Cones for Learning Hierarchical Embeddings",
+        "ICML 2018", "https://arxiv.org/abs/1804.01882", "cones (poincare)",
+    ),
+    "desai2023meru": Reference(
+        "desai2023meru", "Desai et al. (ICML 2023 · MERU)",
+        "Karan Desai, Maximilian Nickel, Tanmay Rajpurohit, Justin Johnson, Ramakrishna Vedantam", 2023,
+        "Hyperbolic Image-Text Representations",
+        "ICML 2023", "https://arxiv.org/abs/2304.09172", "cones (lorentz)",
+    ),
+    "suzuki2019disks": Reference(
+        "suzuki2019disks", "Suzuki et al. (ICML 2019)",
+        "Ryota Suzuki, Ryusuke Takahama, Shunji Onoda", 2019,
+        "Hyperbolic Disk Embeddings for Directed Acyclic Graphs",
+        "ICML 2019", "https://arxiv.org/abs/1902.04335", "disks (poincare / lorentz)",
+    ),
+    "kulmanov2019elem": Reference(
+        "kulmanov2019elem", "Kulmanov et al. (IJCAI 2019 · ELEm)",
+        "Maxat Kulmanov, Liu-Wei Wang, Yuan Yan, Robert Hoehndorf", 2019,
+        "EL Embeddings: Geometric Construction of Models for the Description Logic EL++",
+        "IJCAI 2019", "https://arxiv.org/abs/1902.10499", "disks (euclidean balls)",
+    ),
+    "dasgupta2020gumbel": Reference(
+        "dasgupta2020gumbel", "Dasgupta et al. (NeurIPS 2020)",
+        "Shib Sankar Dasgupta, Michael Boratko, Dongxu Zhang, Luke Vilnis, Xiang Lorraine Li, Andrew McCallum", 2020,
+        "Improving Local Identifiability in Probabilistic Box Embeddings",
+        "NeurIPS 2020", "https://arxiv.org/abs/2010.04831", "boxes (Gumbel boxes)",
+    ),
+    "jackermeier2024box2el": Reference(
+        "jackermeier2024box2el", "Jackermeier et al. (WWW 2024 · Box²EL)",
+        "Mathias Jackermeier, Jiaoyan Chen, Ian Horrocks", 2024,
+        "Dual Box Embeddings for the Description Logic EL++",
+        "WWW 2024", "https://arxiv.org/abs/2301.11118", "boxes (+ extra_relationships)",
+    ),
+    "yang2025transbox": Reference(
+        "yang2025transbox", "Yang et al. (WWW 2025 · TransBox)",
+        "Hui Yang, Jiaoyan Chen, Uli Sattler", 2025,
+        "TransBox: EL++-closed Ontology Embedding",
+        "WWW 2025", "https://arxiv.org/abs/2410.14571", "boxes (+ extra_relationships)",
+    ),
+    "dushnik1941order": Reference(
+        "dushnik1941order", "Dushnik & Miller (Am. J. Math. 1941)",
+        "Ben Dushnik, E. W. Miller", 1941,
+        "Partially Ordered Sets",
+        "American Journal of Mathematics 63(3), 600-610", "https://doi.org/10.2307/2371374",
+        "order (mode=linext)",
+    ),
+    "vendrov2016order": Reference(
+        "vendrov2016order", "Vendrov et al. (ICLR 2016)",
+        "Ivan Vendrov, Ryan Kiros, Sanja Fidler, Raquel Urtasun", 2016,
+        "Order-Embeddings of Images and Language",
+        "ICLR 2016", "https://arxiv.org/abs/1511.06361", "order (mode=vendrov)",
+    ),
+    "desilva2004lmds": Reference(
+        "desilva2004lmds", "de Silva & Tenenbaum (Stanford 2004 · LMDS)",
+        "Vin de Silva, Joshua B. Tenenbaum", 2004,
+        "Sparse Multidimensional Scaling using Landmark Points",
+        "Stanford University Technical Report",
+        "https://graphics.stanford.edu/courses/cs468-05-winter/Papers/Landmarks/Silva_landmarks5.pdf",
+        "landmark (euclidean)",
+    ),
+    "kellerressel2020hydra": Reference(
+        "kellerressel2020hydra", "Keller-Ressel & Nargang (J. Complex Netw. 2020 · Hydra/Hydra+)",
+        "Martin Keller-Ressel, Stephanie Nargang", 2020,
+        "Hydra: a method for strain-minimizing hyperbolic embedding of network- and distance-based data",
+        "Journal of Complex Networks 8(1)", "https://doi.org/10.1093/comnet/cnaa002",
+        "landmark (refine_epochs>0 Hydra+)",
+    ),
+    "kellerressel2022lhydra": Reference(
+        "kellerressel2022lhydra", "Keller-Ressel & Nargang (2022 · L-Hydra)",
+        "Martin Keller-Ressel, Stephanie Nargang", 2022,
+        "Strain-Minimizing Hyperbolic Network Embeddings with Landmarks",
+        "arXiv preprint", "https://arxiv.org/abs/2207.06775", "landmark (poincare / lorentz)",
+    ),
+    "perozzi2014deepwalk": Reference(
+        "perozzi2014deepwalk", "Perozzi et al. (KDD 2014 · DeepWalk)",
+        "Bryan Perozzi, Rami Al-Rfou, Steven Skiena", 2014,
+        "DeepWalk: Online Learning of Social Representations",
+        "KDD 2014", "https://arxiv.org/abs/1403.6652", "walks (deepwalk)",
+    ),
+    "grover2016node2vec": Reference(
+        "grover2016node2vec", "Grover & Leskovec (KDD 2016 · node2vec)",
+        "Aditya Grover, Jure Leskovec", 2016,
+        "node2vec: Scalable Feature Learning for Networks",
+        "KDD 2016", "https://arxiv.org/abs/1607.00653", "walks (node2vec)",
+    ),
+    "chen2021owl2vec": Reference(
+        "chen2021owl2vec", "Chen et al. (Machine Learning 2021 · OWL2Vec*)",
+        "Jiaoyan Chen, Pan Hu, Ernesto Jimenez-Ruiz, Ole Magnus Holter, Denvar Antonyrajah, Ian Horrocks", 2021,
+        "OWL2Vec*: Embedding of OWL Ontologies",
+        "Machine Learning 110, 1813-1845", "https://arxiv.org/abs/2009.14654",
+        "walks / dual_context (+ extra_relationships / synonyms_file)",
+    ),
+    "halko2011rsvd": Reference(
+        "halko2011rsvd", "Halko et al. (SIAM Review 2011 · Randomized SVD)",
+        "Nathan Halko, Per-Gunnar Martinsson, Joel A. Tropp", 2011,
+        "Finding Structure with Randomness: Probabilistic Algorithms for Constructing Approximate Matrix Decompositions",
+        "SIAM Review 53(2), 217-288", "https://arxiv.org/abs/0909.4061", "svd (randomized SVD solver)",
+    ),
+    "ou2016hope": Reference(
+        "ou2016hope", "Ou et al. (KDD 2016 · HOPE)",
+        "Mingdong Ou, Peng Cui, Jian Pei, Ziwei Zhang, Wenwu Zhu", 2016,
+        "Asymmetric Transitivity Preserving Graph Embedding",
+        "KDD 2016", "https://doi.org/10.1145/2939672.2939751", "svd (matrix=katz)",
+    ),
+    "yin2019strap": Reference(
+        "yin2019strap", "Yin & Wei (KDD 2019 · STRAP)",
+        "Yuan Yin, Zhewei Wei", 2019,
+        "Scalable Graph Embeddings via Sparse Transpose Proximities",
+        "KDD 2019", "https://arxiv.org/abs/1905.07245", "svd (matrix=ppr)",
+    ),
+    "belkin2001laplacian": Reference(
+        "belkin2001laplacian", "Belkin & Niyogi (NeurIPS 2001 / Neural Comput. 2003)",
+        "Mikhail Belkin, Partha Niyogi", 2003,
+        "Laplacian Eigenmaps for Dimensionality Reduction and Data Representation",
+        "Neural Computation 15(6), 1373-1396 (NeurIPS 2001)", "https://doi.org/10.1162/089976603321780317",
+        "laplacian",
+    ),
+    "chen2019fastrp": Reference(
+        "chen2019fastrp", "Chen et al. (CIKM 2019 · FastRP)",
+        "Haochen Chen, Syed Fahad Sultan, Yingtao Tian, Muhao Chen, Steven Skiena", 2019,
+        "Fast and Accurate Network Embeddings via Very Sparse Random Projection",
+        "CIKM 2019", "https://arxiv.org/abs/1908.11512", "diffusion (mode=fastrp)",
+    ),
+    "kipf2016gae": Reference(
+        "kipf2016gae", "Kipf & Welling (NeurIPS 2016 Workshop · GAE)",
+        "Thomas N. Kipf, Max Welling", 2016,
+        "Variational Graph Auto-Encoders",
+        "NeurIPS 2016 Bayesian Deep Learning Workshop", "https://arxiv.org/abs/1611.07308",
+        "autoencoder (decoder=dot)",
+    ),
+    "klicpera2019appnp": Reference(
+        "klicpera2019appnp", "Klicpera et al. (ICLR 2019 · APPNP)",
+        "Johannes Klicpera, Aleksandar Bojchevski, Stephan Günnemann", 2019,
+        "Predict then Propagate: Graph Neural Networks meet Personalized PageRank",
+        "ICLR 2019", "https://arxiv.org/abs/1810.05997", "autoencoder (decoder=cosine_infonce)",
+    ),
+    "roy2007erank": Reference(
+        "roy2007erank", "Roy & Vetterli (EUSIPCO 2007)",
+        "Olivier Roy, Martin Vetterli", 2007,
+        "The Effective Rank: A Measure of Effective Dimensionality",
+        "EUSIPCO 2007", "https://ieeexplore.ieee.org/document/7098875", "export effective_rank diagnostic",
+    ),
+}
+
+GEOMETRY_REFERENCES: Dict[str, Tuple[Reference, ...]] = {
+    "euclidean": (),
+    "poincare": (PAPER_REFERENCES["nickel2017poincare"],),
+    "lorentz": (PAPER_REFERENCES["nickel2018lorentz"],),
+    "product": (PAPER_REFERENCES["gu2019product"],),
+}
+
 GEOMETRY_DESCRIPTIONS: Dict[str, str] = {
     "euclidean": "Flat R^d with straight-line L2 distance (directly ready for linear probes, trees, and MLPs).",
     "poincare": "Hyperbolic space in Poincaré ball coordinates B_c^d (||x|| < 1/sqrt(c); alias: 'hyperbolic').",
@@ -615,6 +827,8 @@ class MethodSpec:
     config_cls: Type[Any]
     legacy_arg_map: Mapping[str, str]
     description: str
+    references: Tuple[Reference, ...] = ()
+    provenance_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -625,6 +839,7 @@ class MethodPreset:
     description: str
     geometries_override: Tuple[str, ...] | None = None
     ignored_legacy_args: Tuple[str, ...] = ()
+    references: Tuple[Reference, ...] | None = None
 
 
 PARENT_METHODS: Dict[str, MethodSpec] = {
@@ -633,40 +848,73 @@ PARENT_METHODS: Dict[str, MethodSpec] = {
         "contrastive", "contrastive", ("euclidean", "hyperbolic", "lorentz", "product", "both"), ContrastiveConfig,
         {"transitive_samples_per_epoch": "samples_per_epoch", "landmarks": "landmarks"},
         "Nickel & Kiela contrastive distance learning (pairs=direct or pairs=transitive) across all 4 geometries.",
+        references=(
+            PAPER_REFERENCES["nickel2017poincare"],
+            PAPER_REFERENCES["nickel2018lorentz"],
+            PAPER_REFERENCES["gu2019product"],
+        ),
     ),
     "dual_context": MethodSpec(
         "dual_context", "contrastive", ("euclidean", "hyperbolic", "lorentz", "product"), DualContextConfig,
         {"transitive_samples_per_epoch": "samples_per_epoch", "landmarks": "landmarks"},
         "Decoupled Dual-Context Metric-Hierarchy (Anc2Vec + stress + radial IC/depth + optional EL++/lexical) across all 4 geometries.",
+        references=(
+            PAPER_REFERENCES["edera2022anc2vec"],
+            PAPER_REFERENCES["sanchez2011ic"],
+            PAPER_REFERENCES["chen2021owl2vec"],
+        ),
+        provenance_note="OHDSI/context composite combining Anc2Vec dual ancestor-context, Sánchez intrinsic IC, landmark stress, and optional OWL2Vec*-style EL++/lexical context.",
     ),
     # 2. Asymmetric Regions & Partial Order
     "cones": MethodSpec(
         "cones", "region", ("hyperbolic", "lorentz"), ConesConfig,
         {"cone_aperture": "aperture", "cone_margin": "margin", "cone_distance_weight": "distance_weight",
          "transitive_samples_per_epoch": "samples_per_epoch", "landmarks": "landmarks"},
-        "Hyperbolic entailment cones in Poincaré ball (Ganea 2018) or Lorentz hyperboloid (MERU, Desai & Nickel 2023).",
+        "Hyperbolic entailment cones in Poincaré ball (Ganea 2018) or Lorentz hyperboloid (MERU, Desai et al. 2023).",
+        references=(
+            PAPER_REFERENCES["ganea2018cones"],
+            PAPER_REFERENCES["desai2023meru"],
+        ),
     ),
     "disks": MethodSpec(
         "disks", "region", ("euclidean", "hyperbolic", "lorentz"), DisksConfig,
         {"transitive_samples_per_epoch": "samples_per_epoch", "landmarks": "landmarks"},
-        "Ball / Disk containment (center + radius) in Euclidean (ELEm), Poincaré, or Lorentz space (Suzuki ICML 2019).",
+        "Ball / Disk containment (center + radius) in Euclidean (ELEm), Poincaré, or Lorentz space (Suzuki et al. 2019).",
+        references=(
+            PAPER_REFERENCES["suzuki2019disks"],
+            PAPER_REFERENCES["kulmanov2019elem"],
+        ),
     ),
     "boxes": MethodSpec(
         "boxes", "region", ("euclidean",), BoxesConfig,
         {"box_beta": "beta", "box_temp": "temp", "transitive_samples_per_epoch": "samples_per_epoch",
          "landmarks": "landmarks"},
-        "Smooth Gumbel Box embeddings (Dasgupta 2020) with optional center metric and Box²EL/TransBox EL++ role bumps.",
+        "Smooth Gumbel Box embeddings (Dasgupta et al. 2020) with optional center metric and Box²EL/TransBox EL++ role bumps.",
+        references=(
+            PAPER_REFERENCES["dasgupta2020gumbel"],
+            PAPER_REFERENCES["jackermeier2024box2el"],
+            PAPER_REFERENCES["yang2025transbox"],
+        ),
     ),
     "order": MethodSpec(
         "order", "region", ("euclidean",), OrderConfig,
         {"transitive_samples_per_epoch": "samples_per_epoch"},
         "Coordinate-wise partial order: random topological sorts (mode=linext) or learned Vendrov cones (mode=vendrov).",
+        references=(
+            PAPER_REFERENCES["dushnik1941order"],
+            PAPER_REFERENCES["vendrov2016order"],
+        ),
     ),
     # 3. Landmark Projection
     "landmark": MethodSpec(
         "landmark", "landmark", ("euclidean", "hyperbolic", "lorentz", "product", "both"), LandmarkConfig,
         {"landmarks": "landmarks", "landmark_edge_length": "edge_length"},
         "Closed-form Landmark MDS / L-Hydra across all 4 geometries with optional Hydra+ refinement (refine_epochs>0).",
+        references=(
+            PAPER_REFERENCES["desilva2004lmds"],
+            PAPER_REFERENCES["kellerressel2022lhydra"],
+            PAPER_REFERENCES["kellerressel2020hydra"],
+        ),
     ),
     # 4. Random Walks
     "walks": MethodSpec(
@@ -675,23 +923,38 @@ PARENT_METHODS: Dict[str, MethodSpec] = {
          "walk_epochs": "epochs", "walk_negatives": "negatives", "walk_fresh_epochs": "fresh_epochs",
          "return_p": "return_p", "inout_q": "inout_q"},
         "Skip-Gram random walks unifying DeepWalk (p=1,q=1), node2vec (p,q), anti-hub walks, and OWL2Vec*.",
+        references=(
+            PAPER_REFERENCES["perozzi2014deepwalk"],
+            PAPER_REFERENCES["grover2016node2vec"],
+            PAPER_REFERENCES["chen2021owl2vec"],
+        ),
     ),
     # 5. Closed-Form Spectral & Diffusion
     "svd": MethodSpec(
         "svd", "spectral", ("euclidean",), SVDConfig,
         {"svd_iterations": "svd_iterations", "katz_beta": "katz_beta"},
         "Closed-form SVD of graph operators: matrix=ic_tc (IC-TC-SVD), adjacency (raw/2-hop), katz (HOPE), or ppr (STRAP-PPR).",
+        references=(
+            PAPER_REFERENCES["halko2011rsvd"],
+            PAPER_REFERENCES["sanchez2011ic"],
+            PAPER_REFERENCES["ou2016hope"],
+            PAPER_REFERENCES["yin2019strap"],
+        ),
+        provenance_note="ic_tc_svd is an OHDSI/context closed-form adaptation applying randomized SVD (Halko et al. 2011) to the Sánchez (2011) IC-weighted transitive-closure matrix.",
     ),
     "laplacian": MethodSpec(
         "laplacian", "spectral", ("euclidean",), LaplacianConfig,
         {"spectral_tolerance": "tolerance", "spectral_iterations": "iterations"},
         "Laplacian Eigenmaps (bottom eigenvectors of symmetric normalized graph Laplacian).",
+        references=(PAPER_REFERENCES["belkin2001laplacian"],),
     ),
     "diffusion": MethodSpec(
         "diffusion", "spectral", ("euclidean",), DiffusionConfig,
         {"diffusion_steps": "diffusion_steps", "degree_exponent": "degree_exponent",
          "fastrp_identity_mix": "identity_mix", "ancestor_decay": "decay", "ancestor_mix": "mix"},
         "Closed-form feature diffusion: mode=fastrp (undirected ternary) or mode=ancestor (directed parent pooling).",
+        references=(PAPER_REFERENCES["chen2019fastrp"],),
+        provenance_note="mode=fastrp implements FastRP (Chen et al. 2019); mode=ancestor is an OHDSI/context directed all-parent random-feature pooling baseline.",
     ),
     # 6. Neural GAE & Null Control
     "autoencoder": MethodSpec(
@@ -699,40 +962,223 @@ PARENT_METHODS: Dict[str, MethodSpec] = {
         {"gae_hidden": "hidden", "gae_epochs": "epochs", "gae_lr": "lr",
          "gae_edge_budget": "edge_budget", "gae_negatives": "negatives"},
         "Graph Autoencoder: 2-layer GCN dot decoder (decoder=dot) or APPNP residual + Cosine InfoNCE (decoder=cosine_infonce).",
+        references=(
+            PAPER_REFERENCES["kipf2016gae"],
+            PAPER_REFERENCES["klicpera2019appnp"],
+        ),
     ),
     "random": MethodSpec(
         "random", "neural", ("euclidean",), RandomConfig,
         {},
         "Zero-structure Gaussian null control keyed by concept ID.",
+        references=(),
+        provenance_note="OHDSI/context edge-independent seeded Gaussian null control (not a graph embedding paper).",
     ),
 }
 
 
 METHOD_PRESETS: Dict[str, MethodPreset] = {
-    "sampled": MethodPreset("sampled", "contrastive", {"pairs": "direct"}, "1-hop contrastive distance preset (Nickel & Kiela)."),
-    "transitive_sampled": MethodPreset("transitive_sampled", "contrastive", {"pairs": "transitive"}, "Multi-hop transitive-closure contrastive preset."),
+    "sampled": MethodPreset(
+        "sampled", "contrastive", {"pairs": "direct"},
+        "1-hop contrastive distance preset (Nickel & Kiela).",
+        references=(PAPER_REFERENCES["nickel2017poincare"], PAPER_REFERENCES["nickel2018lorentz"]),
+    ),
+    "transitive_sampled": MethodPreset(
+        "transitive_sampled", "contrastive", {"pairs": "transitive"},
+        "Multi-hop transitive-closure contrastive preset (Nickel & Kiela).",
+        references=(PAPER_REFERENCES["nickel2017poincare"], PAPER_REFERENCES["nickel2018lorentz"]),
+    ),
     "product_manifold": MethodPreset(
         "product_manifold", "contrastive",
         {"pairs": "transitive", "hop_weighting": "inverse", "temperature": 0.25, "stress_weight": 0.8, "radial_order_weight": 0.4},
         "Product-space multi-hop contrastive preset (Gu et al., ICLR 2019).",
         geometries_override=("product",),
+        references=(PAPER_REFERENCES["gu2019product"],),
     ),
     "entailment_cones": MethodPreset("entailment_cones", "cones", {}, "Alias for parent method 'cones'."),
-    "hyperbolic_disk": MethodPreset("hyperbolic_disk", "disks", {}, "Alias for parent method 'disks' (Suzuki et al., ICML 2019)."),
+    "hyperbolic_disk": MethodPreset(
+        "hyperbolic_disk", "disks", {},
+        "Alias for parent method 'disks' (Suzuki et al., ICML 2019).",
+        references=(PAPER_REFERENCES["suzuki2019disks"], PAPER_REFERENCES["kulmanov2019elem"]),
+    ),
     "gumbel_boxes": MethodPreset("gumbel_boxes", "boxes", {}, "Alias for parent method 'boxes'."),
     "deepwalk": MethodPreset(
         "deepwalk", "walks", {"return_p": 1.0, "inout_q": 1.0, "objective": "auto"},
-        "Uniform unbiased walks preset (Perozzi 2014).",
+        "Uniform unbiased walks preset (Perozzi et al., KDD 2014).",
         ignored_legacy_args=("return_p", "inout_q"),
+        references=(PAPER_REFERENCES["perozzi2014deepwalk"],),
     ),
-    "node2vec": MethodPreset("node2vec", "walks", {"return_p": 1.0, "inout_q": 0.5, "objective": "ns"}, "Biased 2nd-order walks preset (Grover & Leskovec 2016)."),
-    "adjacency_svd": MethodPreset("adjacency_svd", "svd", {"matrix": "adjacency"}, "Truncated SVD of undirected adjacency preset."),
-    "ic_tc_svd": MethodPreset("ic_tc_svd", "svd", {"matrix": "ic_tc"}, "Intrinsic Sánchez IC-weighted transitive-closure SVD preset."),
-    "hope": MethodPreset("hope", "svd", {"matrix": "katz"}, "Asymmetric dual-role [U, V] Katz/STRAP-PPR SVD preset."),
-    "fastrp": MethodPreset("fastrp", "diffusion", {"mode": "fastrp"}, "Fast Random Projection undirected diffusion preset."),
-    "ancestor": MethodPreset("ancestor", "diffusion", {"mode": "ancestor"}, "Directed all-parent ancestor diffusion preset."),
+    "node2vec": MethodPreset(
+        "node2vec", "walks", {"return_p": 1.0, "inout_q": 0.5, "objective": "ns"},
+        "Biased 2nd-order walks preset (Grover & Leskovec, KDD 2016).",
+        references=(PAPER_REFERENCES["grover2016node2vec"],),
+    ),
+    "adjacency_svd": MethodPreset(
+        "adjacency_svd", "svd", {"matrix": "adjacency"},
+        "Truncated SVD of undirected adjacency preset (Halko et al., 2011).",
+        references=(PAPER_REFERENCES["halko2011rsvd"],),
+    ),
+    "ic_tc_svd": MethodPreset(
+        "ic_tc_svd", "svd", {"matrix": "ic_tc"},
+        "Intrinsic Sánchez IC-weighted transitive-closure SVD preset.",
+        references=(PAPER_REFERENCES["sanchez2011ic"], PAPER_REFERENCES["halko2011rsvd"]),
+    ),
+    "hope": MethodPreset(
+        "hope", "svd", {"matrix": "katz"},
+        "Asymmetric dual-role [U, V] Katz/STRAP-PPR SVD preset (Ou et al., 2016; Yin & Wei, 2019).",
+        references=(PAPER_REFERENCES["ou2016hope"], PAPER_REFERENCES["yin2019strap"]),
+    ),
+    "fastrp": MethodPreset(
+        "fastrp", "diffusion", {"mode": "fastrp"},
+        "Fast Random Projection undirected diffusion preset (Chen et al., CIKM 2019).",
+        references=(PAPER_REFERENCES["chen2019fastrp"],),
+    ),
+    "ancestor": MethodPreset(
+        "ancestor", "diffusion", {"mode": "ancestor"},
+        "Directed all-parent ancestor diffusion baseline (OHDSI/context).",
+        references=(),
+    ),
     "graph_autoencoder": MethodPreset("graph_autoencoder", "autoencoder", {}, "Alias for parent method 'autoencoder'."),
 }
+
+
+def method_references(
+    method: str,
+    geometry: str | None = None,
+    *,
+    config: Any | None = None,
+    has_extra_relations: bool = False,
+    has_lexical: bool = False,
+) -> Tuple[Reference, ...]:
+    """Return deduplicated verified paper references for `method`, optionally narrowed by `geometry` and `config`.
+
+    When `geometry` and `config` are both omitted, returns the full reference set associated with
+    the canonical parent method (or named preset). When `geometry` and/or `config` are supplied,
+    selects only the papers corresponding to that exact geometry and parameter regime.
+    """
+    spec, preset = resolve_method_spec(method)
+    parent = spec.name
+    g_disp = display_geometry(normalize_geometry(geometry)) if geometry is not None else None
+    P = PAPER_REFERENCES
+
+    def _param(name: str, default: Any = None) -> Any:
+        if config is not None and hasattr(config, name):
+            return getattr(config, name)
+        if preset is not None and name in preset.preset_params:
+            return preset.preset_params[name]
+        return default
+
+    keys: list[str] = []
+    if geometry is None and config is None:
+        base = preset.references if (preset is not None and preset.references is not None) else spec.references
+        keys.extend(r.key for r in base)
+    elif parent == "contrastive":
+        if g_disp == "lorentz":
+            keys.append("nickel2018lorentz")
+        elif g_disp == "product":
+            keys.extend(["gu2019product", "nickel2017poincare", "nickel2018lorentz"])
+        else:
+            keys.append("nickel2017poincare")
+    elif parent == "dual_context":
+        keys.extend(["edera2022anc2vec", "sanchez2011ic"])
+        if has_extra_relations or has_lexical:
+            keys.append("chen2021owl2vec")
+        if (_param("disk_weight", 0.0) or 0.0) > 0:
+            keys.append("kulmanov2019elem" if g_disp == "euclidean" else "suzuki2019disks")
+    elif parent == "cones":
+        if g_disp == "lorentz":
+            keys.extend(["desai2023meru", "ganea2018cones"])
+        elif g_disp == "poincare":
+            keys.append("ganea2018cones")
+        else:
+            keys.extend(["ganea2018cones", "desai2023meru"])
+    elif parent == "disks":
+        if g_disp == "euclidean":
+            keys.append("kulmanov2019elem")
+        elif g_disp in ("poincare", "lorentz"):
+            keys.append("suzuki2019disks")
+        else:
+            keys.extend(["suzuki2019disks", "kulmanov2019elem"])
+    elif parent == "boxes":
+        keys.append("dasgupta2020gumbel")
+        if has_extra_relations or config is None:
+            keys.extend(["jackermeier2024box2el", "yang2025transbox"])
+    elif parent == "order":
+        mode = _param("mode", None)
+        if mode == "linext":
+            keys.append("dushnik1941order")
+        elif mode == "vendrov":
+            keys.append("vendrov2016order")
+        else:
+            keys.extend(["dushnik1941order", "vendrov2016order"])
+    elif parent == "landmark":
+        refine = _param("refine_epochs", 0) or 0
+        if g_disp == "euclidean":
+            keys.append("desilva2004lmds")
+        elif g_disp in ("poincare", "lorentz"):
+            keys.append("kellerressel2022lhydra")
+            if refine > 0 or config is None:
+                keys.append("kellerressel2020hydra")
+        elif g_disp == "product":
+            keys.extend(["desilva2004lmds", "kellerressel2022lhydra", "gu2019product"])
+            if refine > 0:
+                keys.append("kellerressel2020hydra")
+        else:
+            keys.extend(["desilva2004lmds", "kellerressel2022lhydra", "kellerressel2020hydra"])
+    elif parent == "walks":
+        if has_extra_relations or has_lexical:
+            keys.append("chen2021owl2vec")
+        p_val = _param("return_p", 1.0)
+        q_val = _param("inout_q", 1.0)
+        obj = _param("objective", "auto")
+        if preset is not None and preset.name == "deepwalk" and config is None:
+            keys.append("perozzi2014deepwalk")
+        elif preset is not None and preset.name == "node2vec" and config is None:
+            keys.append("grover2016node2vec")
+        elif p_val == 1.0 and q_val == 1.0 and obj != "ns":
+            keys.append("perozzi2014deepwalk")
+        else:
+            keys.append("grover2016node2vec")
+    elif parent == "svd":
+        mat = _param("matrix", None)
+        if mat == "ic_tc":
+            keys.extend(["sanchez2011ic", "halko2011rsvd"])
+        elif mat == "adjacency":
+            keys.append("halko2011rsvd")
+        elif mat == "katz":
+            keys.extend(["ou2016hope", "halko2011rsvd"])
+        elif mat == "ppr":
+            keys.extend(["yin2019strap", "halko2011rsvd"])
+        else:
+            keys.extend(r.key for r in spec.references)
+    elif parent == "laplacian":
+        keys.append("belkin2001laplacian")
+    elif parent == "diffusion":
+        mode = _param("mode", None)
+        if mode == "fastrp":
+            keys.append("chen2019fastrp")
+        elif mode == "ancestor":
+            pass  # OHDSI/context original baseline
+        else:
+            keys.append("chen2019fastrp")
+    elif parent == "autoencoder":
+        dec = _param("decoder", None)
+        if dec == "dot":
+            keys.append("kipf2016gae")
+        elif dec == "cosine_infonce":
+            keys.extend(["klicpera2019appnp", "kipf2016gae"])
+        else:
+            keys.extend(["kipf2016gae", "klicpera2019appnp"])
+    elif parent == "random":
+        pass  # OHDSI/context null control
+
+    seen: Dict[str, Reference] = {}
+    for k in keys:
+        seen.setdefault(k, P[k])
+    if g_disp is not None:
+        for ref in GEOMETRY_REFERENCES.get(g_disp, ()):
+            seen.setdefault(ref.key, ref)
+    return tuple(seen.values())
 
 
 def resolve_method_spec(method: str) -> Tuple[MethodSpec, MethodPreset | None]:
@@ -762,6 +1208,8 @@ METHOD_SPECS: Dict[str, MethodSpec] = {
             PARENT_METHODS[pr.parent].config_cls,
             PARENT_METHODS[pr.parent].legacy_arg_map,
             pr.description,
+            references=pr.references if pr.references is not None else PARENT_METHODS[pr.parent].references,
+            provenance_note=PARENT_METHODS[pr.parent].provenance_note,
         )
         for pname, pr in METHOD_PRESETS.items()
     },
@@ -909,7 +1357,9 @@ def format_methods_table() -> str:
         "AXIS 1: 4 INDEPENDENT GEOMETRIES (--geometry <name>, optional --geometry_param key=value)",
     ]
     for gname, gdesc in GEOMETRY_DESCRIPTIONS.items():
-        lines.append(f"  {gname:12s}  {gdesc}")
+        grefs = GEOMETRY_REFERENCES.get(gname, ())
+        ref_tag = f"  [Ref: {'; '.join(r.short for r in grefs)}]" if grefs else ""
+        lines.append(f"  {gname:12s}  {gdesc}{ref_tag}")
     lines.append("")
     lines.append("AXIS 2: 6 FAMILIES -> 13 PARENT METHODS -> SUB-PARAMETERS (--param key=value) & PRESETS")
     presets_by_parent: Dict[str, list[MethodPreset]] = {p: [] for p in PARENT_METHODS}
@@ -927,6 +1377,11 @@ def format_methods_table() -> str:
             params_str = ", ".join(f"{k}={v!r}" for k, v in defaults.items()) if defaults else "(none)"
             lines.append(f"  * {pname:14s} geometries=[{geoms}]")
             lines.append(f"      {spec.description}")
+            if spec.references:
+                ref_str = "; ".join(f"{r.short} ({r.url})" for r in spec.references)
+                lines.append(f"      papers:  {ref_str}")
+            if spec.provenance_note:
+                lines.append(f"      origin:  {spec.provenance_note}")
             lines.append(f"      --param: {params_str}")
             prs = presets_by_parent[pname]
             if prs:
