@@ -26,7 +26,16 @@ class GraphPartition:
         else:
             raise ValueError("Expected validation or test edges")
         curvature = model.curvature.item() if model.curvature is not None else None
-        return rank_neighbors(model.coordinates().detach().cpu().numpy(), targets, queries, curvature, known)
+        block_spec = None
+        if model.geometry == "product":
+            block_spec = (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
+        pts = model.coordinates().detach().cpu().numpy()
+        if getattr(model, "has_radius_column", False):
+            pts = pts[:, :-1]
+        return rank_neighbors(
+            pts, targets, queries, curvature, known,
+            geometry=model.geometry, block_spec=block_spec,
+        )
 
 
 def split_edges(dataset, args):

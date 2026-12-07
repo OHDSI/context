@@ -1,11 +1,14 @@
+from dataclasses import asdict
 import math
 
 import numpy as np
 from scipy import sparse
 import torch
+from torch import nn
 from torch.nn import functional as F
 
 from context.export import atomic_save
+from context.methods import resolve_method_config
 
 
 def normalized_graph(adjacency):
@@ -51,21 +54,103 @@ class ReconstructionPairs:
         return positives, np.column_stack(divmod(keys, self.n))
 
 
+def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
+    """Repaired GAE: APPNP residual propagation + Cosine InfoNCE (supports CPU/MPS/CUDA)."""
+    device = torch.device(args.device)
+    n, d = dataset.num_nodes, args.embedding_dim
+    deg = np.asarray(adjacency.sum(axis=1)).ravel().astype(np.float32)
+    d_is = 1.0 / np.sqrt(np.maximum(deg, 1.0))
+    a_norm = (sparse.diags(d_is) @ adjacency @ sparse.diags(d_is)).tocoo()
+    src_g = torch.from_numpy(a_norm.row.astype(np.int64)).to(device)
+    dst_g = torch.from_numpy(a_norm.col.astype(np.int64)).to(device)
+    val_g = torch.from_numpy(a_norm.data.astype(np.float32)).to(device)
+
+    edges = dataset.edges_list.cpu().numpy()
+    e_src = torch.from_numpy(np.concatenate([edges[:, 0], edges[:, 1]]).astype(np.int64)).to(device)
+    e_dst = torch.from_numpy(np.concatenate([edges[:, 1], edges[:, 0]]).astype(np.int64)).to(device)
+
+    def propagate(x):
+        h = x
+        for _ in range(cfg.appnp_steps):
+            agg = torch.zeros_like(h)
+            agg.index_add_(0, src_g, h[dst_g] * val_g.unsqueeze(1))
+            h = (1.0 - cfg.appnp_alpha) * agg + cfg.appnp_alpha * x
+        return h
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(args.seed)
+        base = nn.Parameter(torch.randn(n, d, device=device) * 0.1)
+        lin1 = nn.Linear(d, d).to(device)
+        opt = torch.optim.Adam([base] + list(lin1.parameters()), lr=cfg.lr)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.epochs), eta_min=cfg.lr * 0.1)
+        bs = min(max(64, args.batch_size), len(e_src))
+        n_neg = max(4, cfg.negatives)
+
+        for _ in range(cfg.epochs):
+            perm = torch.randperm(len(e_src), device=device)
+            n_steps = min(40, (len(e_src) + bs - 1) // bs)
+            for step in range(n_steps):
+                idx = perm[step * bs:(step + 1) * bs]
+                u, v = e_src[idx], e_dst[idx]
+                negs = torch.randint(0, n, (len(u), n_neg), device=device)
+                bad_neg = (negs == v.unsqueeze(1)) | (negs == u.unsqueeze(1))
+                h0 = base + 0.3 * F.gelu(lin1(base))
+                z = F.normalize(propagate(h0), dim=-1)
+                sim_pos = (z[u] * z[v]).sum(dim=-1, keepdim=True)
+                sim_neg = (z[u].unsqueeze(1) * z[negs]).sum(dim=-1)
+                logits = torch.cat([sim_pos, sim_neg], dim=1) / float(cfg.temperature)
+                logits[:, 1:] = logits[:, 1:].masked_fill(bad_neg, -1e9)
+                loss = F.cross_entropy(logits, torch.zeros(len(u), dtype=torch.long, device=device))
+                if not torch.isfinite(loss):
+                    raise ValueError("Nonfinite APPNP graph autoencoder loss")
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_([base] + list(lin1.parameters()), 2.0)
+                opt.step()
+            sched.step()
+
+    with torch.no_grad():
+        h0 = base + 0.3 * F.gelu(lin1(base))
+        values = F.normalize(propagate(h0), dim=-1).cpu().numpy().astype(np.float32)
+    details = {
+        "algorithm": "APPNP residual graph autoencoder",
+        "decoder": "cosine_infonce",
+        "direction": "undirected",
+        "appnp_alpha": cfg.appnp_alpha,
+        "appnp_steps": cfg.appnp_steps,
+        "temperature": cfg.temperature,
+        "negatives_per_positive": n_neg,
+        "learning_rate": cfg.lr,
+        "epochs_completed": cfg.epochs,
+        "method_params": asdict(cfg),
+    }
+    return values, details
+
+
 def autoencoder_coordinates(dataset, args, stage):
+    cfg = resolve_method_config(args, method="autoencoder")
     adjacency = dataset.adjacency(False)
+    if not dataset.num_edges:
+        return np.zeros((dataset.num_nodes, args.embedding_dim), dtype=np.float32), {
+            "algorithm": "graph autoencoder", "decoder": cfg.decoder, "epochs_completed": 0, "method_params": asdict(cfg)
+        }
+    if cfg.decoder == "cosine_infonce":
+        return _appnp_cosine_infonce(adjacency, dataset, args, cfg)
+
     pairs = ReconstructionPairs(adjacency)
     details = {"algorithm": "two-layer featureless GCN graph autoencoder", "decoder": "inner product",
-               "direction": "undirected", "hidden_width": args.gae_hidden, "positive_pairs": len(pairs.positives),
-               "available_ordered_nonedges": pairs.available, "positive_budget_per_epoch": args.gae_edge_budget,
-               "negatives_per_positive": args.gae_negatives, "learning_rate": args.gae_lr, "epochs_completed": 0}
+               "direction": "undirected", "hidden_width": cfg.hidden, "positive_pairs": len(pairs.positives),
+               "available_ordered_nonedges": pairs.available, "positive_budget_per_epoch": cfg.edge_budget,
+               "negatives_per_positive": cfg.negatives, "learning_rate": cfg.lr, "epochs_completed": 0,
+               "method_params": asdict(cfg)}
     if not len(pairs.positives):
         return np.zeros((dataset.num_nodes, args.embedding_dim), dtype=np.float32), details
     graph = normalized_graph(adjacency)
     rng = np.random.default_rng(args.seed)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(args.seed)
-        model = GraphAutoencoder(dataset.num_nodes, args.gae_hidden, args.embedding_dim)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.gae_lr)
+        model = GraphAutoencoder(dataset.num_nodes, cfg.hidden, args.embedding_dim)
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     checkpoint = stage / "progress.pt"
     completed = 0
     if checkpoint.is_file():
@@ -74,8 +159,8 @@ def autoencoder_coordinates(dataset, args, stage):
         optimizer.load_state_dict(saved["optimizer"])
         rng.bit_generator.state = saved["rng"]
         completed = saved["epoch"]
-    for epoch in range(completed + 1, args.gae_epochs + 1):
-        positives, negatives = pairs.draw(rng, args.gae_edge_budget, args.gae_negatives)
+    for epoch in range(completed + 1, cfg.epochs + 1):
+        positives, negatives = pairs.draw(rng, cfg.edge_budget, cfg.negatives)
         optimizer.zero_grad(set_to_none=True)
         points = model(graph)
         def logits(edges):
@@ -88,10 +173,10 @@ def autoencoder_coordinates(dataset, args, stage):
             raise ValueError("Nonfinite graph reconstruction loss")
         loss.backward()
         optimizer.step()
-        if epoch == 1 or epoch == args.gae_epochs or epoch % args.checkpoint_interval == 0:
+        if epoch == 1 or epoch == cfg.epochs or epoch % args.checkpoint_interval == 0:
             atomic_save({"epoch": epoch, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
                          "rng": rng.bit_generator.state}, checkpoint)
     with torch.no_grad():
         values = model(graph).numpy()
-    details["epochs_completed"] = args.gae_epochs
+    details["epochs_completed"] = cfg.epochs
     return values, details

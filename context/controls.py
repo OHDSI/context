@@ -72,9 +72,21 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
         shuffled = rng.permutation(cluster)
         permutation[shuffled] = np.roll(shuffled, 1)
     points = payload["embeddings"]
+    has_radius = meta.get("representation_format") == "disk_center_plus_radius"
+    prod_kwargs = {}
+    if meta["geometry"] == "product" and meta.get("block_slices"):
+        prod_kwargs = dict(
+            block_slices=[tuple(s) for s in meta["block_slices"]],
+            block_geoms=meta.get("block_geoms"),
+            block_curvatures=meta.get("block_curvatures"),
+            block_weights=meta.get("block_weights"),
+        )
     with torch.random.fork_rng(devices=[]):
-        model = create_embedding(len(ids), points.shape[1], meta["geometry"], meta["effective_curvature_magnitude"],
-                                 meta.get("root_index"), meta.get("distance_scale", 1.)).to(dtype=points.dtype)
+        model = create_embedding(
+            len(ids), points.shape[1], meta["geometry"], meta["effective_curvature_magnitude"],
+            meta.get("root_index"), meta.get("distance_scale", 1.),
+            has_radius_column=has_radius, **prod_kwargs,
+        ).to(dtype=points.dtype)
     different = 0
     with torch.no_grad():
         for start in range(0, len(ids), 32768):
@@ -101,7 +113,7 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
                     "rows_observed": int(len(eligible)), "rows_with_changed_vector": different,
                     "changed_vector_fraction": round(different / max(len(eligible), 1), 6),
                     "permutation_sha256": file_sha(stage / "permutation.npy")}
-            for key in ("representation_format", "box_dim", "box_beta", "box_temp", "cone_aperture"):
+            for key in ("representation_format", "box_dim", "box_beta", "box_temp", "cone_aperture", "parent_method", "method_family"):
                 if key in meta:
                     info[key] = meta[key]
             export_embedding(stage, model, ids, labels, meta.get("selected_epoch"), graph_root_index=meta.get("graph_root_index"),

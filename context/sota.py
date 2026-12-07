@@ -1,6 +1,23 @@
+"""Geometry-Orthogonal SOTA & Multi-Relational Taxonomy/Ontology Embedding Trainers for OHDSI/context.
+
+All trainers respect the 4 independent geometries (`euclidean`, `poincare`/`hyperbolic`, `lorentz`, `product`):
+  - `contrastive` (`pairs="transitive"`, presets `transitive_sampled`, `product_manifold`):
+      Multi-hop ancestor-masked contrastive distance learning across ALL 4 geometries.
+  - `dual_context`:
+      Decoupled Dual-Context Metric-Hierarchy (Anc2Vec + stress + radial IC/depth + optional EL++/lexical + optional disk)
+      across ALL 4 geometries.
+  - `cones` (preset `entailment_cones`):
+      Hyperbolic entailment cones in Poincaré ball (Ganea 2018) or Lorentz hyperboloid (MERU, Desai & Nickel ICML 2023).
+  - `disks` (preset `hyperbolic_disk`):
+      Ball / Disk region containment (`[center, radius]`) in Euclidean (ELEm), Poincaré, or Lorentz (Suzuki ICML 2019).
+  - `boxes` (preset `gumbel_boxes`):
+      Smooth Gumbel Box embeddings (Dasgupta 2020) + Box²EL / TransBox EL++ role-bump axioms (WWW 2024/2025).
+"""
+from __future__ import annotations
+
 from collections import deque
+from dataclasses import asdict
 import math
-from pathlib import Path
 import warnings
 
 import numpy as np
@@ -9,57 +26,76 @@ from torch import nn
 from torch.nn import functional as F
 
 from context.export import load_embedding
-from context.model import create_embedding
+from context.methods import (
+    ContrastiveConfig,
+    allowed_geometries,
+    display_geometry,
+    normalize_geometry,
+    resolve_method_config,
+    resolve_method_spec,
+    resolve_product_geometry,
+)
+from context.model import create_embedding, lorentz_distance, lorentz_to_poincare, poincare_to_lorentz
+from context.relations import (
+    build_sibling_table,
+    compute_dag_depth_and_ic,
+    load_extra_relationships,
+    load_lexical_tokens,
+)
 
-SOTA_METHODS = ("transitive_sampled", "entailment_cones", "gumbel_boxes")
+SOTA_METHODS = (
+    "transitive_sampled",
+    "entailment_cones",
+    "gumbel_boxes",
+    "dual_context",
+    "hyperbolic_disk",
+    "product_manifold",
+)
 EULER_GAMMA = 0.5772156649015329
 
 
 def validate_sota_settings(args):
-    method = args.training_method
-    if method == "transitive_sampled":
-        if args.geometry not in ("hyperbolic", "euclidean", "both"):
-            raise ValueError("transitive_sampled supports euclidean, hyperbolic or both geometries")
-    elif method == "entailment_cones":
-        if args.geometry != "hyperbolic":
-            raise ValueError("entailment_cones requires --geometry hyperbolic")
+    spec, _ = resolve_method_spec(args.training_method)
+    parent = spec.name
+    if parent not in ("contrastive", "dual_context", "cones", "disks", "boxes"):
+        raise ValueError(f"Unknown SOTA training_method {args.training_method!r}")
+    cfg = resolve_method_config(args)
+    geom = normalize_geometry(args.geometry)
+    allowed = allowed_geometries(args.training_method)
+    if geom not in allowed:
+        names = tuple(display_geometry(g) for g in allowed)
+        raise ValueError(f"{args.training_method} supports geometries {names}, got {args.geometry!r}")
+    if parent in ("cones", "disks") and args.embedding_dim < 2:
+        raise ValueError(f"{args.training_method} requires embedding_dim >= 2")
+    if parent == "dual_context" and cfg.disk_weight > 0:
         if args.embedding_dim < 2:
-            raise ValueError("entailment_cones requires embedding_dim >= 2")
-        if not (0.0 < args.cone_aperture < 0.9):
-            raise ValueError("cone_aperture must lie in (0, 0.9)")
-        if not math.isfinite(args.cone_margin) or args.cone_margin <= 0:
-            raise ValueError("cone_margin must be finite and positive")
-        if not math.isfinite(args.cone_distance_weight) or args.cone_distance_weight < 0:
-            raise ValueError("cone_distance_weight must be finite and nonnegative")
-    elif method == "gumbel_boxes":
-        if args.geometry != "euclidean":
-            raise ValueError("gumbel_boxes requires --geometry euclidean")
-        if args.embedding_dim < 2 or args.embedding_dim % 2 != 0:
-            raise ValueError("gumbel_boxes requires an even embedding_dim >= 2 (center + log_delta)")
-        if not math.isfinite(args.box_beta) or args.box_beta <= 0:
-            raise ValueError("box_beta must be finite and positive")
-        if not math.isfinite(args.box_temp) or args.box_temp <= 0:
-            raise ValueError("box_temp must be finite and positive")
-    else:
-        raise ValueError(f"Unknown SOTA training_method {method!r}")
-
+            raise ValueError("dual_context with disk_weight > 0 requires embedding_dim >= 2")
+        if geom == "product":
+            raise ValueError("dual_context with disk_weight > 0 requires euclidean, poincare, or lorentz geometry")
+    if parent == "boxes" and (args.embedding_dim < 2 or args.embedding_dim % 2 != 0):
+        raise ValueError("boxes (gumbel_boxes) requires an even embedding_dim >= 2 (center + log_delta)")
+    if geom == "product":
+        resolve_product_geometry(args)
     if min(args.epochs, args.batch_size, args.embedding_dim, args.negative_samples) < 1:
         raise ValueError("epochs, batch_size, embedding_dim and negative_samples must be positive")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
         raise ValueError("learning_rate must be finite and positive")
-    if args.geometry in ("hyperbolic", "both") and (not math.isfinite(args.curvature) or args.curvature <= 0):
-        raise ValueError("Poincaré curvature magnitude must be finite and positive")
-    if args.transitive_samples_per_epoch is not None and args.transitive_samples_per_epoch < 0:
-        raise ValueError("transitive_samples_per_epoch must be nonnegative")
+    if geom in ("hyperbolic", "lorentz", "both") and (not math.isfinite(args.curvature) or args.curvature <= 0):
+        raise ValueError("Curvature magnitude must be finite and positive")
     if args.learning_rate > 0.5:
         warnings.warn(
-            f"{method} optimizes with Adam, where learning_rate={args.learning_rate:g} is unusually large "
-            "(the default 6.144 is calibrated for Riemannian SGD). Prefer ~0.03 (transitive_sampled), "
-            "~0.008 (entailment_cones), or ~0.02 (gumbel_boxes).",
+            f"{args.training_method} optimizes with Adam, where learning_rate={args.learning_rate:g} is unusually large "
+            "(the default 6.144 is calibrated for Riemannian SGD). Prefer ~0.02–0.03 (dual_context, "
+            "contrastive/transitive, boxes, disks) or ~0.008–0.02 (cones).",
             UserWarning,
             stacklevel=2,
         )
+    return cfg
 
+
+# ---------------------------------------------------------------------------
+# Geometry-Orthogonal Primitives (Euclidean, Poincaré, Lorentz, Product, Cones, Disks, Boxes)
+# ---------------------------------------------------------------------------
 
 def _poincare_distance(u: torch.Tensor, v: torch.Tensor, c: float) -> torch.Tensor:
     sqrt_c = math.sqrt(c)
@@ -67,6 +103,30 @@ def _poincare_distance(u: torch.Tensor, v: torch.Tensor, c: float) -> torch.Tens
     du = torch.clamp(1.0 - c * torch.sum(u * u, dim=-1), min=1e-6)
     dv = torch.clamp(1.0 - c * torch.sum(v * v, dim=-1), min=1e-6)
     return (2.0 / sqrt_c) * torch.asinh(sqrt_c * chord / torch.sqrt(du * dv))
+
+
+def _geom_distance(u: torch.Tensor, v: torch.Tensor, geometry: str, curvature: float = 0.05,
+                   distance_scale: float = 1.0, prod_spec=None) -> torch.Tensor:
+    g = normalize_geometry(geometry)
+    if g == "hyperbolic":
+        return _poincare_distance(u, v, float(curvature))
+    if g == "lorentz":
+        return lorentz_distance(u, v, float(curvature))
+    if g == "product":
+        slices, bgeoms, bcurvs, bweights = prod_spec
+        sq = torch.zeros(u.shape[:-1], dtype=u.dtype, device=u.device)
+        for (s, e), bg, bc, bw in zip(slices, bgeoms, bcurvs, bweights):
+            ub, vb = u[..., s:e], v[..., s:e]
+            if bg == "lorentz":
+                dk = lorentz_distance(ub, vb, bc)
+            elif bg == "hyperbolic":
+                dk = _poincare_distance(ub, vb, bc)
+            else:
+                dk = torch.sqrt(torch.sum((ub - vb) ** 2, dim=-1) + 1e-12)
+            sq = sq + float(bw) * (dk * dk)
+        return torch.sqrt(sq.clamp(min=1e-12))
+    d_e = torch.sqrt(torch.sum((u - v) ** 2, dim=-1) + 1e-12)
+    return d_e if distance_scale == 1.0 else d_e * distance_scale
 
 
 def _project_ball_(weight: torch.Tensor, c: float, max_scaled_norm: float = 0.985, root_idx: int | None = None):
@@ -79,11 +139,63 @@ def _project_ball_(weight: torch.Tensor, c: float, max_scaled_norm: float = 0.98
             weight[root_idx].zero_()
 
 
-def cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.05, aperture: float = 0.1) -> torch.Tensor:
-    """Hyperbolic entailment cone energy E(parent, child) >= 0 (Ganea et al., ICML 2018).
+def _scale_poincare_grad_(weight: torch.Tensor, c: float):
+    """Exact Poincaré conformal Riemannian metric gradient scaling: ((1 - c||x||^2)^2 / 4)."""
+    if weight.grad is None:
+        return
+    with torch.no_grad():
+        sq = (weight.data * weight.data).sum(dim=-1, keepdim=True).clamp(max=(1.0 - 1e-4) / c)
+        weight.grad.mul_(((1.0 - c * sq) ** 2) * 0.25)
 
-    Returns zero when `child` lies strictly inside `parent`'s entailment cone.
-    """
+
+def _scale_geom_grad_(weight: torch.Tensor, geometry: str, curvature: float | None, riemannian_grad: bool, prod_spec=None):
+    if not riemannian_grad or weight.grad is None:
+        return
+    g = normalize_geometry(geometry)
+    if g == "hyperbolic" and curvature is not None:
+        _scale_poincare_grad_(weight, float(curvature))
+    elif g == "product" and prod_spec is not None:
+        slices, bgeoms, bcurvs, _ = prod_spec
+        with torch.no_grad():
+            for (s, e), bg, bc in zip(slices, bgeoms, bcurvs):
+                if bg == "hyperbolic":
+                    blk = weight.data[:, s:e]
+                    sq = (blk * blk).sum(dim=-1, keepdim=True).clamp(max=(1.0 - 1e-4) / bc)
+                    weight.grad[:, s:e].mul_(((1.0 - bc * sq) ** 2) * 0.25)
+
+
+def _project_geom_(weight: torch.Tensor, geometry: str, curvature: float | None, anchor: int | None = None,
+                   prod_spec=None, max_lorentz_norm: float = 40.0):
+    g = normalize_geometry(geometry)
+    if g == "hyperbolic" and curvature is not None:
+        _project_ball_(weight, float(curvature), 0.985, anchor)
+    elif g == "lorentz":
+        with torch.no_grad():
+            if anchor is not None:
+                weight[anchor].zero_()
+            nrm = torch.linalg.vector_norm(weight, dim=-1, keepdim=True).clamp(min=1e-12)
+            weight.mul_(torch.clamp(max_lorentz_norm / nrm, max=1.0))
+    elif g == "product" and prod_spec is not None:
+        slices, bgeoms, bcurvs, _ = prod_spec
+        with torch.no_grad():
+            for (s, e), bg, bc in zip(slices, bgeoms, bcurvs):
+                blk = weight[:, s:e]
+                if bg == "hyperbolic":
+                    max_n = 0.985 / math.sqrt(bc)
+                    nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                    blk.mul_(torch.clamp(max_n / nrm, max=1.0))
+                elif bg == "lorentz":
+                    nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                    blk.mul_(torch.clamp(max_lorentz_norm / nrm, max=1.0))
+            if anchor is not None:
+                weight[anchor].zero_()
+    elif anchor is not None:
+        with torch.no_grad():
+            weight[anchor].zero_()
+
+
+def cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.05, aperture: float = 0.1) -> torch.Tensor:
+    """Poincaré Hyperbolic Entailment Cone energy E(parent, child) >= 0 (Ganea et al., ICML 2018)."""
     c = float(curvature)
     if not math.isfinite(c) or c <= 0:
         raise ValueError("curvature must be finite and positive")
@@ -105,8 +217,42 @@ def cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.
     return F.relu(xi - psi)
 
 
+def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.05, aperture: float = 0.1) -> torch.Tensor:
+    """MERU Lorentzian Entailment Cone energy E(parent, child) >= 0 (Desai & Nickel, ICML 2023)."""
+    c = float(curvature)
+    if not math.isfinite(c) or c <= 0:
+        raise ValueError("curvature must be finite and positive")
+    if not math.isfinite(aperture) or not (0.0 < aperture < 1.0):
+        raise ValueError("aperture must lie in (0, 1)")
+    sqrt_c = math.sqrt(c)
+    eps = 1e-6
+    tx = torch.sqrt((1.0 / c) + parent.square().sum(dim=-1))
+    ty = torch.sqrt((1.0 / c) + child.square().sum(dim=-1))
+    norm_x = torch.linalg.vector_norm(parent, dim=-1).clamp(min=eps)
+    aper = torch.asin((2.0 * aperture / (sqrt_c * norm_x)).clamp(min=-1.0 + eps, max=1.0 - eps))
+    # Exact cancellation-free identity: -c * <x, y>_L = 1 + 0.5*c*(||x - y||^2 - (tx - ty)^2)
+    sq_diff = (parent - child).square().sum(dim=-1)
+    delta = (0.5 * c * (sq_diff - (tx - ty).square())).clamp(min=1e-6)
+    neg_c_inner = 1.0 + delta
+    num = ty - tx * neg_c_inner
+    den = (norm_x * torch.sqrt((delta * (delta + 2.0)).clamp(min=1e-8))).clamp(min=eps)
+    ext = torch.acos((num / den).clamp(min=-1.0 + 1e-6, max=1.0 - 1e-6))
+    return F.relu(ext - aper)
+
+
+def disk_subsumption_margin(
+    parent: torch.Tensor,
+    child: torch.Tensor,
+    curvature: float = 0.05,
+    *,
+    geometry: str = "lorentz",
+) -> torch.Tensor:
+    """Ball / Disk inclusion margin r_p - (d_M(z_p, z_c) + r_c) in Euclidean, Poincaré, or Lorentz space. Positive = contained."""
+    d = _geom_distance(parent[..., :-1], child[..., :-1], geometry=geometry, curvature=curvature)
+    return parent[..., -1] - (d + child[..., -1])
+
+
 def _cone_inner_radius(aperture: float) -> float:
-    """Exact inner boundary radius r = (-1 + sqrt(1 + 4 K^2)) / (2 K) + eps where sin(psi) < 1."""
     return (math.sqrt(1.0 + 4.0 * aperture * aperture) - 1.0) / (2.0 * aperture) + 0.005
 
 
@@ -133,14 +279,13 @@ def split_box_coordinates(embeddings: torch.Tensor) -> tuple[torch.Tensor, torch
         raise ValueError("Gumbel box embeddings must have an even trailing dimension")
     half = embeddings.shape[-1] // 2
     center = embeddings[..., :half]
-    delta = torch.exp(embeddings[..., half:])
+    delta = torch.exp(embeddings[..., half:].clamp(min=-10.0, max=6.0))
     return center - delta, center + delta
 
 
 def box_intersection(
     min_a: torch.Tensor, max_a: torch.Tensor, min_b: torch.Tensor, max_b: torch.Tensor, beta: float = 0.05
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Smooth Gumbel box intersection `(min_int, max_int)` for multi-parent queries."""
     if not math.isfinite(beta) or beta <= 0:
         raise ValueError("beta must be finite and positive")
     min_int = beta * torch.logaddexp(min_a / beta, min_b / beta)
@@ -156,7 +301,6 @@ def box_log_probability(
     beta: float = 0.05,
     temp: float = 0.25,
 ) -> torch.Tensor:
-    """Smooth Gumbel log P(parent | child) = log Vol(Box(p) cap Box(c)) - log Vol(Box(c)) <= 0."""
     if not math.isfinite(temp) or temp <= 0:
         raise ValueError("temp must be finite and positive")
     min_int, max_int = box_intersection(parent_min, parent_max, child_min, child_max, beta=beta)
@@ -168,8 +312,12 @@ def box_log_probability(
     return torch.clamp(_log_vol(min_int, max_int) - _log_vol(child_min, child_max), max=-1e-7)
 
 
+# ---------------------------------------------------------------------------
+# Transitive Closure & Shared Sampling Utilities
+# ---------------------------------------------------------------------------
+
 def transitive_closure_pairs(dataset):
-    """Build exact DAG transitive closure, multi-hop split, blocked negative index, and min-depth."""
+    """Build exact DAG transitive closure, hop distances, multi-hop split, blocked negative index, and min-depth."""
     n = dataset.num_nodes
     edges = dataset.edges_list.cpu().numpy().astype(np.int64)
     parents = [[] for _ in range(n)]
@@ -215,12 +363,12 @@ def transitive_closure_pairs(dataset):
     keys_fwd = tc_anc_arr * n + tc_desc_arr
     direct_keys = np.sort(direct_p * n + direct_c)
     is_direct = np.isin(keys_fwd, direct_keys, assume_unique=True) if len(keys_fwd) else np.empty(0, dtype=bool)
+    tc_hop = np.maximum(1, min_depth[tc_desc_arr] - min_depth[tc_anc_arr]).astype(np.int16) if len(tc_anc_arr) else np.empty(0, dtype=np.int16)
+    tc_hop[is_direct] = 1
 
     keys_rev = tc_desc_arr * n + tc_anc_arr
     self_keys = np.arange(n, dtype=np.int64) * (n + 1)
     blocked_sorted = np.unique(np.concatenate([keys_fwd, keys_rev, self_keys]))
-
-    # Count blocked nodes per source so degenerate complete-star sources don't stall negative sampling
     blocked_src = blocked_sorted // n
     blocked_counts = np.bincount(blocked_src, minlength=n)
     has_neg = blocked_counts < n
@@ -232,8 +380,10 @@ def transitive_closure_pairs(dataset):
         "direct_c": direct_c,
         "tc_anc": tc_anc_arr,
         "tc_desc": tc_desc_arr,
+        "tc_hop": tc_hop,
         "mh_anc": tc_anc_arr[~is_direct],
         "mh_desc": tc_desc_arr[~is_direct],
+        "mh_hop": tc_hop[~is_direct],
         "blocked_sorted": blocked_sorted,
         "has_neg": has_neg,
     }
@@ -257,7 +407,6 @@ def _sample_masked_negatives(sources: np.ndarray, n_nodes: int, n_neg: int, bloc
         still_bad = (pos_b < len(blocked_sorted)) & (blocked_sorted[np.minimum(pos_b, len(blocked_sorted) - 1)] == keys_b)
         bad[bad_rows[~still_bad], bad_cols[~still_bad]] = False
     if np.any(bad):
-        # Exact complement fallback for small/dense graphs guarantees zero ancestor/descendant leakage
         all_nodes = np.arange(n_nodes, dtype=np.int64)
         bad_rows, bad_cols = np.where(bad)
         cache = {}
@@ -277,410 +426,1040 @@ def _sample_masked_negatives(sources: np.ndarray, n_nodes: int, n_neg: int, bloc
     return negs
 
 
-def _run_transitive_sampled(dag, *, geometry, dim, curvature, root, euclidean_root, distance_scale, epochs, lr, batch_size, n_neg, tc_cap, device, seed):
-    n = dag["n"]
-    anchor = None if (geometry == "euclidean" and euclidean_root == "trainable") else root
+def _sample_hard_sibling_tensor(anchors: torch.Tensor, n_nodes: int, sib_table: torch.Tensor, sib_len: torch.Tensor, frac: float) -> torch.Tensor:
+    unif = torch.randint(0, n_nodes, (len(anchors),), device=anchors.device, dtype=torch.long)
+    if frac <= 0.0:
+        return unif
+    lens = sib_len[anchors]
+    use_sib = (lens > 0) & (torch.rand(len(anchors), device=anchors.device) < frac)
+    if not use_sib.any():
+        return unif
+    slot = torch.randint(0, sib_table.shape[1], (len(anchors),), device=anchors.device) % lens.clamp(min=1)
+    sibs = sib_table[anchors, slot].long()
+    return torch.where(use_sib, sibs, unif)
+
+
+def _landmark_basis_for_sota(dataset, root, n_landmarks, seed):
+    from context.landmarks import landmark_distances
+    budget = max(2, min(int(n_landmarks), dataset.num_nodes))
+    return landmark_distances(dataset, root, budget, seed)
+
+
+def _lhydra_init_coords(dataset, basis, dim, geometry, curvature, root, seed, *, prod_spec=None):
+    """Initialize coordinates from closed-form LMDS / L-Hydra in ANY of the 4 geometries."""
+    from context.args import Args
+    from context.landmarks import fit_coordinates
+
+    g = normalize_geometry(geometry)
+    gparams = []
+    if g == "product" and prod_spec is not None:
+        slices, bgeoms, bcurvs, bweights = prod_spec
+        gparams = [
+            "block_geometries=" + ",".join(bgeoms),
+            "block_dims=" + ",".join(str(e - s) for s, e in slices),
+            "block_curvatures=" + ",".join(str(x) for x in bcurvs),
+            "block_weights=" + ",".join(str(x) for x in bweights),
+        ]
+    tmp_args = Args(training_method="landmark", geometry=g, geometry_param=gparams, embedding_dim=dim,
+                    curvature=curvature or 0.05, seed=seed, device="cpu", euclidean_root="trainable")
+    mdl, _ = fit_coordinates(basis, tmp_args, root if g in ("hyperbolic", "lorentz") else None)
+    pts = mdl.coordinates().detach().cpu().clone()
     rng = np.random.default_rng(seed)
+    jit = 0.005 / math.sqrt(curvature) if g == "hyperbolic" else 0.015
+    pts = pts + torch.from_numpy(rng.normal(0.0, jit, size=pts.shape).astype(np.float32))
+    _project_geom_(pts, g, curvature, root if g in ("hyperbolic", "lorentz") else None, prod_spec=prod_spec)
+    return pts
+
+
+# ---------------------------------------------------------------------------
+# 1. Contrastive (pairs="transitive", all 4 geometries!)
+# ---------------------------------------------------------------------------
+
+def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euclidean_root, distance_scale,
+                            epochs, lr, batch_size, n_neg, cfg, device, seed, basis=None, prod_spec=None, rel_bundle=None):
+    n = dag["n"]
+    geom = normalize_geometry(geometry)
+    anchor = None if (geom == "euclidean" and euclidean_root == "trainable") else root
+    rng = np.random.default_rng(seed)
+    tc_cap = 500_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
+
+    if cfg.init_mode == "landmark" or cfg.stress_weight > 0:
+        if basis is None:
+            basis = _landmark_basis_for_sota(dataset, root, cfg.landmarks, seed)
+
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
         emb = nn.Embedding(n, dim).to(device)
         with torch.no_grad():
-            emb.weight.uniform_(-1e-3, 1e-3)
+            if cfg.init_mode == "landmark" and basis is not None:
+                init_pts = _lhydra_init_coords(dataset, basis, dim, geom, curvature, root, seed, prod_spec=prod_spec)
+                emb.weight.copy_(init_pts.to(device))
+            else:
+                emb.weight.uniform_(-1e-3, 1e-3)
+                _project_geom_(emb.weight, geom, curvature, anchor, prod_spec=prod_spec)
             if anchor is not None:
                 emb.weight[anchor].zero_()
 
     direct_p, direct_c = dag["direct_p"], dag["direct_c"]
-    mh_p, mh_c = dag["mh_anc"], dag["mh_desc"]
+    mh_p, mh_c, mh_h = dag["mh_anc"], dag["mh_desc"], dag["mh_hop"]
+    if len(mh_h):
+        keep_h = mh_h <= cfg.max_hop
+        mh_p, mh_c, mh_h = mh_p[keep_h], mh_c[keep_h], mh_h[keep_h]
     blocked = dag["blocked_sorted"]
     has_neg = dag["has_neg"]
 
-    # Keep only pairs whose source has at least one eligible non-ancestor/non-descendant negative
-    dp_m = has_neg[direct_p]
-    dc_m = has_neg[direct_c]
+    dp_m, dc_m = has_neg[direct_p], has_neg[direct_c]
     mhp_m = has_neg[mh_p] if len(mh_p) else np.empty(0, dtype=bool)
     mhc_m = has_neg[mh_c] if len(mh_c) else np.empty(0, dtype=bool)
     f_dp, f_dc = direct_p[dp_m], direct_c[dp_m]
     r_dp, r_dc = direct_c[dc_m], direct_p[dc_m]
-    f_mhp, f_mhc = mh_p[mhp_m], mh_c[mhp_m]
-    r_mhp, r_mhc = mh_c[mhc_m], mh_p[mhc_m]
+    f_mhp, f_mhc, f_mhh = mh_p[mhp_m], mh_c[mhp_m], mh_h[mhp_m]
+    r_mhp, r_mhc, r_mhh = mh_c[mhc_m], mh_p[mhc_m], mh_h[mhc_m]
 
     if len(f_dp) + len(r_dp) + len(f_mhp) + len(r_mhp) == 0:
         return emb.weight.detach().cpu().numpy().astype(np.float32), []
 
-    opt = torch.optim.Adam(emb.parameters(), lr=lr)
-    warmup = min(10, epochs // 5)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs - warmup), eta_min=lr * 0.05)
+    lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device) if basis is not None else None
+    lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32)) if basis is not None else None
+    co_p_t = torch.from_numpy(rel_bundle["co_attr_pairs"].astype(np.int64)).to(device) if (rel_bundle and len(rel_bundle["co_attr_pairs"])) else None
+    dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
+
+    opt = torch.optim.Adam([emb.weight, dist_scale], lr=lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.08)
+
+    def _dist(a, b):
+        return _geom_distance(a, b, geom, curvature, distance_scale, prod_spec=prod_spec)
+
     losses = []
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        for _ in range(epochs):
+            parts_s = [f_dp, r_dp]
+            parts_t = [f_dc, r_dc]
+            parts_h = [np.ones(len(f_dp), dtype=np.float32), np.ones(len(r_dp), dtype=np.float32)]
+            parts_fwd = [np.ones(len(f_dp), dtype=bool), np.zeros(len(r_dp), dtype=bool)]
+            if len(f_mhp) and tc_cap > 0:
+                cap_half = max(1, tc_cap // 2)
+                idx_f = rng.choice(len(f_mhp), size=min(cap_half, len(f_mhp)), replace=False)
+                parts_s.append(f_mhp[idx_f]); parts_t.append(f_mhc[idx_f])
+                parts_h.append(f_mhh[idx_f].astype(np.float32)); parts_fwd.append(np.ones(len(idx_f), dtype=bool))
+            if len(r_mhp) and tc_cap > 0:
+                cap_half = max(1, tc_cap // 2)
+                idx_r = rng.choice(len(r_mhp), size=min(cap_half, len(r_mhp)), replace=False)
+                parts_s.append(r_mhp[idx_r]); parts_t.append(r_mhc[idx_r])
+                parts_h.append(r_mhh[idx_r].astype(np.float32)); parts_fwd.append(np.zeros(len(idx_r), dtype=bool))
 
-    for ep in range(1, epochs + 1):
-        parts_s = [f_dp, r_dp]
-        parts_t = [f_dc, r_dc]
-        if len(f_mhp):
-            if tc_cap is not None and len(f_mhp) > tc_cap:
-                idx = rng.integers(0, len(f_mhp), size=tc_cap)
-                parts_s.append(f_mhp[idx])
-                parts_t.append(f_mhc[idx])
-            else:
-                parts_s.append(f_mhp)
-                parts_t.append(f_mhc)
-        if len(r_mhp):
-            if tc_cap is not None and len(r_mhp) > tc_cap:
-                idx = rng.integers(0, len(r_mhp), size=tc_cap)
-                parts_s.append(r_mhp[idx])
-                parts_t.append(r_mhc[idx])
-            else:
-                parts_s.append(r_mhp)
-                parts_t.append(r_mhc)
+            src_all = np.concatenate(parts_s)
+            dst_all = np.concatenate(parts_t)
+            hop_all = np.concatenate(parts_h)
+            fwd_all = np.concatenate(parts_fwd)
+            perm = rng.permutation(len(src_all))
+            src_all, dst_all, hop_all, fwd_all = src_all[perm], dst_all[perm], hop_all[perm], fwd_all[perm]
 
-        src = np.concatenate(parts_s)
-        pos = np.concatenate(parts_t)
-        perm = rng.permutation(len(src))
-        src, pos = src[perm], pos[perm]
+            total_loss = torch.zeros((), device=device)
+            for start in range(0, len(src_all), batch_size):
+                sb = src_all[start:start + batch_size]
+                db = dst_all[start:start + batch_size]
+                hb = torch.from_numpy(hop_all[start:start + batch_size]).to(device)
+                fb = torch.from_numpy(fwd_all[start:start + batch_size]).to(device)
+                nb = _sample_masked_negatives(sb, n, n_neg, blocked, rng)
 
-        if warmup and ep <= warmup:
-            for pg in opt.param_groups:
-                pg["lr"] = lr * 0.1 * (ep / warmup)
-        elif warmup and ep == warmup + 1:
-            for pg in opt.param_groups:
-                pg["lr"] = lr
+                s_t = torch.from_numpy(sb).to(device)
+                d_t = torch.from_numpy(db).to(device)
+                n_t = torch.from_numpy(nb).to(device)
+                es, ed, en = emb(s_t), emb(d_t), emb(n_t)
 
-        total_loss = torch.zeros((), device=device)
-        for start in range(0, len(src), batch_size):
-            end = min(start + batch_size, len(src))
-            s_np, p_np = src[start:end], pos[start:end]
-            neg_np = _sample_masked_negatives(s_np, n, n_neg, blocked, rng)
-            s_t = torch.from_numpy(s_np).to(device)
-            p_t = torch.from_numpy(p_np).to(device)
-            neg_t = torch.from_numpy(neg_np).to(device)
+                d_pos = _dist(es, ed)
+                d_neg = _dist(es.unsqueeze(1).expand_as(en), en)
+                logits = torch.cat([-d_pos.unsqueeze(1), -d_neg], dim=1) / float(cfg.temperature)
+                ce = F.cross_entropy(logits, torch.zeros(len(sb), dtype=torch.long, device=device), reduction="none")
+                if cfg.hop_weighting == "inverse":
+                    wh = 1.0 / hb.clamp(min=1.0)
+                    loss = (ce * wh).sum() / wh.sum()
+                else:
+                    loss = ce.mean()
 
-            u, vp, vn = emb(s_t), emb(p_t), emb(neg_t)
-            if geometry == "hyperbolic":
-                d_pos = _poincare_distance(u, vp, curvature)
-                d_neg = _poincare_distance(u.unsqueeze(1), vn, curvature)
-            else:
-                d_pos = torch.linalg.vector_norm(u - vp, dim=-1)
-                d_neg = torch.linalg.vector_norm(u.unsqueeze(1) - vn, dim=-1)
-                if distance_scale != 1.0:
-                    d_pos = d_pos * distance_scale
-                    d_neg = d_neg * distance_scale
-            logits = torch.cat([-d_pos.unsqueeze(1), -d_neg], dim=1)
-            loss = (torch.logsumexp(logits, dim=1) - logits[:, 0]).mean()
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-            if geometry == "hyperbolic":
-                _project_ball_(emb.weight, curvature, max_scaled_norm=0.985, root_idx=anchor)
-            elif anchor is not None:
-                with torch.no_grad():
-                    emb.weight[anchor].zero_()
-            total_loss += loss.detach() * len(s_np)
+                if cfg.target_distance_weight > 0:
+                    loss = loss + cfg.target_distance_weight * ((d_pos - F.softplus(dist_scale) * hb) ** 2).mean()
+                if cfg.radial_order_weight > 0 and fb.any():
+                    if geom == "product" and prod_spec is not None:
+                        s0, e0 = prod_spec[0][0]
+                        ru = torch.linalg.vector_norm(es[fb, s0:e0], dim=-1)
+                        rv = torch.linalg.vector_norm(ed[fb, s0:e0], dim=-1)
+                    else:
+                        ru = torch.linalg.vector_norm(es[fb], dim=-1)
+                        rv = torch.linalg.vector_norm(ed[fb], dim=-1)
+                    loss = loss + cfg.radial_order_weight * F.relu(ru - rv + 0.1 * hb[fb]).mean()
+                if cfg.stress_weight > 0 and lm_rows_t is not None and lm_hops_t is not None:
+                    bn = min(1024, len(sb))
+                    ns = s_t[:bn]
+                    lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
+                    true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
+                    pred_d = _dist(emb(ns), emb(lm_rows_t[lcol]))
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+                if co_p_t is not None and geom == "product" and prod_spec is not None and len(prod_spec[0]) >= 2:
+                    s_last, e_last = prod_spec[0][-1]
+                    bg_last, bc_last = prod_spec[1][-1], prod_spec[2][-1]
+                    bs_r = min(1024, len(co_p_t))
+                    ri = torch.randint(0, len(co_p_t), (bs_r,), device=device)
+                    ru_r, rv_r = co_p_t[ri, 0], co_p_t[ri, 1]
+                    rn_r = torch.randint(0, n, (bs_r, min(10, n)), device=device)
+                    eu_l = emb(ru_r)[:, s_last:e_last]
+                    ev_l = emb(rv_r)[:, s_last:e_last]
+                    en_l = emb(rn_r)[:, :, s_last:e_last]
+                    dp_r = _geom_distance(eu_l, ev_l, bg_last, bc_last)
+                    dn_r = _geom_distance(eu_l.unsqueeze(1).expand_as(en_l), en_l, bg_last, bc_last)
+                    loss = loss + 0.6 * F.cross_entropy(torch.cat([-dp_r.unsqueeze(1), -dn_r], dim=1) / 0.28,
+                                                        torch.zeros(bs_r, dtype=torch.long, device=device))
 
-        if ep > warmup:
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                _scale_geom_grad_(emb.weight, geom, curvature, cfg.riemannian_grad, prod_spec=prod_spec)
+                torch.nn.utils.clip_grad_norm_(emb.parameters(), 2.0)
+                opt.step()
+                _project_geom_(emb.weight, geom, curvature, anchor, prod_spec=prod_spec)
+                total_loss += loss.detach() * len(sb)
             sched.step()
-        avg_loss = float(total_loss.item()) / len(src)
-        if not math.isfinite(avg_loss):
-            raise FloatingPointError("Non-finite transitive_sampled embedding loss")
-        losses.append(avg_loss)
+            avg_loss = float(total_loss.item()) / len(src_all)
+            if not math.isfinite(avg_loss):
+                raise FloatingPointError("Non-finite contrastive (transitive) loss")
+            losses.append(avg_loss)
 
     return emb.weight.detach().cpu().numpy().astype(np.float32), losses
 
 
-def _run_entailment_cones(dag, dataset, args, root, device):
+# ---------------------------------------------------------------------------
+# 2. Dual-Context Metric-Hierarchy (ALL 4 geometries + optional disk radius!)
+# ---------------------------------------------------------------------------
+
+def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, lex_bundle=None, prod_spec=None):
     n, d = dag["n"], args.embedding_dim
-    c, K, margin = float(args.curvature), float(args.cone_aperture), float(args.cone_margin)
-    r_min = _cone_inner_radius(K)
+    geom = normalize_geometry(args.geometry)
+    has_disk = cfg.disk_weight > 0.0 and geom in ("euclidean", "hyperbolic", "lorentz")
+    coord_dim = d - 1 if has_disk else d
+    c = float(args.curvature) if geom in ("hyperbolic", "lorentz") else None
+
+    min_depth, ic = compute_dag_depth_and_ic(dataset)
+    basis = _landmark_basis_for_sota(dataset, root, cfg.landmarks, args.seed) if (cfg.stress_weight > 0 or geom in ("hyperbolic", "lorentz")) else None
+    sib_table, sib_len = build_sibling_table(dataset, seed=args.seed)
+    sib_table_t = torch.from_numpy(sib_table).to(device)
+    sib_len_t = torch.from_numpy(sib_len).to(device)
+
+    anc_all, desc_all, hop_all = dag["tc_anc"], dag["tc_desc"], dag["tc_hop"]
+    if len(hop_all):
+        keep = hop_all <= cfg.max_hop
+        anc_all, desc_all, hop_all = anc_all[keep], desc_all[keep], hop_all[keep]
+    e1_u = torch.from_numpy(dag["direct_p"]).to(device)
+    e1_v = torch.from_numpy(dag["direct_c"]).to(device)
+
+    if not len(anc_all):
+        out = np.zeros((n, d), dtype=np.float32)
+        if has_disk:
+            out[:, -1] = 1.0
+        return out, []
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(args.seed)
+        rng = np.random.default_rng(args.seed)
+        if geom == "lorentz" and basis is not None:
+            z0 = _lhydra_init_coords(dataset, basis, coord_dim, "lorentz", c, root, args.seed)
+            z0 = z0 / max(1.0, float(torch.linalg.vector_norm(z0, dim=-1).mean().item())) * 1.5
+            emb = nn.Parameter(z0.to(device))
+        elif geom == "hyperbolic":
+            z0 = torch.randn(n, coord_dim) * (0.02 / math.sqrt(c))
+            _project_ball_(z0, c, 0.95, None)
+            emb = nn.Parameter(z0.to(device))
+        elif geom == "product" and prod_spec is not None:
+            z0 = torch.randn(n, coord_dim) * 0.05
+            _project_geom_(z0, "product", None, None, prod_spec=prod_spec)
+            emb = nn.Parameter(z0.to(device))
+        else:
+            emb = nn.Parameter(torch.randn(n, coord_dim, device=device) * 0.12)
+
+        anc_ctx = nn.Parameter(torch.randn(n, coord_dim, device=device) * 0.1)
+        ic_head = nn.Linear(coord_dim, 2).to(device)
+        dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
+        params = [emb, anc_ctx, dist_scale] + list(ic_head.parameters())
+
+        if has_disk:
+            init_r = torch.clamp(4.5 - 0.30 * torch.from_numpy(min_depth.astype(np.float32)).to(device), min=0.2)
+            raw_r = nn.Parameter(torch.log(torch.expm1(init_r)))
+            params.append(raw_r)
+        else:
+            raw_r = None
+
+        triples_t = co_p_t = dir_p_t = attr_ctx = None
+        if rel_bundle is not None:
+            if len(rel_bundle["triples"]):
+                triples_t = torch.from_numpy(rel_bundle["triples"].astype(np.int64)).to(device)
+                attr_ctx = nn.Parameter(torch.randn(rel_bundle["n_attrs"], coord_dim, device=device) * 0.1)
+                params.append(attr_ctx)
+            if len(rel_bundle["co_attr_pairs"]):
+                co_p_t = torch.from_numpy(rel_bundle["co_attr_pairs"].astype(np.int64)).to(device)
+            if len(rel_bundle["direct_pairs"]):
+                dir_p_t = torch.from_numpy(rel_bundle["direct_pairs"][:, :2].astype(np.int64)).to(device)
+
+        lex_p_t = lex_ctx = None
+        if lex_bundle is not None and len(lex_bundle["pairs"]):
+            lex_p_t = torch.from_numpy(lex_bundle["pairs"].astype(np.int64)).to(device)
+            lex_ctx = nn.Parameter(torch.randn(lex_bundle["n_vocab"], coord_dim, device=device) * 0.1)
+            params.append(lex_ctx)
+
+        ic_t = torch.from_numpy(ic.astype(np.float32)).to(device)
+        depth_norm = torch.from_numpy((min_depth / max(1.0, float(min_depth.max()))).astype(np.float32)).to(device)
+        lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device) if basis is not None else None
+        lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32)) if basis is not None else None
+
+        opt = torch.optim.Adam(params, lr=args.learning_rate)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.learning_rate * 0.08)
+        cap = 1_200_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
+        n_neg = min(max(4, args.negative_samples), max(4, n - 1))
+
+        def _dist(u_v, v_v):
+            return _geom_distance(u_v, v_v, geom, c or 0.05, 1.0, prod_spec=prod_spec)
+
+        losses = []
+        for _ in range(args.epochs):
+            if cap > 0 and len(anc_all) > cap:
+                sel = rng.choice(len(anc_all), size=cap, replace=False)
+                a_ep, d_ep, h_ep = anc_all[sel], desc_all[sel], hop_all[sel]
+            else:
+                perm = rng.permutation(len(anc_all))
+                a_ep, d_ep, h_ep = anc_all[perm], desc_all[perm], hop_all[perm]
+
+            a_t = torch.from_numpy(a_ep).to(device)
+            d_t = torch.from_numpy(d_ep).to(device)
+            h_t = torch.from_numpy(h_ep.astype(np.float32)).to(device)
+            total_loss = torch.zeros((), device=device)
+
+            for start in range(0, len(a_t), args.batch_size):
+                a = a_t[start:start + args.batch_size]
+                des = d_t[start:start + args.batch_size]
+                h = h_t[start:start + args.batch_size]
+                negs = torch.randint(0, n, (len(des), n_neg), device=device)
+                ed, ea, en = emb[des], emb[a], emb[negs]
+
+                loss = torch.zeros((), device=device)
+                bad_neg = (negs == a.unsqueeze(1)) | (negs == des.unsqueeze(1))
+                if cfg.ancestor_weight > 0:
+                    lp = (ed * anc_ctx[a]).sum(dim=-1, keepdim=True)
+                    ln = (ed.unsqueeze(1) * anc_ctx[negs]).sum(dim=-1).masked_fill(bad_neg, -1e9)
+                    loss = loss + cfg.ancestor_weight * F.cross_entropy(torch.cat([lp, ln], dim=1), torch.zeros(len(des), dtype=torch.long, device=device))
+
+                if cfg.local_weight > 0:
+                    dp = _dist(ed, ea)
+                    dn = _dist(ed.unsqueeze(1).expand_as(en), en)
+                    logits_mh = (torch.cat([-dp.unsqueeze(1), -dn], dim=1) / float(cfg.temperature))
+                    logits_mh[:, 1:] = logits_mh[:, 1:].masked_fill(bad_neg, -1e9)
+                    wh = 1.0 / h.clamp(min=1.0)
+                    loss_mh = (
+                        F.cross_entropy(logits_mh, torch.zeros(len(des), dtype=torch.long, device=device), reduction="none") * wh
+                    ).sum() / wh.sum()
+                    bs1 = min(2048, len(e1_u))
+                    ei = torch.randint(0, len(e1_u), (bs1,), device=device)
+                    u1, v1 = e1_u[ei], e1_v[ei]
+                    n1 = torch.randint(0, n, (bs1, n_neg), device=device)
+                    bad_n1 = (n1 == u1.unsqueeze(1)) | (n1 == v1.unsqueeze(1))
+                    d1p = _dist(emb[v1], emb[u1])
+                    d1n = _dist(emb[v1].unsqueeze(1).expand_as(emb[n1]), emb[n1])
+                    logits_1h = torch.cat([-d1p.unsqueeze(1), -d1n], dim=1) / float(cfg.temperature)
+                    logits_1h[:, 1:] = logits_1h[:, 1:].masked_fill(bad_n1, -1e9)
+                    loss_1h = F.cross_entropy(logits_1h, torch.zeros(bs1, dtype=torch.long, device=device))
+                    loss = loss + cfg.local_weight * (0.55 * loss_mh + 0.45 * loss_1h)
+
+                if cfg.stress_weight > 0 and lm_rows_t is not None and lm_hops_t is not None:
+                    bn = min(1024, len(des))
+                    ns = des[:bn]
+                    lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
+                    true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
+                    pred_d = _dist(emb[ns], emb[lm_rows_t[lcol]])
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+
+                if cfg.depth_weight > 0:
+                    loss_ic = F.mse_loss(ic_head(ed), torch.stack([ic_t[des], depth_norm[des]], dim=-1))
+                    sd = 0.8 * depth_norm[des] + 0.2 * ic_t[des]
+                    sa = 0.8 * depth_norm[a] + 0.2 * ic_t[a]
+                    if geom == "product" and prod_spec is not None:
+                        slices_p, bgeoms_p, bcurvs_p, _ = prod_spec
+                        loss_rad = torch.zeros((), device=device)
+                        for (s_b, e_b), bg_b, bc_b in zip(slices_p, bgeoms_p, bcurvs_p):
+                            if bg_b == "hyperbolic":
+                                sc_b = math.sqrt(float(bc_b))
+                                td_b = (0.1 + 0.75 * sd) / sc_b
+                                ta_b = (0.1 + 0.75 * sa) / sc_b
+                            else:
+                                frac = math.sqrt(float(e_b - s_b) / max(1.0, float(coord_dim)))
+                                td_b = frac * (1.0 + 3.2 * sd)
+                                ta_b = frac * (1.0 + 3.2 * sa)
+                            loss_rad = loss_rad + (
+                                F.smooth_l1_loss(torch.linalg.vector_norm(ed[:, s_b:e_b], dim=-1), td_b)
+                                + F.smooth_l1_loss(torch.linalg.vector_norm(ea[:, s_b:e_b], dim=-1), ta_b)
+                            )
+                        loss_rad = loss_rad / max(1, len(slices_p))
+                    else:
+                        rad_scale = (0.75 / math.sqrt(c)) if geom == "hyperbolic" else 3.2
+                        base_r = (0.1 / math.sqrt(c)) if geom == "hyperbolic" else 1.0
+                        tgt_d = base_r + rad_scale * sd
+                        tgt_a = base_r + rad_scale * sa
+                        loss_rad = F.smooth_l1_loss(torch.linalg.vector_norm(ed, dim=-1), tgt_d) + F.smooth_l1_loss(torch.linalg.vector_norm(ea, dim=-1), tgt_a)
+                    loss = loss + cfg.depth_weight * (loss_ic + 0.7 * loss_rad)
+
+                if has_disk and raw_r is not None:
+                    sib_neg = _sample_hard_sibling_tensor(a, n, sib_table_t, sib_len_t, 0.5)
+                    valid_sn = ((sib_neg != des) & (sib_neg != a)).float()
+                    ra, rd, rn = F.softplus(raw_r[a]) + 1e-4, F.softplus(raw_r[des]) + 1e-4, F.softplus(raw_r[sib_neg]) + 1e-4
+                    d_ad = _dist(ea, ed)
+                    d_an = _dist(ea, emb[sib_neg])
+                    neg_term = (F.relu((ra - (d_an + rn)) + cfg.disk_margin) * valid_sn).sum() / valid_sn.sum().clamp(min=1.0)
+                    loss_disk = (
+                        F.relu(0.1 - (ra - (d_ad + rd))).mean()
+                        + 0.5 * F.relu((rd - (d_ad + ra)) + cfg.disk_margin).mean()
+                        + 0.5 * neg_term
+                    )
+                    loss = loss + cfg.disk_weight * loss_disk
+
+                if triples_t is not None and attr_ctx is not None and cfg.relation_weight > 0:
+                    bs_r = min(2048, len(triples_t))
+                    ti = torch.randint(0, len(triples_t), (bs_r,), device=device)
+                    t_cf, t_a = triples_t[ti, 0], triples_t[ti, 2]
+                    t_an = torch.randint(0, rel_bundle["n_attrs"], (bs_r, min(12, rel_bundle["n_attrs"])), device=device)
+                    ecf = emb[t_cf]
+                    lp_r = (ecf * attr_ctx[t_a]).sum(dim=-1, keepdim=True)
+                    ln_r = (ecf.unsqueeze(1) * attr_ctx[t_an]).sum(dim=-1)
+                    loss = loss + cfg.relation_weight * F.cross_entropy(torch.cat([lp_r, ln_r], dim=1), torch.zeros(bs_r, dtype=torch.long, device=device))
+
+                if cfg.relation_pair_weight > 0:
+                    active_pools = [p_arr for p_arr in (co_p_t, dir_p_t) if p_arr is not None and len(p_arr)]
+                    if active_pools:
+                        pool_w = cfg.relation_pair_weight / len(active_pools)
+                        for p_arr in active_pools:
+                            bs_p = min(1024, len(p_arr))
+                            ri = torch.randint(0, len(p_arr), (bs_p,), device=device)
+                            ru, rv = p_arr[ri, 0], p_arr[ri, 1]
+                            rn_p = torch.randint(0, n, (bs_p, min(10, n)), device=device)
+                            bad_rp = (rn_p == rv.unsqueeze(1)) | (rn_p == ru.unsqueeze(1))
+                            dpr = _dist(emb[ru], emb[rv])
+                            dnr = _dist(emb[ru].unsqueeze(1).expand_as(emb[rn_p]), emb[rn_p])
+                            logits_rp = torch.cat([-dpr.unsqueeze(1), -dnr], dim=1) / 0.35
+                            logits_rp[:, 1:] = logits_rp[:, 1:].masked_fill(bad_rp, -1e9)
+                            loss = loss + pool_w * F.cross_entropy(logits_rp, torch.zeros(bs_p, dtype=torch.long, device=device))
+
+                if lex_p_t is not None and lex_ctx is not None and cfg.lexical_weight > 0:
+                    bs_l = min(2048, len(lex_p_t))
+                    li = torch.randint(0, len(lex_p_t), (bs_l,), device=device)
+                    l_cf, l_tok = lex_p_t[li, 0], lex_p_t[li, 1]
+                    l_tn = torch.randint(0, lex_bundle["n_vocab"], (bs_l, min(12, lex_bundle["n_vocab"])), device=device)
+                    ecf = emb[l_cf]
+                    lp_l = (ecf * lex_ctx[l_tok]).sum(dim=-1, keepdim=True)
+                    ln_l = (ecf.unsqueeze(1) * lex_ctx[l_tn]).sum(dim=-1)
+                    loss = loss + cfg.lexical_weight * F.cross_entropy(torch.cat([lp_l, ln_l], dim=1), torch.zeros(bs_l, dtype=torch.long, device=device))
+
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                _scale_geom_grad_(emb, geom, c, cfg.riemannian_grad, prod_spec=prod_spec)
+                torch.nn.utils.clip_grad_norm_(params, 2.0)
+                opt.step()
+                _project_geom_(emb, geom, c, None, prod_spec=prod_spec, max_lorentz_norm=30.0)
+                total_loss += loss.detach() * len(des)
+            sched.step()
+            avg_loss = float(total_loss.item()) / len(a_t)
+            if not math.isfinite(avg_loss):
+                raise FloatingPointError("Non-finite dual_context loss")
+            losses.append(avg_loss)
+
+    with torch.no_grad():
+        if has_disk and raw_r is not None:
+            pts = torch.cat([emb.detach(), (F.softplus(raw_r.detach()) + 1e-4).unsqueeze(1)], dim=-1).cpu().numpy().astype(np.float32)
+        else:
+            pts = emb.detach().cpu().numpy().astype(np.float32)
+    return pts, losses
+
+
+# ---------------------------------------------------------------------------
+# 3. Entailment Cones (Poincaré Ganea 2018 OR Lorentz MERU 2023)
+# ---------------------------------------------------------------------------
+
+def _run_entailment_cones(dag, dataset, args, cfg, root, device):
+    n, d = dag["n"], args.embedding_dim
+    c = float(args.curvature)
+    geom = normalize_geometry(args.geometry)
+    K = float(cfg.aperture)
+    margin = float(cfg.margin)
+    dist_w = float(cfg.distance_weight)
     rng = np.random.default_rng(args.seed)
 
-    if args.init_embedding:
-        init_payload = load_embedding(Path(args.init_embedding), geometry="hyperbolic")
-        init_ids = init_payload["concept_ids"]
-        init_ids = init_ids.tolist() if isinstance(init_ids, torch.Tensor) else list(init_ids)
-        if init_ids != list(dataset.concept_ids):
-            raise ValueError("init_embedding concept_ids must match the training graph")
-        init_w = init_payload["embeddings"].float().clone()
-        if init_w.shape != (n, d):
-            raise ValueError("init_embedding dimensions must match embedding_dim")
-    elif len(dag["direct_p"]) > 0:
+    basis = _landmark_basis_for_sota(dataset, root, cfg.landmarks, args.seed) if (cfg.init_mode == "landmark" or cfg.stress_weight > 0) else None
+
+    if args.init_embedding is not None:
+        loaded = load_embedding(args.init_embedding)
+        lmeta = loaded["metadata"]
+        if lmeta.get("representation_format") == "disk_center_plus_radius":
+            raise ValueError("init_embedding for cones cannot be a disk representation with a trailing radius column")
+        init_pts = loaded["embeddings"].float()
+        if init_pts.shape != (n, d):
+            raise ValueError(f"init_embedding shape {tuple(init_pts.shape)} does not match ({n}, {d})")
+        # Verify and align concept_ids row order against the training graph
+        loaded_ids = loaded["concept_ids"].tolist() if isinstance(loaded["concept_ids"], torch.Tensor) else list(loaded["concept_ids"])
+        if loaded_ids != list(dataset.concept_ids):
+            id_map = {str(cid): idx for idx, cid in enumerate(loaded_ids)}
+            try:
+                order_idx = [id_map[str(cid)] for cid in dataset.concept_ids]
+            except KeyError as exc:
+                raise ValueError("init_embedding concept_ids do not cover the training graph concepts") from exc
+            init_pts = init_pts[order_idx]
+        lgeom = normalize_geometry(lmeta["geometry"])
+        if lgeom not in ("hyperbolic", "lorentz"):
+            raise ValueError(f"init_embedding for cones must have poincare/hyperbolic or lorentz geometry, got {lmeta['geometry']!r}")
+        c_init = float(lmeta.get("effective_curvature_magnitude") or c)
+        # Convert via exact isometry at c_init, then rescale cleanly if target curvature c differs
+        if lgeom == "hyperbolic":
+            pts_l = poincare_to_lorentz(init_pts, curvature=c_init)
+        else:
+            pts_l = init_pts
+        if abs(c_init - c) > 1e-12:
+            pts_l = pts_l * math.sqrt(c_init / c)
+        init_pts = lorentz_to_poincare(pts_l, curvature=c) if geom == "hyperbolic" else pts_l
+        init_pts = init_pts.numpy().astype(np.float32)
+    elif cfg.init_mode == "landmark" and basis is not None:
+        init_pts = _lhydra_init_coords(dataset, basis, d, geom, c, root, args.seed).numpy().astype(np.float32)
+    elif cfg.init_mode == "transitive":
         warm_epochs = max(5, min(20, args.epochs // 2))
-        tc_cap = 500_000 if args.transitive_samples_per_epoch is None else args.transitive_samples_per_epoch
-        init_np, _ = _run_transitive_sampled(
-            dag, geometry="hyperbolic", dim=d, curvature=c, root=root, euclidean_root="fixed",
-            distance_scale=1.0, epochs=warm_epochs, lr=max(args.learning_rate, 0.01), batch_size=args.batch_size,
-            n_neg=args.negative_samples, tc_cap=tc_cap, device=device, seed=args.seed,
+        warm_cfg = ContrastiveConfig(pairs="transitive", temperature=cfg.temperature, samples_per_epoch=cfg.samples_per_epoch)
+        init_pts, _ = _run_transitive_sampled(
+            dag, dataset, geometry=geom, dim=d, curvature=c, root=root, euclidean_root="fixed",
+            distance_scale=1.0, epochs=warm_epochs, lr=max(args.learning_rate, 0.02),
+            batch_size=args.batch_size, n_neg=args.negative_samples, cfg=warm_cfg, device=device, seed=args.seed,
         )
-        init_w = torch.from_numpy(init_np).float()
     else:
-        with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(args.seed)
-            init_w = torch.randn(n, d)
+        init_pts = rng.normal(0.0, 0.1, size=(n, d)).astype(np.float32)
 
-    with torch.no_grad():
-        norms = torch.linalg.vector_norm(init_w, dim=-1, keepdim=True)
-        max_cur = float(norms.max().item()) if n else 0.0
-        target_max = 0.85 / math.sqrt(c)
-        if max_cur > 1e-6:
-            init_w.mul_(target_max / max_cur)
-        tiny = torch.linalg.vector_norm(init_w, dim=-1) < (r_min / math.sqrt(c))
-        if torch.any(tiny):
-            with torch.random.fork_rng(devices=[]):
-                torch.manual_seed(args.seed + 1)
-                noise = torch.randn(int(tiny.sum()), d)
-            noise = noise / torch.clamp(torch.linalg.vector_norm(noise, dim=-1, keepdim=True), min=1e-6)
-            init_w[tiny] = noise * ((r_min + 0.01) / math.sqrt(c))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(args.seed)
+        emb = nn.Embedding(n, d).to(device)
+        with torch.no_grad():
+            emb.weight.copy_(torch.from_numpy(init_pts).to(device))
+            if geom == "hyperbolic":
+                r_min = _cone_inner_radius(K)
+                norms = torch.linalg.vector_norm(emb.weight, dim=-1, keepdim=True)
+                max_init = 0.85 / math.sqrt(c)
+                if float(norms.max().item()) > max_init:
+                    emb.weight.mul_(max_init / torch.clamp(norms.max(), min=1e-8))
+                _project_cones_(emb.weight, c, r_min, 0.985, root)
+            else:
+                r_lo = (2.15 * K) / math.sqrt(c)
+                nrm = torch.linalg.vector_norm(emb.weight, dim=-1, keepdim=True).clamp(min=1e-6)
+                emb.weight.mul_(torch.clamp((nrm + r_lo) / nrm, min=1.0))
 
-    emb = nn.Embedding(n, d).to(device)
-    with torch.no_grad():
-        emb.weight.copy_(init_w.to(device))
-    # Only pin root to inner cone boundary if it is a top-level DAG root (in-degree 0)
-    cone_root = root if (root is not None and dag["min_depth"][root] == 0) else None
-    _project_cones_(emb.weight, c, r_min=r_min, r_max=0.985, root_idx=cone_root)
-
-    direct_p, direct_c = dag["direct_p"], dag["direct_c"]
-    mh_p, mh_c = dag["mh_anc"], dag["mh_desc"]
-    blocked = dag["blocked_sorted"]
-    has_neg = dag["has_neg"]
-    tc_cap = 400_000 if args.transitive_samples_per_epoch is None else args.transitive_samples_per_epoch
-
-    if len(direct_p) == 0:
+    anc_all, desc_all = dag["tc_anc"], dag["tc_desc"]
+    if not len(anc_all):
         return emb.weight.detach().cpu().numpy().astype(np.float32), []
 
-    opt = torch.optim.Adam(emb.parameters(), lr=args.learning_rate)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.learning_rate * 0.05)
+    blocked = dag["blocked_sorted"]
+    has_neg = dag["has_neg"]
+    sib_table, sib_len = build_sibling_table(dataset, seed=args.seed)
+    sib_table_t = torch.from_numpy(sib_table).to(device)
+    sib_len_t = torch.from_numpy(sib_len).to(device)
+    lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device) if basis is not None else None
+    lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32)) if basis is not None else None
+    tc_cap = 500_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
+
+    dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
+    opt = torch.optim.Adam([emb.weight, dist_scale], lr=args.learning_rate)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.learning_rate * 0.1)
+    r_min_p = _cone_inner_radius(K)
+    r_lo_l = (2.1 * K) / math.sqrt(c)
     losses = []
 
-    for _ in range(1, args.epochs + 1):
-        if len(mh_p):
-            if tc_cap is not None and len(mh_p) > tc_cap:
-                idx = rng.integers(0, len(mh_p), size=tc_cap)
-                anc = np.concatenate([direct_p, mh_p[idx]])
-                desc = np.concatenate([direct_c, mh_c[idx]])
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(args.seed)
+        for _ in range(args.epochs):
+            if tc_cap > 0 and len(anc_all) > tc_cap:
+                sel = rng.choice(len(anc_all), size=tc_cap, replace=False)
+                anc, desc = anc_all[sel], desc_all[sel]
             else:
-                anc = np.concatenate([direct_p, mh_p])
-                desc = np.concatenate([direct_c, mh_c])
-        else:
-            anc, desc = direct_p.copy(), direct_c.copy()
-        perm = rng.permutation(len(anc))
-        anc, desc = anc[perm], desc[perm]
+                perm = rng.permutation(len(anc_all))
+                anc, desc = anc_all[perm], desc_all[perm]
 
-        total_loss = torch.zeros((), device=device)
-        for start in range(0, len(anc), args.batch_size):
-            end = min(start + args.batch_size, len(anc))
-            p_np, c_np = anc[start:end], desc[start:end]
-            p_t = torch.from_numpy(p_np).to(device)
-            c_t = torch.from_numpy(c_np).to(device)
-            xp, xc = emb(p_t), emb(c_t)
+            total_loss = torch.zeros((), device=device)
+            for start in range(0, len(anc), args.batch_size):
+                p_np = anc[start:start + args.batch_size]
+                c_np = desc[start:start + args.batch_size]
+                p_t = torch.from_numpy(p_np).to(device)
+                c_t = torch.from_numpy(c_np).to(device)
+                ep, ec = emb(p_t), emb(c_t)
 
-            e_pos = cone_energy(xp, xc, c, K)
-            e_rev = cone_energy(xc, xp, c, K)
-            loss = e_pos.mean() + 0.5 * F.relu(margin - e_rev).mean()
+                if geom == "lorentz":
+                    e_pos = lorentz_cone_energy(ep, ec, curvature=c, aperture=K)
+                    e_rev = lorentz_cone_energy(ec, ep, curvature=c, aperture=K)
+                else:
+                    e_pos = cone_energy(ep, ec, curvature=c, aperture=K)
+                    e_rev = cone_energy(ec, ep, curvature=c, aperture=K)
+                loss = e_pos.mean() + 0.5 * F.relu(margin - e_rev).mean()
 
-            valid_mask = has_neg[p_np]
-            if np.any(valid_mask):
-                vp_np = p_np[valid_mask]
-                neg_np = _sample_masked_negatives(vp_np, n, args.negative_samples, blocked, rng)
-                xp_v = emb(torch.from_numpy(vp_np).to(device))
-                xc_v = emb(torch.from_numpy(c_np[valid_mask]).to(device))
-                xn_v = emb(torch.from_numpy(neg_np).to(device))
-                e_neg = cone_energy(xp_v.unsqueeze(1).expand_as(xn_v), xn_v, c, K)
-                loss = loss + F.relu(margin - e_neg).mean()
-                if args.cone_distance_weight > 0:
-                    d_pos = _poincare_distance(xp_v, xc_v, c)
-                    d_neg = _poincare_distance(xp_v.unsqueeze(1), xn_v, c)
-                    logits = torch.cat([-d_pos.unsqueeze(1), -d_neg], dim=1)
-                    dist_loss = (torch.logsumexp(logits, dim=1) - logits[:, 0]).mean()
-                    loss = loss + float(args.cone_distance_weight) * dist_loss
+                neg_cone = _sample_hard_sibling_tensor(p_t, n, sib_table_t, sib_len_t, cfg.hard_negative_fraction)
+                en_c = emb(neg_cone)
+                e_neg = lorentz_cone_energy(ep, en_c, curvature=c, aperture=K) if geom == "lorentz" else cone_energy(ep, en_c, curvature=c, aperture=K)
+                loss = loss + 0.5 * F.relu(margin - e_neg).mean()
 
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-            _project_cones_(emb.weight, c, r_min=r_min, r_max=0.985, root_idx=cone_root)
-            total_loss += loss.detach() * len(p_np)
-        sched.step()
-        avg_loss = float(total_loss.item()) / len(anc)
-        if not math.isfinite(avg_loss):
-            raise FloatingPointError("Non-finite entailment_cones loss")
-        losses.append(avg_loss)
+                if dist_w > 0.0:
+                    valid_mask = has_neg[p_np]
+                    if np.any(valid_mask):
+                        vp_np = p_np[valid_mask]
+                        vc_np = c_np[valid_mask]
+                        neg_np = _sample_masked_negatives(vp_np, n, min(12, args.negative_samples), blocked, rng)
+                        vp = emb(torch.from_numpy(vp_np).to(device))
+                        vc = emb(torch.from_numpy(vc_np).to(device))
+                        vn = emb(torch.from_numpy(neg_np).to(device))
+                        dp = _geom_distance(vp, vc, geom, c)
+                        dn = _geom_distance(vp.unsqueeze(1).expand_as(vn), vn, geom, c)
+                        logits = torch.cat([-dp.unsqueeze(1), -dn], dim=1) / float(cfg.temperature)
+                        loss = loss + dist_w * F.cross_entropy(logits, torch.zeros(len(vp_np), dtype=torch.long, device=device))
+
+                if cfg.stress_weight > 0 and lm_rows_t is not None and lm_hops_t is not None:
+                    bn = min(1024, len(p_np))
+                    ns = c_t[:bn]
+                    lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
+                    true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
+                    pred_d = _geom_distance(emb(ns), emb(lm_rows_t[lcol]), geom, c)
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                if geom == "hyperbolic" and cfg.riemannian_grad:
+                    _scale_poincare_grad_(emb.weight, c)
+                torch.nn.utils.clip_grad_norm_(emb.parameters(), 2.0)
+                opt.step()
+                if geom == "hyperbolic":
+                    _project_cones_(emb.weight, c, r_min_p, 0.985, root)
+                else:
+                    with torch.no_grad():
+                        nrm = torch.linalg.vector_norm(emb.weight, dim=-1, keepdim=True).clamp(min=1e-6)
+                        emb.weight.mul_(torch.clamp(r_lo_l / nrm, min=1.0))
+                        emb.weight.mul_(torch.clamp(40.0 / torch.linalg.vector_norm(emb.weight, dim=-1, keepdim=True).clamp(min=1e-6), max=1.0))
+                total_loss += loss.detach() * len(p_np)
+            sched.step()
+            avg_loss = float(total_loss.item()) / len(anc)
+            if not math.isfinite(avg_loss):
+                raise FloatingPointError("Non-finite cones loss")
+            losses.append(avg_loss)
 
     return emb.weight.detach().cpu().numpy().astype(np.float32), losses
 
 
-def _run_gumbel_boxes(dag, args, root, device):
-    n = dag["n"]
-    box_dim = args.embedding_dim // 2
-    beta, temp = float(args.box_beta), float(args.box_temp)
+# ---------------------------------------------------------------------------
+# 4. Ball / Disk Containment (Euclidean ELEm, Poincaré, OR Lorentz Suzuki 2019!)
+# ---------------------------------------------------------------------------
+
+def _run_disks(dag, dataset, args, cfg, root, device):
+    n, d = dag["n"], args.embedding_dim
+    geom = normalize_geometry(args.geometry)  # "euclidean" | "hyperbolic" | "lorentz"
+    c = float(args.curvature) if geom in ("hyperbolic", "lorentz") else 0.05
+    min_depth = dag["min_depth"]
+    basis = _landmark_basis_for_sota(dataset, root, cfg.landmarks, args.seed) if (cfg.init_mode == "landmark" or cfg.stress_weight > 0) else None
+    sib_table, sib_len = build_sibling_table(dataset, seed=args.seed)
+    sib_table_t = torch.from_numpy(sib_table).to(device)
+    sib_len_t = torch.from_numpy(sib_len).to(device)
+
+    anc_all, desc_all, hop_all = dag["tc_anc"], dag["tc_desc"], dag["tc_hop"]
+    if len(hop_all):
+        keep = hop_all <= cfg.max_hop
+        anc_all, desc_all, hop_all = anc_all[keep], desc_all[keep], hop_all[keep]
+    if not len(anc_all):
+        out = np.zeros((n, d), dtype=np.float32)
+        out[:, -1] = 1.0
+        return out, []
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(args.seed)
+        rng = np.random.default_rng(args.seed)
+        if cfg.init_mode == "landmark" and basis is not None:
+            z0 = _lhydra_init_coords(dataset, basis, d - 1, geom, c, root, args.seed)
+        else:
+            scale0 = (0.02 / math.sqrt(c)) if geom == "hyperbolic" else 0.1
+            z0 = torch.randn(n, d - 1) * scale0
+            _project_geom_(z0, geom, c if geom in ("hyperbolic", "lorentz") else None, None)
+        centers = nn.Parameter(z0.to(device))
+        init_r = torch.clamp(5.0 - 0.35 * torch.from_numpy(min_depth.astype(np.float32)).to(device), min=0.2)
+        raw_r = nn.Parameter(torch.log(torch.expm1(init_r)))
+        dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
+
+        lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device) if basis is not None else None
+        lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32)) if basis is not None else None
+        opt = torch.optim.Adam([centers, raw_r, dist_scale], lr=args.learning_rate)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.learning_rate * 0.1)
+        cap = 950_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
+        n_neg = min(max(4, args.negative_samples), max(4, n - 1))
+        losses = []
+
+        for _ in range(args.epochs):
+            if cap > 0 and len(anc_all) > cap:
+                sel = rng.choice(len(anc_all), size=cap, replace=False)
+                p_ep, c_ep, h_ep = anc_all[sel], desc_all[sel], hop_all[sel]
+            else:
+                perm = rng.permutation(len(anc_all))
+                p_ep, c_ep, h_ep = anc_all[perm], desc_all[perm], hop_all[perm]
+            p_t = torch.from_numpy(p_ep).to(device)
+            c_t = torch.from_numpy(c_ep).to(device)
+            h_t = torch.from_numpy(h_ep.astype(np.float32)).to(device)
+            total_loss = torch.zeros((), device=device)
+
+            for start in range(0, len(p_t), args.batch_size):
+                p = p_t[start:start + args.batch_size]
+                ch = c_t[start:start + args.batch_size]
+                h = h_t[start:start + args.batch_size]
+                negs = torch.randint(0, n, (len(p), n_neg), device=device)
+                disk_neg = _sample_hard_sibling_tensor(p, n, sib_table_t, sib_len_t, cfg.hard_negative_fraction)
+
+                zp, zc, zn0 = centers[p], centers[ch], centers[disk_neg]
+                rp, rc, rn0 = F.softplus(raw_r[p]) + 1e-4, F.softplus(raw_r[ch]) + 1e-4, F.softplus(raw_r[disk_neg]) + 1e-4
+                d_pc = _geom_distance(zp, zc, geom, c)
+                d_pn0 = _geom_distance(zp, zn0, geom, c)
+                valid_dn = ((disk_neg != ch) & (disk_neg != p)).float()
+                neg_disk_term = (F.relu((rp - (d_pn0 + rn0)) + cfg.margin) * valid_dn).sum() / valid_dn.sum().clamp(min=1.0)
+
+                loss = (
+                    F.relu(0.1 - (rp - (d_pc + rc))).mean()
+                    + 0.5 * F.relu((rc - (d_pc + rp)) + cfg.margin).mean()
+                    + 0.5 * neg_disk_term
+                )
+                if cfg.distance_weight > 0:
+                    bad_neg = (negs == ch.unsqueeze(1)) | (negs == p.unsqueeze(1))
+                    d_negs = _geom_distance(zp.unsqueeze(1).expand_as(centers[negs]), centers[negs], geom, c)
+                    logits_d = torch.cat([-d_pc.unsqueeze(1), -d_negs], dim=1) / float(cfg.temperature)
+                    logits_d[:, 1:] = logits_d[:, 1:].masked_fill(bad_neg, -1e9)
+                    wh = 1.0 / h.clamp(min=1.0)
+                    loss_nce = (
+                        F.cross_entropy(logits_d, torch.zeros(len(p), dtype=torch.long, device=device), reduction="none") * wh
+                    ).sum() / wh.sum()
+                    loss = loss + cfg.distance_weight * loss_nce
+                if cfg.stress_weight > 0 and lm_rows_t is not None and lm_hops_t is not None:
+                    bn = min(1024, len(p))
+                    ns = ch[:bn]
+                    lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
+                    true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
+                    pred_d = _geom_distance(centers[ns], centers[lm_rows_t[lcol]], geom, c)
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                _scale_geom_grad_(centers, geom, c if geom == "hyperbolic" else None, cfg.riemannian_grad)
+                torch.nn.utils.clip_grad_norm_([centers, raw_r], 2.0)
+                opt.step()
+                _project_geom_(centers, geom, c if geom in ("hyperbolic", "lorentz") else None, None)
+                total_loss += loss.detach() * len(p)
+            sched.step()
+            avg_loss = float(total_loss.item()) / len(p_t)
+            if not math.isfinite(avg_loss):
+                raise FloatingPointError("Non-finite disks loss")
+            losses.append(avg_loss)
+
+    with torch.no_grad():
+        pts = torch.cat([centers.detach(), (F.softplus(raw_r.detach()) + 1e-4).unsqueeze(1)], dim=-1).cpu().numpy().astype(np.float32)
+    return pts, losses
+
+
+# ---------------------------------------------------------------------------
+# 5. Gumbel Boxes & Box²EL / TransBox (WWW 2024 / 2025)
+# ---------------------------------------------------------------------------
+
+def _run_gumbel_boxes(dag, dataset, args, cfg, root, device, rel_bundle=None):
+    n, d = dag["n"], args.embedding_dim
+    box_dim = d // 2
+    beta, temp = float(cfg.beta), float(cfg.temp)
     rng = np.random.default_rng(args.seed)
+    min_depth = dag["min_depth"]
+    max_depth = max(1, int(min_depth.max()))
+    basis = _landmark_basis_for_sota(dataset, root, cfg.landmarks, args.seed) if cfg.stress_weight > 0 else None
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(args.seed)
         centers = nn.Embedding(n, box_dim).to(device)
         log_delta = nn.Embedding(n, box_dim).to(device)
         with torch.no_grad():
-            if len(dag["direct_p"]) == 0:
-                centers.weight.zero_()
-                log_delta.weight.fill_(math.log(math.expm1(1.0)))
-            else:
-                centers.weight.uniform_(-0.2, 0.2)
-                if root is not None:
-                    centers.weight[root].zero_()
-                depth_norm = torch.from_numpy(dag["min_depth"].astype(np.float32)).to(device).unsqueeze(1)
-                max_depth = float(max(1, int(dag["min_depth"].max())))
-                init_delta = 1.2 - 0.95 * (depth_norm / max_depth)
-                log_delta.weight.copy_(torch.log(torch.expm1(init_delta)).expand(n, box_dim))
+            centers.weight.uniform_(-0.2, 0.2)
+            depth_scale = (1.5 - 1.1 * (min_depth / max_depth)).astype(np.float32)
+            log_delta.weight.copy_(torch.from_numpy(depth_scale[:, None]).expand(n, box_dim).to(device))
 
-    direct_p, direct_c = dag["direct_p"], dag["direct_c"]
-    mh_p, mh_c = dag["mh_anc"], dag["mh_desc"]
-    blocked = dag["blocked_sorted"]
-    has_neg = dag["has_neg"]
-    tc_cap = 450_000 if args.transitive_samples_per_epoch is None else args.transitive_samples_per_epoch
+    params = [centers.weight, log_delta.weight]
+    dist_scale = nn.Parameter(torch.tensor(0.3, device=device))
+    params.append(dist_scale)
 
-    if len(direct_p) == 0:
-        mu_np = centers.weight.detach().cpu().numpy().astype(np.float32)
-        delta_np = (F.softplus(log_delta.weight.detach().cpu()) + 1e-4).numpy().astype(np.float32)
-        return np.concatenate([mu_np, np.log(delta_np)], axis=1).astype(np.float32), []
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(args.seed + 17)
+        if rel_bundle is not None and len(rel_bundle["triples"]):
+            triples_t = torch.from_numpy(rel_bundle["triples"].astype(np.int64)).to(device)
+            co_p_t = torch.from_numpy(rel_bundle["co_attr_pairs"].astype(np.int64)).to(device) if len(rel_bundle["co_attr_pairs"]) else None
+            attr_centers = nn.Parameter(torch.randn(rel_bundle["n_attrs"], box_dim, device=device) * 0.1)
+            attr_log_delta = nn.Parameter(torch.full((rel_bundle["n_attrs"], box_dim), 0.1, device=device))
+            role_bumps = nn.Parameter(torch.randn(rel_bundle["n_roles"], box_dim, device=device) * 0.15)
+            params.extend([attr_centers, attr_log_delta, role_bumps])
+        else:
+            triples_t = None
+            co_p_t = None
 
-    opt = torch.optim.Adam([centers.weight, log_delta.weight], lr=args.learning_rate)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.learning_rate * 0.05)
-    losses = []
-
-    def _box(idx_t: torch.Tensor):
-        mu = centers(idx_t)
-        delta = F.softplus(log_delta(idx_t)) + 1e-4
+    def _box(idx: torch.Tensor):
+        mu = centers(idx)
+        delta = F.softplus(log_delta(idx)) + 1e-4
         return mu - delta, mu + delta
 
-    for _ in range(1, args.epochs + 1):
-        if len(mh_p):
-            if tc_cap is not None and len(mh_p) > tc_cap:
-                idx = rng.integers(0, len(mh_p), size=tc_cap)
-                anc = np.concatenate([direct_p, mh_p[idx]])
-                desc = np.concatenate([direct_c, mh_c[idx]])
+    anc_all, desc_all = dag["tc_anc"], dag["tc_desc"]
+    if not len(anc_all):
+        mu_np = centers.weight.detach().cpu().numpy().astype(np.float32)
+        d_np = (F.softplus(log_delta.weight.detach().cpu()) + 1e-4).numpy().astype(np.float32)
+        return np.concatenate([mu_np, np.log(d_np)], axis=1).astype(np.float32), []
+
+    blocked = dag["blocked_sorted"]
+    has_neg = dag["has_neg"]
+    lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device) if basis is not None else None
+    lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32)) if basis is not None else None
+    tc_cap = 500_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
+    opt = torch.optim.Adam(params, lr=args.learning_rate)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.learning_rate * 0.1)
+    losses = []
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(args.seed)
+        for _ in range(args.epochs):
+            if tc_cap > 0 and len(anc_all) > tc_cap:
+                sel = rng.choice(len(anc_all), size=tc_cap, replace=False)
+                anc, desc = anc_all[sel], desc_all[sel]
             else:
-                anc = np.concatenate([direct_p, mh_p])
-                desc = np.concatenate([direct_c, mh_c])
-        else:
-            anc, desc = direct_p.copy(), direct_c.copy()
-        perm = rng.permutation(len(anc))
-        anc, desc = anc[perm], desc[perm]
+                perm = rng.permutation(len(anc_all))
+                anc, desc = anc_all[perm], desc_all[perm]
 
-        total_loss = torch.zeros((), device=device)
-        for start in range(0, len(anc), args.batch_size):
-            end = min(start + args.batch_size, len(anc))
-            p_np, c_np = anc[start:end], desc[start:end]
-            p_t = torch.from_numpy(p_np).to(device)
-            c_t = torch.from_numpy(c_np).to(device)
-            lo_p, hi_p = _box(p_t)
-            lo_c, hi_c = _box(c_t)
+            total_loss = torch.zeros((), device=device)
+            for start in range(0, len(anc), args.batch_size):
+                p_np = anc[start:start + args.batch_size]
+                c_np = desc[start:start + args.batch_size]
+                p_t = torch.from_numpy(p_np).to(device)
+                c_t = torch.from_numpy(c_np).to(device)
 
-            lp_pos = box_log_probability(lo_p, hi_p, lo_c, hi_c, beta, temp)
-            lp_rev = box_log_probability(lo_c, hi_c, lo_p, hi_p, beta, temp)
-            loss_pos = -lp_pos.mean()
-            loss_rev = -torch.log(torch.clamp(-torch.expm1(lp_rev), min=1e-7)).mean()
-            reg = 1e-4 * (centers.weight[p_t].pow(2).mean() + centers.weight[c_t].pow(2).mean())
-            loss = loss_pos + 0.5 * loss_rev + reg
+                lo_p, hi_p = _box(p_t)
+                lo_c, hi_c = _box(c_t)
+                lp_pos = box_log_probability(lo_p, hi_p, lo_c, hi_c, beta, temp)
+                lp_rev = box_log_probability(lo_c, hi_c, lo_p, hi_p, beta, temp)
+                loss = (-lp_pos).mean() - 0.5 * torch.log(torch.clamp(-torch.expm1(lp_rev), min=1e-7)).mean()
 
-            valid_mask = has_neg[p_np]
-            if np.any(valid_mask):
-                vp_np = p_np[valid_mask]
-                neg_np = _sample_masked_negatives(vp_np, n, args.negative_samples, blocked, rng)
-                lo_pv, hi_pv = _box(torch.from_numpy(vp_np).to(device))
-                lo_nv, hi_nv = _box(torch.from_numpy(neg_np).to(device))
-                lp_neg = box_log_probability(
-                    lo_pv.unsqueeze(1).expand_as(lo_nv),
-                    hi_pv.unsqueeze(1).expand_as(hi_nv),
-                    lo_nv,
-                    hi_nv,
-                    beta,
-                    temp,
-                )
-                loss = loss - torch.log(torch.clamp(-torch.expm1(lp_neg), min=1e-7)).mean()
+                valid_mask = has_neg[p_np]
+                if np.any(valid_mask):
+                    vp_np = p_np[valid_mask]
+                    neg_np = _sample_masked_negatives(vp_np, n, args.negative_samples, blocked, rng)
+                    lo_pv, hi_pv = _box(torch.from_numpy(vp_np).to(device))
+                    lo_nv, hi_nv = _box(torch.from_numpy(neg_np).to(device))
+                    lp_neg = box_log_probability(
+                        lo_pv.unsqueeze(1).expand_as(lo_nv), hi_pv.unsqueeze(1).expand_as(hi_nv),
+                        lo_nv, hi_nv, beta, temp,
+                    )
+                    loss = loss - torch.log(torch.clamp(-torch.expm1(lp_neg), min=1e-7)).mean()
 
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-            total_loss += loss.detach() * len(p_np)
-        sched.step()
-        avg_loss = float(total_loss.item()) / len(anc)
-        if not math.isfinite(avg_loss):
-            raise FloatingPointError("Non-finite gumbel_boxes loss")
-        losses.append(avg_loss)
+                    if cfg.center_metric_weight > 0:
+                        cp = centers(torch.from_numpy(vp_np).to(device))
+                        cc = centers(torch.from_numpy(c_np[valid_mask]).to(device))
+                        cn = centers(torch.from_numpy(neg_np).to(device))
+                        d_pos = torch.linalg.vector_norm(cp - cc, dim=-1, keepdim=True)
+                        d_neg = torch.linalg.vector_norm(cp.unsqueeze(1) - cn, dim=-1)
+                        loss = loss + cfg.center_metric_weight * F.cross_entropy(
+                            torch.cat([-d_pos, -d_neg], dim=1) / float(cfg.temperature),
+                            torch.zeros(len(vp_np), dtype=torch.long, device=device),
+                        )
+
+                if cfg.stress_weight > 0 and lm_rows_t is not None and lm_hops_t is not None:
+                    bn = min(1024, len(p_np))
+                    ns = c_t[:bn]
+                    lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
+                    true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
+                    pred_d = torch.linalg.vector_norm(centers(ns) - centers(lm_rows_t[lcol]), dim=-1)
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+
+                if triples_t is not None and cfg.relation_weight > 0:
+                    bs_el = min(2048, len(triples_t))
+                    ti = torch.randint(0, len(triples_t), (bs_el,), device=device)
+                    t_cf, t_r, t_a = triples_t[ti, 0], triples_t[ti, 1], triples_t[ti, 2]
+                    t_na = torch.randint(0, rel_bundle["n_attrs"], (bs_el,), device=device)
+                    mu_cf = centers(t_cf) + role_bumps[t_r]
+                    d_cf = F.softplus(log_delta(t_cf)) + 1e-4
+                    d_a = F.softplus(attr_log_delta[t_a]) + 1e-4
+                    d_na = F.softplus(attr_log_delta[t_na]) + 1e-4
+                    lp_el_p = box_log_probability(attr_centers[t_a] - d_a, attr_centers[t_a] + d_a, mu_cf - d_cf, mu_cf + d_cf, beta, temp)
+                    lp_el_n = box_log_probability(attr_centers[t_na] - d_na, attr_centers[t_na] + d_na, mu_cf - d_cf, mu_cf + d_cf, beta, temp)
+                    loss = loss + cfg.relation_weight * ((-lp_el_p).mean() + 0.5 * F.relu(lp_el_n + 2.5).mean())
+
+                if co_p_t is not None and cfg.relation_pair_weight > 0:
+                    bs_co = min(1024, len(co_p_t))
+                    ci = torch.randint(0, len(co_p_t), (bs_co,), device=device)
+                    cu, cv = co_p_t[ci, 0], co_p_t[ci, 1]
+                    cn_co = torch.randint(0, n, (bs_co, min(8, n)), device=device)
+                    d_cp = torch.linalg.vector_norm(centers(cu) - centers(cv), dim=-1, keepdim=True)
+                    d_cn = torch.linalg.vector_norm(centers(cu).unsqueeze(1) - centers(cn_co), dim=-1)
+                    loss = loss + cfg.relation_pair_weight * F.cross_entropy(
+                        torch.cat([-d_cp, -d_cn], dim=1) / 0.30,
+                        torch.zeros(bs_co, dtype=torch.long, device=device),
+                    )
+
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(params, 2.0)
+                opt.step()
+                total_loss += loss.detach() * len(p_np)
+            sched.step()
+            avg_loss = float(total_loss.item()) / len(anc)
+            if not math.isfinite(avg_loss):
+                raise FloatingPointError("Non-finite boxes loss")
+            losses.append(avg_loss)
 
     mu_np = centers.weight.detach().cpu().numpy().astype(np.float32)
     delta_np = (F.softplus(log_delta.weight.detach().cpu()) + 1e-4).numpy().astype(np.float32)
     return np.concatenate([mu_np, np.log(delta_np)], axis=1).astype(np.float32), losses
 
 
+# ---------------------------------------------------------------------------
+# Unified Geometry-Orthogonal SOTA Dispatcher
+# ---------------------------------------------------------------------------
+
 def fit_sota(dataset, args, root, stage, *, closure=None):
-    """Fit one of the SOTA taxonomy methods (`transitive_sampled`, `entailment_cones`, `gumbel_boxes`)."""
+    """Fit any neural/DAG SOTA parent method across its compatible independent geometries."""
     del stage
     if dataset.num_nodes == 0:
         raise ValueError("A nonempty graph is required")
+    spec, _ = resolve_method_spec(args.training_method)
+    parent = spec.name
+    cfg = resolve_method_config(args)
+    geom = normalize_geometry(args.geometry)
+    prod_spec = resolve_product_geometry(args) if geom == "product" else None
+    prod_kwargs = (
+        dict(block_slices=prod_spec[0], block_geoms=prod_spec[1], block_curvatures=prod_spec[2], block_weights=prod_spec[3])
+        if prod_spec is not None else {}
+    )
     dag = transitive_closure_pairs(dataset) if closure is None else closure
     device = torch.device(args.device)
-    method = args.training_method
     n, d = dataset.num_nodes, args.embedding_dim
 
-    if method == "transitive_sampled":
-        tc_cap = 500_000 if args.transitive_samples_per_epoch is None else args.transitive_samples_per_epoch
+    hub_cap = getattr(cfg, "hub_cap", 2500)
+    rel_bundle = load_extra_relationships(getattr(args, "extra_relationships", None), dataset.concept_ids, hub_cap=hub_cap, seed=args.seed)
+    lex_bundle = load_lexical_tokens(getattr(args, "synonyms_file", None), dataset.concept_ids)
+
+    if parent == "contrastive":
         points, losses = _run_transitive_sampled(
-            dag, geometry=args.geometry, dim=d, curvature=float(args.curvature), root=root,
+            dag, dataset, geometry=geom, dim=d, curvature=float(args.curvature), root=root,
             euclidean_root=args.euclidean_root, distance_scale=float(args.euclidean_distance_scale),
-            epochs=args.epochs, lr=args.learning_rate,
-            batch_size=args.batch_size, n_neg=args.negative_samples, tc_cap=tc_cap,
-            device=device, seed=args.seed,
+            epochs=args.epochs, lr=args.learning_rate, batch_size=args.batch_size,
+            n_neg=args.negative_samples, cfg=cfg, device=device, seed=args.seed,
+            prod_spec=prod_spec, rel_bundle=rel_bundle,
         )
         if not np.isfinite(points).all():
-            raise FloatingPointError("transitive_sampled produced nonfinite coordinates")
-        anchor = None if (args.geometry == "euclidean" and args.euclidean_root == "trainable") else root
+            raise FloatingPointError("contrastive (transitive) produced nonfinite coordinates")
+        anchor = None if (geom == "euclidean" and args.euclidean_root == "trainable") else root
         with torch.random.fork_rng(devices=[]):
-            model = create_embedding(n, d, args.geometry, args.curvature, anchor, args.euclidean_distance_scale)
+            model = create_embedding(n, d, geom, args.curvature, anchor, args.euclidean_distance_scale, **prod_kwargs)
         with torch.no_grad():
             model.coordinates().copy_(torch.from_numpy(points))
+        algo = (
+            "Product-space multi-hop contrastive embedding (Gu et al., ICLR 2019)"
+            if geom == "product"
+            else "Transitive-closure ancestor-masked contrastive embedding (Nickel & Kiela 2017/2018)"
+        )
         details = {
-            "algorithm": "Transitive-closure ancestor-masked sampled embedding (Nickel & Kiela 2017)",
+            "algorithm": algo,
             "transitive_closure_pairs": int(len(dag["tc_anc"])),
             "ancestor_masked_negatives": True,
+            "has_extra_relations": rel_bundle is not None,
             "epochs": args.epochs,
             "final_loss": round(float(losses[-1]), 6) if losses else None,
             "compute_device": str(device),
+            "method_params": asdict(cfg),
         }
         return model.eval(), details
 
-    if method == "entailment_cones":
-        points, losses = _run_entailment_cones(dag, dataset, args, root, device)
+    if parent == "cones":
+        points, losses = _run_entailment_cones(dag, dataset, args, cfg, root, device)
         if not np.isfinite(points).all():
-            raise FloatingPointError("entailment_cones produced nonfinite coordinates")
+            raise FloatingPointError("cones produced nonfinite coordinates")
         with torch.random.fork_rng(devices=[]):
-            model = create_embedding(n, d, "hyperbolic", args.curvature, None, args.euclidean_distance_scale)
+            model = create_embedding(n, d, geom, args.curvature, None, args.euclidean_distance_scale)
         with torch.no_grad():
             model.coordinates().copy_(torch.from_numpy(points))
+        algo = "MERU Lorentzian Entailment Cones (Desai & Nickel, ICML 2023)" if geom == "lorentz" else "Hyperbolic Entailment Cones (Ganea et al., ICML 2018)"
         details = {
-            "algorithm": "Hyperbolic Entailment Cones (Ganea et al., ICML 2018)",
-            "representation_format": "hyperbolic_entailment_cone",
-            "cone_aperture": float(args.cone_aperture),
-            "cone_margin": float(args.cone_margin),
-            "cone_distance_weight": float(args.cone_distance_weight),
+            "algorithm": algo,
+            "representation_format": "lorentz_entailment_cone" if geom == "lorentz" else "hyperbolic_entailment_cone",
+            "cone_aperture": float(cfg.aperture),
+            "cone_margin": float(cfg.margin),
+            "cone_distance_weight": float(cfg.distance_weight),
             "transitive_closure_pairs": int(len(dag["tc_anc"])),
             "epochs": args.epochs,
             "final_loss": round(float(losses[-1]), 6) if losses else None,
             "compute_device": str(device),
+            "method_params": asdict(cfg),
         }
         return model.eval(), details
 
-    points, losses = _run_gumbel_boxes(dag, args, root, device)
+    if parent == "boxes":
+        points, losses = _run_gumbel_boxes(dag, dataset, args, cfg, root, device, rel_bundle=rel_bundle)
+        if not np.isfinite(points).all():
+            raise FloatingPointError("boxes produced nonfinite coordinates")
+        with torch.random.fork_rng(devices=[]):
+            model = create_embedding(n, d, "euclidean", args.curvature, None, args.euclidean_distance_scale)
+        with torch.no_grad():
+            model.coordinates().copy_(torch.from_numpy(points))
+        algo = "Box²EL / TransBox EL++ Gumbel Boxes (WWW 2024/2025)" if rel_bundle else "Smooth Gumbel Box Embeddings (Dasgupta et al., NeurIPS 2020)"
+        details = {
+            "algorithm": algo,
+            "representation_format": "gumbel_box_center_log_delta",
+            "box_dim": d // 2,
+            "box_beta": float(cfg.beta),
+            "box_temp": float(cfg.temp),
+            "has_extra_relations": rel_bundle is not None,
+            "transitive_closure_pairs": int(len(dag["tc_anc"])),
+            "epochs": args.epochs,
+            "final_loss": round(float(losses[-1]), 6) if losses else None,
+            "compute_device": str(device),
+            "method_params": asdict(cfg),
+        }
+        return model.eval(), details
+
+    if parent == "disks":
+        points, losses = _run_disks(dag, dataset, args, cfg, root, device)
+        if not np.isfinite(points).all():
+            raise FloatingPointError("disks produced nonfinite coordinates")
+        with torch.random.fork_rng(devices=[]):
+            model = create_embedding(n, d, geom, args.curvature, None, args.euclidean_distance_scale, has_radius_column=True)
+        with torch.no_grad():
+            model.coordinates().copy_(torch.from_numpy(points))
+        algo = (
+            "Euclidean Ball / ELEm Disk Embeddings (Kulmanov et al., IJCAI 2019)"
+            if geom == "euclidean"
+            else f"Hyperbolic Disk Embeddings ({display_geometry(geom)}, Suzuki et al., ICML 2019)"
+        )
+        details = {
+            "algorithm": algo,
+            "representation_format": "disk_center_plus_radius",
+            "transitive_closure_pairs": int(len(dag["tc_anc"])),
+            "epochs": args.epochs,
+            "final_loss": round(float(losses[-1]), 6) if losses else None,
+            "compute_device": str(device),
+            "method_params": asdict(cfg),
+        }
+        return model.eval(), details
+
+    # parent == "dual_context"
+    has_disk = cfg.disk_weight > 0.0 and geom in ("euclidean", "hyperbolic", "lorentz")
+    points, losses = _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=rel_bundle, lex_bundle=lex_bundle, prod_spec=prod_spec)
     if not np.isfinite(points).all():
-        raise FloatingPointError("gumbel_boxes produced nonfinite coordinates")
+        raise FloatingPointError("dual_context produced nonfinite coordinates")
     with torch.random.fork_rng(devices=[]):
-        model = create_embedding(n, d, "euclidean", args.curvature, None, args.euclidean_distance_scale)
+        model = create_embedding(n, d, geom, args.curvature, None, args.euclidean_distance_scale,
+                                 has_radius_column=has_disk, **prod_kwargs)
     with torch.no_grad():
         model.coordinates().copy_(torch.from_numpy(points))
     details = {
-        "algorithm": "Smooth Gumbel Box Embeddings (Dasgupta et al., NeurIPS 2020)",
-        "representation_format": "gumbel_box_center_log_delta",
-        "box_dim": d // 2,
-        "box_beta": float(args.box_beta),
-        "box_temp": float(args.box_temp),
+        "algorithm": "Decoupled Dual-Context Metric-Hierarchy Embedding",
+        "representation_format": "disk_center_plus_radius" if has_disk else f"dual_context_{display_geometry(geom)}",
+        "has_extra_relations": rel_bundle is not None,
+        "has_lexical_tokens": lex_bundle is not None,
         "transitive_closure_pairs": int(len(dag["tc_anc"])),
         "epochs": args.epochs,
         "final_loss": round(float(losses[-1]), 6) if losses else None,
         "compute_device": str(device),
+        "method_params": asdict(cfg),
     }
     return model.eval(), details

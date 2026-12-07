@@ -6,15 +6,33 @@ from pathlib import Path
 import polars as pl
 import torch
 
-from context.eval import _check_points
-from context.model import create_embedding
+from context.eval import _check_points, collision_rate, effective_rank, to_linear_features
+from context.methods import normalize_geometry
+from context.model import SUPPORTED_GEOMETRIES, create_embedding
+
+_COORDINATE_MODELS = {
+    "euclidean": "euclidean",
+    "hyperbolic": "poincare_ball",
+    "lorentz": "lorentz_hyperboloid",
+    "product": "product_manifold",
+}
 
 
 def metadata(model):
-    return {"geometry": model.geometry,
-            "curvature": None if model.curvature is None else model.curvature.item(),
-            "distance_scale": getattr(model, "distance_scale", 1.0),
-            "embedding_dim": model.embedding_dim, "root_index": model.root_concept_index}
+    info = {
+        "geometry": model.geometry,
+        "curvature": None if model.curvature is None else model.curvature.item(),
+        "distance_scale": getattr(model, "distance_scale", 1.0),
+        "embedding_dim": model.embedding_dim,
+        "root_index": model.root_concept_index,
+        "has_radius_column": bool(getattr(model, "has_radius_column", False)),
+    }
+    if model.geometry == "product":
+        info["block_slices"] = [list(s) for s in model.block_slices]
+        info["block_geoms"] = list(model.block_geoms)
+        info["block_curvatures"] = [float(c) for c in model.block_curvatures]
+        info["block_weights"] = [float(w) for w in model.block_weights]
+    return info
 
 
 def save_checkpoint(path, model, args, epoch, losses):
@@ -29,8 +47,15 @@ def load_model(path, device="cpu"):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     weight = checkpoint["state_dict"]["weight"]
     with torch.random.fork_rng(devices=[]):
-        model = create_embedding(len(weight), checkpoint["embedding_dim"], checkpoint["geometry"],
-                                 checkpoint["curvature"], checkpoint["root_index"], checkpoint.get("distance_scale", 1.0))
+        model = create_embedding(
+            len(weight), checkpoint["embedding_dim"], checkpoint["geometry"],
+            checkpoint["curvature"], checkpoint["root_index"], checkpoint.get("distance_scale", 1.0),
+            block_slices=[tuple(s) for s in checkpoint["block_slices"]] if "block_slices" in checkpoint else None,
+            block_geoms=checkpoint.get("block_geoms"),
+            block_curvatures=checkpoint.get("block_curvatures"),
+            block_weights=checkpoint.get("block_weights"),
+            has_radius_column=bool(checkpoint.get("has_radius_column", False)),
+        )
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval()
 
@@ -60,7 +85,8 @@ def atomic_save(payload, path):
 
 
 def _validate_export(ids, values, info):
-    if info["geometry"] not in ("euclidean", "hyperbolic") or values.ndim != 2 or not values.is_floating_point():
+    geom = info["geometry"]
+    if geom not in SUPPORTED_GEOMETRIES or values.ndim != 2 or not values.is_floating_point():
         raise ValueError("Invalid embedding geometry or coordinates")
     if isinstance(ids, torch.Tensor):
         if ids.ndim != 1 or ids.dtype != torch.int64 or len(ids.unique()) != len(ids):
@@ -70,16 +96,25 @@ def _validate_export(ids, values, info):
     if tuple(values.shape) != (len(ids), info["dimensions"]) or info["nodes"] != len(ids):
         raise ValueError("Embedding dimensions and concept IDs disagree")
     curvature = info["effective_curvature_magnitude"]
-    if (curvature is None) != (info["geometry"] == "euclidean"):
+    expects_curvature = geom in ("hyperbolic", "lorentz")
+    if (curvature is not None) != expects_curvature:
         raise ValueError("Curvature and embedding geometry disagree")
     for key in ("root_index", "graph_root_index"):
         row = info.get(key)
         if row is not None and (not isinstance(row, int) or not 0 <= row < len(ids)):
             raise ValueError("Root row outside the embedding table")
-    if info.get("root_index") is not None and torch.count_nonzero(values[info["root_index"]]):
-        raise ValueError("The anchored root moved")
+    has_radius = info.get("representation_format") == "disk_center_plus_radius"
+    if info.get("root_index") is not None:
+        root_row = values[info["root_index"], :-1] if has_radius else values[info["root_index"]]
+        if torch.count_nonzero(root_row):
+            raise ValueError("The anchored root moved")
     for block in values.split(32768):
-        _check_points(block.double(), curvature)
+        _check_points(block.double(), curvature, geometry=geom, has_radius_column=has_radius)
+        if geom == "product" and info.get("block_slices"):
+            blk_coords = block[:, :-1] if has_radius else block
+            for (s, e), bg, bc in zip(info["block_slices"], info["block_geoms"], info["block_curvatures"]):
+                if normalize_geometry(bg) == "hyperbolic":
+                    _check_points(blk_coords[:, s:e].double(), float(bc), geometry="hyperbolic")
 
 
 def load_embedding(path, *, geometry=None, curvature=None):
@@ -93,13 +128,14 @@ def load_embedding(path, *, geometry=None, curvature=None):
             stream.seek(0)
         result = torch.load(stream, weights_only=True, map_location="cpu")
     info = result.get("metadata")
+    req_geom = normalize_geometry(geometry) if geometry is not None else None
     if info is None and expected is None and "format_version" not in result:
-        if geometry not in ("euclidean", "hyperbolic") or (geometry == "hyperbolic") != (curvature is not None):
-            raise ValueError("Declare geometry and effective Poincaré curvature for an unlabelled legacy embedding")
+        if req_geom not in ("euclidean", "hyperbolic", "lorentz") or (req_geom in ("hyperbolic", "lorentz")) != (curvature is not None):
+            raise ValueError("Declare geometry and effective curvature for an unlabelled legacy embedding")
         ids, points = result["concept_ids"], result["embeddings"]
         if isinstance(ids, torch.Tensor) and ids.ndim == 2 and ids.shape[1] == 1:
             result["concept_ids"] = ids[:, 0]
-        info = {"geometry": geometry, "effective_curvature_magnitude": curvature,
+        info = {"geometry": req_geom, "effective_curvature_magnitude": curvature,
                 "nodes": len(ids), "dimensions": points.shape[1], "provenance": "caller-supplied geometry"}
         result["metadata"] = info
     elif info is None:
@@ -113,7 +149,7 @@ def load_embedding(path, *, geometry=None, curvature=None):
         result["metadata"] = info
     elif info != expected:
         raise ValueError("Missing or mismatched embedding metadata sidecar")
-    if geometry is not None and info["geometry"] != geometry:
+    if req_geom is not None and info["geometry"] != req_geom:
         raise ValueError("Embedding geometry differs from the requested geometry")
     if curvature is not None and info["effective_curvature_magnitude"] != curvature:
         raise ValueError("Embedding curvature differs from the requested curvature")
@@ -125,8 +161,11 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
     values = model.coordinates().detach().cpu().contiguous()
     info = metadata(model)
     root = model.root_concept_index
-    if root is not None and torch.count_nonzero(values[root]):
-        raise ValueError("The anchored root moved")
+    has_radius = bool(getattr(model, "has_radius_column", False)) or (provenance or {}).get("representation_format") == "disk_center_plus_radius"
+    if root is not None:
+        root_row = values[root, :-1] if has_radius else values[root]
+        if torch.count_nonzero(root_row):
+            raise ValueError("The anchored root moved")
     if all(isinstance(i, Integral) for i in concept_ids):
         ids = torch.tensor(concept_ids, dtype=torch.long)
     elif all(isinstance(i, str) for i in concept_ids):
@@ -136,15 +175,37 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
     if len(labels) != len(ids):
         raise ValueError("Expected a display label for each concept")
     graph_root_index = root if graph_root_index is None else graph_root_index
-    manifest = {**(provenance or {}), "schema": "ohdsi-context-embedding/1", "geometry": model.geometry,
-                "coordinate_model": "poincare_ball" if model.geometry == "hyperbolic" else "euclidean",
-                "effective_curvature_magnitude": info["curvature"], "distance_scale": info["distance_scale"],
-                "dimensions": info["embedding_dim"], "nodes": len(ids), "dtype": str(values.dtype),
-                "selected_epoch": epoch, "graph_root_index": graph_root_index, "root_index": root}
+    manifest = {
+        **(provenance or {}),
+        "schema": "ohdsi-context-embedding/1",
+        "geometry": model.geometry,
+        "coordinate_model": _COORDINATE_MODELS[model.geometry],
+        "effective_curvature_magnitude": info["curvature"],
+        "distance_scale": info["distance_scale"],
+        "dimensions": info["embedding_dim"],
+        "nodes": len(ids),
+        "dtype": str(values.dtype),
+        "selected_epoch": epoch,
+        "graph_root_index": graph_root_index,
+        "root_index": root,
+    }
+    if model.geometry == "product":
+        manifest["block_slices"] = info["block_slices"]
+        manifest["block_geoms"] = info["block_geoms"]
+        manifest["block_curvatures"] = info["block_curvatures"]
+        manifest["block_weights"] = info["block_weights"]
     if model.geometry == "hyperbolic" and info["curvature"] is not None:
-        scaled_r = torch.linalg.vector_norm(values.double(), dim=-1) * (float(info["curvature"]) ** 0.5)
+        pts_ball = values[:, :-1] if manifest.get("representation_format") == "disk_center_plus_radius" else values
+        scaled_r = torch.linalg.vector_norm(pts_ball.double(), dim=-1) * (float(info["curvature"]) ** 0.5)
         manifest["max_scaled_radius"] = round(float(scaled_r.max().item()), 6) if len(scaled_r) else 0.0
         manifest["boundary_saturated_gt_0_99_frac"] = round(float((scaled_r > 0.99).double().mean().item()), 6) if len(scaled_r) else 0.0
+    # Downstream representation health diagnostics
+    if len(values) >= 2:
+        lin = to_linear_features(values, model.geometry, info["curvature"], manifest)
+        erank, erank_ratio = effective_rank(lin)
+        manifest["effective_rank"] = round(erank, 3)
+        manifest["effective_rank_ratio"] = round(erank_ratio, 4)
+        manifest["exact_collision_frac"] = round(collision_rate(values), 5)
     _validate_export(ids, values, manifest)
     output = folder / "embedding.pt"
     atomic_save({"format_version": 1, **info, "graph_root_index": graph_root_index, "epoch": epoch,

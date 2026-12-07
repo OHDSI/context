@@ -1,0 +1,938 @@
+"""Orthogonal Geometry & Hierarchical Method Registry for OHDSI/context.
+
+Architecture:
+  Axis 1 — 4 Independent Geometries (`--geometry` + optional `--geometry_param`):
+    - `euclidean`                  : Flat R^d (L2 distance)
+    - `poincare` (alias `hyperbolic`): Hyperbolic space in Poincaré ball coordinates B_c^d
+    - `lorentz`                    : Hyperbolic space in Lorentz hyperboloid coordinates L_c^d
+    - `product`                    : Mixed-curvature Riemannian product M_1 x M_2 x ...
+
+  Axis 2 — 3-Level Method Hierarchy (`METHOD_FAMILIES` -> `PARENT_METHODS` -> `METHOD_PRESETS`):
+    6 Families -> 13 Canonical Parent Methods -> 14 Named Parameter Presets (legacy aliases).
+    Every method uses ONE consistent sub-parameter API:
+      - CLI repeatable `--param key=value`
+      - CLI/Python `--method_params '{"key": value}'`
+      - All legacy flat CLI flags preserved 100% for backward compatibility.
+"""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass, fields
+from typing import Any, Dict, Iterable, Mapping, Tuple, Type
+
+
+# ---------------------------------------------------------------------------
+# Axis 1: Independent Geometries
+# ---------------------------------------------------------------------------
+
+CANONICAL_GEOMETRIES: Tuple[str, ...] = ("euclidean", "hyperbolic", "lorentz", "product")
+
+GEOMETRY_ALIASES: Dict[str, str] = {
+    "euclidean": "euclidean",
+    "poincare": "hyperbolic",
+    "hyperbolic": "hyperbolic",
+    "lorentz": "lorentz",
+    "product": "product",
+    "both": "both",
+}
+
+GEOMETRY_DESCRIPTIONS: Dict[str, str] = {
+    "euclidean": "Flat R^d with straight-line L2 distance (directly ready for linear probes, trees, and MLPs).",
+    "poincare": "Hyperbolic space in Poincaré ball coordinates B_c^d (||x|| < 1/sqrt(c); alias: 'hyperbolic').",
+    "lorentz": "Hyperbolic space in unbounded Lorentz hyperboloid coordinates L_c^d (exact isometry of Poincaré, zero boundary clamping).",
+    "product": "Mixed-curvature Riemannian product manifold combining arbitrary euclidean, poincare, and lorentz blocks via --geometry_param.",
+}
+
+_PRODUCT_GEOM_KEYS = frozenset({"blocks", "block_geometries", "block_dims", "block_curvatures", "block_weights"})
+
+
+def normalize_geometry(geometry: str | None) -> str:
+    """Normalize geometry aliases (notably 'poincare' -> canonical internal 'hyperbolic')."""
+    if geometry is None:
+        return "hyperbolic"
+    key = str(geometry).strip().lower()
+    if key not in GEOMETRY_ALIASES:
+        raise ValueError(
+            f"Unknown geometry {geometry!r}. Choose from: euclidean, poincare (alias: hyperbolic), lorentz, product, or both."
+        )
+    return GEOMETRY_ALIASES[key]
+
+
+def display_geometry(geometry: str) -> str:
+    return "poincare" if geometry == "hyperbolic" else geometry
+
+
+@dataclass
+class ProductGeometryConfig:
+    """Independent geometry specification for `--geometry product`."""
+    blocks: str | None = None  # Compact form: e.g. "poincare:16@0.05,lorentz:32@0.05,euclidean:16"
+    block_geometries: str = "lorentz,euclidean"
+    block_dims: str = "auto"
+    block_curvatures: str = "auto"
+    block_weights: str = "auto"
+
+    def parse_blocks(self, total_dim: int) -> Tuple[list[tuple[int, int]], list[str], list[float], list[float]]:
+        if total_dim < 1:
+            raise ValueError("embedding_dim must be positive")
+        if self.blocks:
+            # Parse compact syntax: "geom[:dim][@curv][*weight],..."
+            geoms, dims, curvs, weights = [], [], [], []
+            has_explicit_dim = False
+            for raw_item in self.blocks.split(","):
+                item = raw_item.strip()
+                if not item:
+                    continue
+                w = 1.0
+                if "*" in item:
+                    item, w_s = item.rsplit("*", 1)
+                    w = float(w_s.strip())
+                c_val: float | None = None
+                if "@" in item:
+                    item, c_s = item.rsplit("@", 1)
+                    c_val = float(c_s.strip())
+                d_val: int | None = None
+                if ":" in item:
+                    item, d_s = item.split(":", 1)
+                    d_val = int(d_s.strip())
+                    has_explicit_dim = True
+                g = normalize_geometry(item)
+                if g not in ("euclidean", "hyperbolic", "lorentz"):
+                    raise ValueError(f"Unsupported product block geometry {item!r}; choose euclidean, poincare, or lorentz")
+                geoms.append(g)
+                dims.append(d_val)
+                curvs.append(0.0 if g == "euclidean" else (0.05 if c_val is None else c_val))
+                weights.append(w)
+            if not geoms:
+                raise ValueError("product geometry 'blocks' must be nonempty")
+            if has_explicit_dim:
+                if any(d is None for d in dims):
+                    raise ValueError("Specify dimensions on either all blocks or none in product 'blocks'")
+                dims_i = [int(d) for d in dims]  # type: ignore[arg-type]
+            else:
+                base, rem = divmod(total_dim, len(geoms))
+                dims_i = [base + (1 if i < rem else 0) for i in range(len(geoms))]
+            if sum(dims_i) != total_dim or any(d < 1 for d in dims_i):
+                raise ValueError(f"Product block dims {dims_i} must be positive and sum to embedding_dim ({total_dim})")
+            for g, c in zip(geoms, curvs):
+                if g != "euclidean" and (not math.isfinite(c) or c <= 0):
+                    raise ValueError(f"Curved product block ({display_geometry(g)}) requires finite positive curvature, got {c}")
+            if any(not math.isfinite(w) or w <= 0 for w in weights):
+                raise ValueError("Product block weights must be finite positive floats")
+            slices, off = [], 0
+            for d in dims_i:
+                slices.append((off, off + d))
+                off += d
+            return slices, geoms, curvs, weights
+
+        raw_geoms = [g.strip().lower() for g in self.block_geometries.split(",") if g.strip()]
+        if not raw_geoms:
+            raise ValueError("product geometry 'block_geometries' must be nonempty")
+        geoms = []
+        for g in raw_geoms:
+            ng = normalize_geometry(g)
+            if ng not in ("hyperbolic", "lorentz", "euclidean"):
+                raise ValueError(f"Unsupported product block geometry {g!r}; choose euclidean, poincare (hyperbolic), or lorentz")
+            geoms.append(ng)
+        if self.block_dims.strip().lower() == "auto":
+            base, rem = divmod(total_dim, len(geoms))
+            dims_i = [base + (1 if i < rem else 0) for i in range(len(geoms))]
+            if any(d < 1 for d in dims_i):
+                raise ValueError(f"embedding_dim ({total_dim}) must be >= number of product blocks ({len(geoms)})")
+        else:
+            dims_i = [int(x.strip()) for x in self.block_dims.split(",") if x.strip()]
+            if len(dims_i) != len(geoms) or sum(dims_i) != total_dim or any(d < 1 for d in dims_i):
+                raise ValueError(
+                    f"product 'block_dims' ({dims_i}) must match block_geometries ({len(geoms)}) and sum to embedding_dim ({total_dim})"
+                )
+        if self.block_curvatures.strip().lower() == "auto":
+            curvs = [0.0 if g == "euclidean" else 0.05 for g in geoms]
+        else:
+            curvs = [float(x.strip()) for x in self.block_curvatures.split(",") if x.strip()]
+            if len(curvs) == 1:
+                curvs = curvs * len(geoms)
+        if len(curvs) != len(geoms):
+            raise ValueError("product 'block_curvatures' count must match block_geometries")
+        for g, c in zip(geoms, curvs):
+            if g != "euclidean" and (not math.isfinite(c) or c <= 0):
+                raise ValueError(f"Curved product block ({display_geometry(g)}) requires finite positive curvature, got {c}")
+        if self.block_weights.strip().lower() == "auto":
+            weights = [1.0] * len(geoms)
+        else:
+            weights = [float(x.strip()) for x in self.block_weights.split(",") if x.strip()]
+            if len(weights) == 1:
+                weights = weights * len(geoms)
+        if len(weights) != len(geoms) or any((not math.isfinite(w) or w <= 0) for w in weights):
+            raise ValueError("product 'block_weights' must be finite positive floats matching block_geometries")
+        slices, off = [], 0
+        for d in dims_i:
+            slices.append((off, off + d))
+            off += d
+        return slices, geoms, curvs, weights
+
+
+def resolve_product_geometry(args: Any) -> Tuple[list[tuple[int, int]], list[str], list[float], list[float]]:
+    """Resolve `--geometry product` factor blocks from `--geometry_param` (and fallback product keys in `--param`)."""
+    raw = parse_param_overrides(None, getattr(args, "geometry_param", None))
+    # Also accept product block keys supplied via --method_params / --param for ergonomic compatibility
+    m_over = parse_param_overrides(getattr(args, "method_params", None), getattr(args, "param", None))
+    merged: Dict[str, Any] = {}
+    for k, v in m_over.items():
+        if k in _PRODUCT_GEOM_KEYS:
+            merged[k] = v
+    for k, v in raw.items():
+        if k not in _PRODUCT_GEOM_KEYS:
+            raise ValueError(f"Unknown --geometry_param {k!r}. Allowed: {', '.join(sorted(_PRODUCT_GEOM_KEYS))}")
+        merged[k] = v
+    cfg = ProductGeometryConfig(**merged)
+    return cfg.parse_blocks(int(getattr(args, "embedding_dim", 16)))
+
+
+# ---------------------------------------------------------------------------
+# Axis 2: Typed Sub-Parameter Configs for the 13 Canonical Parent Methods
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ContrastiveConfig:
+    """Parent method: Metric & Contrastive distance learning (Nickel & Kiela 2017/2018; Gu 2019)."""
+    pairs: str = "direct"  # "direct" (1-hop `sampled`) | "transitive" (multi-hop `transitive_sampled` / `product_manifold`)
+    temperature: float = 1.0
+    hop_weighting: str = "none"  # "none" | "inverse"
+    target_distance_weight: float = 0.0
+    radial_order_weight: float = 0.0
+    stress_weight: float = 0.0
+    hard_negative_fraction: float = 0.0
+    riemannian_grad: bool = True
+    init_mode: str = "random"  # "random" | "landmark"
+    landmarks: int = 256
+    max_hop: int = 8
+    samples_per_epoch: int | None = None
+    hub_cap: int = 2500
+
+    def validate(self) -> None:
+        if self.pairs not in ("direct", "transitive"):
+            raise ValueError("contrastive 'pairs' must be 'direct' or 'transitive'")
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("contrastive 'temperature' must be finite and positive")
+        if self.hop_weighting not in ("none", "inverse"):
+            raise ValueError("contrastive 'hop_weighting' must be 'none' or 'inverse'")
+        if self.init_mode not in ("random", "landmark"):
+            raise ValueError("contrastive 'init_mode' must be 'random' or 'landmark'")
+        for name in ("target_distance_weight", "radial_order_weight", "stress_weight"):
+            val = getattr(self, name)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"contrastive '{name}' must be finite and nonnegative")
+        if not (0.0 <= self.hard_negative_fraction <= 1.0):
+            raise ValueError("contrastive 'hard_negative_fraction' must lie in [0, 1]")
+        if self.max_hop < 1 or self.landmarks < 2 or self.hub_cap < 2:
+            raise ValueError("contrastive requires max_hop >= 1, landmarks >= 2, hub_cap >= 2")
+        if self.samples_per_epoch is not None and self.samples_per_epoch < 0:
+            raise ValueError("contrastive 'samples_per_epoch' must be nonnegative")
+
+
+@dataclass
+class DualContextConfig:
+    """Parent method: Decoupled Dual-Context Metric-Hierarchy (Anc2Vec + Stress + Radial IC/Depth + Optional EL++/Lexical)."""
+    ancestor_weight: float = 1.0
+    local_weight: float = 1.0
+    temperature: float = 0.22
+    stress_weight: float = 1.2
+    depth_weight: float = 0.55
+    relation_weight: float = 1.0
+    relation_pair_weight: float = 0.14
+    lexical_weight: float = 0.25
+    disk_weight: float = 0.0  # >0 attaches an explicit disk radius column on any geometry!
+    disk_margin: float = 0.5
+    riemannian_grad: bool = True
+    landmarks: int = 256
+    max_hop: int = 6
+    hub_cap: int = 2500
+    samples_per_epoch: int | None = None
+
+    def validate(self) -> None:
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("dual_context 'temperature' must be finite and positive")
+        if not math.isfinite(self.disk_margin) or self.disk_margin <= 0:
+            raise ValueError("dual_context 'disk_margin' must be finite and positive")
+        for name in (
+            "ancestor_weight", "local_weight", "stress_weight", "depth_weight",
+            "relation_weight", "relation_pair_weight", "lexical_weight", "disk_weight",
+        ):
+            val = getattr(self, name)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"dual_context '{name}' must be finite and nonnegative")
+        if self.landmarks < 2 or self.max_hop < 1 or self.hub_cap < 2:
+            raise ValueError("dual_context requires landmarks >= 2, max_hop >= 1, hub_cap >= 2")
+        if self.samples_per_epoch is not None and self.samples_per_epoch < 0:
+            raise ValueError("dual_context 'samples_per_epoch' must be nonnegative")
+
+
+@dataclass
+class ConesConfig:
+    """Parent method: Hyperbolic Entailment Cones (Poincaré Ganea 2018 or Lorentz MERU 2023)."""
+    aperture: float = 0.1
+    margin: float = 0.25
+    distance_weight: float = 0.15
+    stress_weight: float = 0.0
+    temperature: float = 1.0
+    hard_negative_fraction: float = 0.5
+    riemannian_grad: bool = True
+    init_mode: str = "transitive"  # "transitive" | "landmark" | "random"
+    landmarks: int = 256
+    samples_per_epoch: int | None = None
+
+    def validate(self) -> None:
+        if not (0.0 < self.aperture < 0.9):
+            raise ValueError("cones 'aperture' must lie in (0, 0.9)")
+        if not math.isfinite(self.margin) or self.margin <= 0:
+            raise ValueError("cones 'margin' must be finite and positive")
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("cones 'temperature' must be finite and positive")
+        for name in ("distance_weight", "stress_weight"):
+            val = getattr(self, name)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"cones '{name}' must be finite and nonnegative")
+        if not (0.0 <= self.hard_negative_fraction <= 1.0):
+            raise ValueError("cones 'hard_negative_fraction' must lie in [0, 1]")
+        if self.init_mode not in ("transitive", "landmark", "random"):
+            raise ValueError("cones 'init_mode' must be 'transitive', 'landmark', or 'random'")
+        if self.landmarks < 2:
+            raise ValueError("cones 'landmarks' must be >= 2")
+        if self.samples_per_epoch is not None and self.samples_per_epoch < 0:
+            raise ValueError("cones 'samples_per_epoch' must be nonnegative")
+
+
+@dataclass
+class DisksConfig:
+    """Parent method: Ball / Disk Region Containment in Euclidean (ELEm), Poincaré, or Lorentz (Suzuki 2019)."""
+    margin: float = 0.5
+    distance_weight: float = 0.8
+    stress_weight: float = 0.7
+    temperature: float = 0.25
+    hard_negative_fraction: float = 0.5
+    riemannian_grad: bool = True
+    init_mode: str = "landmark"  # "landmark" | "random"
+    landmarks: int = 256
+    max_hop: int = 5
+    samples_per_epoch: int | None = None
+
+    def validate(self) -> None:
+        if not math.isfinite(self.margin) or self.margin <= 0:
+            raise ValueError("disks 'margin' must be finite and positive")
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("disks 'temperature' must be finite and positive")
+        for name in ("distance_weight", "stress_weight"):
+            val = getattr(self, name)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"disks '{name}' must be finite and nonnegative")
+        if not (0.0 <= self.hard_negative_fraction <= 1.0):
+            raise ValueError("disks 'hard_negative_fraction' must lie in [0, 1]")
+        if self.init_mode not in ("landmark", "random"):
+            raise ValueError("disks 'init_mode' must be 'landmark' or 'random'")
+        if self.landmarks < 2 or self.max_hop < 1:
+            raise ValueError("disks requires landmarks >= 2 and max_hop >= 1")
+        if self.samples_per_epoch is not None and self.samples_per_epoch < 0:
+            raise ValueError("disks 'samples_per_epoch' must be nonnegative")
+
+
+@dataclass
+class BoxesConfig:
+    """Parent method: Smooth Gumbel Box Embeddings (Dasgupta 2020) & Box²EL/TransBox (WWW 2024/2025)."""
+    beta: float = 0.05
+    temp: float = 0.25
+    center_metric_weight: float = 0.0
+    stress_weight: float = 0.0
+    relation_weight: float = 0.6
+    relation_pair_weight: float = 0.3
+    temperature: float = 0.25
+    hard_negative_fraction: float = 0.5
+    landmarks: int = 256
+    samples_per_epoch: int | None = None
+
+    def validate(self) -> None:
+        if not math.isfinite(self.beta) or self.beta <= 0:
+            raise ValueError("boxes 'beta' must be finite and positive")
+        if not math.isfinite(self.temp) or self.temp <= 0:
+            raise ValueError("boxes 'temp' must be finite and positive")
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("boxes 'temperature' must be finite and positive")
+        for name in ("center_metric_weight", "stress_weight", "relation_weight", "relation_pair_weight"):
+            val = getattr(self, name)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"boxes '{name}' must be finite and nonnegative")
+        if not (0.0 <= self.hard_negative_fraction <= 1.0):
+            raise ValueError("boxes 'hard_negative_fraction' must lie in [0, 1]")
+        if self.landmarks < 2:
+            raise ValueError("boxes 'landmarks' must be >= 2")
+        if self.samples_per_epoch is not None and self.samples_per_epoch < 0:
+            raise ValueError("boxes 'samples_per_epoch' must be nonnegative")
+
+
+@dataclass
+class OrderConfig:
+    """Parent method: Coordinate-wise Partial Order (random topological sorts or learned Vendrov cones)."""
+    mode: str = "linext"  # "linext" | "vendrov"
+    margin: float = 0.2
+    epochs: int = 30
+    lr: float = 0.02
+    local_pull_weight: float = 0.05
+    hard_negative_fraction: float = 0.5
+    samples_per_epoch: int | None = None
+
+    def validate(self) -> None:
+        if self.mode not in ("linext", "vendrov"):
+            raise ValueError("order 'mode' must be 'linext' or 'vendrov'")
+        if not math.isfinite(self.margin) or self.margin <= 0:
+            raise ValueError("order 'margin' must be finite and positive")
+        if self.epochs < 1 or not math.isfinite(self.lr) or self.lr <= 0:
+            raise ValueError("order 'epochs' >= 1 and positive finite 'lr' required")
+        if not math.isfinite(self.local_pull_weight) or self.local_pull_weight < 0:
+            raise ValueError("order 'local_pull_weight' must be finite and nonnegative")
+        if not (0.0 <= self.hard_negative_fraction <= 1.0):
+            raise ValueError("order 'hard_negative_fraction' must lie in [0, 1]")
+
+
+@dataclass
+class LandmarkConfig:
+    """Parent method: Shortest-Path Landmark Projection (LMDS / L-Hydra / Hydra+ across all 4 geometries)."""
+    landmarks: int | None = None
+    edge_length: float | None = None
+    refine_epochs: int = 0  # 0 = pure closed-form LMDS / L-Hydra; >0 = Hydra+ local refinement
+    refine_lr: float = 0.025
+    temperature: float = 0.22
+    stress_weight: float = 0.8
+    hard_negative_fraction: float = 0.0
+    jitter: float = 0.01
+
+    def validate(self) -> None:
+        if self.landmarks is not None and self.landmarks < 2:
+            raise ValueError("landmark 'landmarks' must be >= 2")
+        if self.edge_length is not None and (not math.isfinite(self.edge_length) or self.edge_length <= 0):
+            raise ValueError("landmark 'edge_length' must be finite and positive")
+        if self.refine_epochs < 0:
+            raise ValueError("landmark 'refine_epochs' must be nonnegative")
+        if not math.isfinite(self.refine_lr) or self.refine_lr <= 0:
+            raise ValueError("landmark 'refine_lr' must be finite and positive")
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("landmark 'temperature' must be finite and positive")
+        if not math.isfinite(self.stress_weight) or self.stress_weight < 0:
+            raise ValueError("landmark 'stress_weight' must be finite and nonnegative")
+        if not (0.0 <= self.hard_negative_fraction <= 1.0):
+            raise ValueError("landmark 'hard_negative_fraction' must lie in [0, 1]")
+        if not math.isfinite(self.jitter) or self.jitter < 0:
+            raise ValueError("landmark 'jitter' must be finite and nonnegative")
+
+
+@dataclass
+class WalksConfig:
+    """Parent method: Random-Walk Skip-Gram (DeepWalk, node2vec, degree-penalized walks, and OWL2Vec*)."""
+    walks_per_node: int = 4
+    walk_length: int = 24
+    window: int = 5
+    epochs: int = 5
+    negatives: int = 5
+    fresh_epochs: bool = False
+    return_p: float = 1.0
+    inout_q: float = 1.0
+    objective: str = "auto"  # "auto" (HS when uniform & no penalty/extras) | "hs" | "ns"
+    degree_penalty: float = 0.0
+    subsample: float = 0.0
+    include_relations: bool = True
+    include_lexical: bool = True
+    hub_cap: int = 2500
+
+    def validate(self) -> None:
+        if not 2 <= self.walk_length <= 10000 or not 1 <= self.window < self.walk_length:
+            raise ValueError("walk_length must be 2-10000 and window must be positive and smaller than walk_length")
+        if min(self.walks_per_node, self.epochs) < 1:
+            raise ValueError("walks_per_node and epochs must be positive")
+        if self.negatives < 0:
+            raise ValueError("negatives must be nonnegative")
+        if self.objective not in ("auto", "hs", "ns"):
+            raise ValueError("walks 'objective' must be 'auto', 'hs', or 'ns'")
+        if self.objective == "ns" and self.negatives < 1:
+            raise ValueError("walks with negative sampling ('ns' / node2vec) requires positive walk_negatives")
+        if not all(math.isfinite(x) and x > 0 and math.isfinite(1.0 / x) for x in (self.return_p, self.inout_q)):
+            raise ValueError("return_p and inout_q must be finite and positive with finite reciprocals")
+        if not math.isfinite(self.degree_penalty) or not (0.0 <= self.degree_penalty <= 2.0):
+            raise ValueError("degree_penalty must lie in [0, 2]")
+        if not math.isfinite(self.subsample) or not (0.0 <= self.subsample < 1.0):
+            raise ValueError("subsample must lie in [0, 1)")
+        if self.hub_cap < 2:
+            raise ValueError("hub_cap must be >= 2")
+
+
+@dataclass
+class SVDConfig:
+    """Parent method: Closed-Form Matrix Factorization SVD (adjacency, IC-weighted TC, Katz HOPE, STRAP-PPR)."""
+    matrix: str = "ic_tc"  # "adjacency" | "ic_tc" | "katz" | "ppr"
+    svd_iterations: int = 3
+    # adjacency options
+    normalize: bool = False
+    two_hop_weight: float = 0.5
+    row_normalize: bool = True
+    # ic_tc options
+    ic_gamma: float = 1.5
+    ic_norm_scale: float = 0.7
+    # katz / ppr (HOPE / STRAP) options
+    katz_beta: float = 0.1
+    ppr_alpha: float = 0.25
+    ppr_steps: int = 8
+    mode: str | None = None  # optional legacy alias inside hope: "katz" | "strap_ppr"
+
+    def validate(self) -> None:
+        if self.mode is not None:
+            if self.mode == "katz":
+                self.matrix = "katz"
+            elif self.mode == "strap_ppr":
+                self.matrix = "ppr"
+            else:
+                raise ValueError("hope 'mode' must be 'katz' or 'strap_ppr'")
+        if self.matrix not in ("adjacency", "ic_tc", "katz", "ppr"):
+            raise ValueError("svd 'matrix' must be 'adjacency', 'ic_tc', 'katz', or 'ppr'")
+        if self.svd_iterations < 0:
+            raise ValueError("svd 'svd_iterations' must be nonnegative")
+        if not math.isfinite(self.two_hop_weight) or self.two_hop_weight < 0:
+            raise ValueError("svd 'two_hop_weight' must be finite and nonnegative")
+        if not math.isfinite(self.ic_gamma) or self.ic_gamma < 0:
+            raise ValueError("svd 'ic_gamma' must be finite and nonnegative")
+        if not math.isfinite(self.ic_norm_scale) or not (0.0 <= self.ic_norm_scale <= 1.0):
+            raise ValueError("svd 'ic_norm_scale' must lie in [0, 1]")
+        if not math.isfinite(self.katz_beta) or self.katz_beta <= 0:
+            raise ValueError("svd 'katz_beta' must be finite and positive")
+        if not (0.0 < self.ppr_alpha < 1.0) or self.ppr_steps < 1:
+            raise ValueError("svd 'ppr_alpha' must lie in (0, 1) and 'ppr_steps' >= 1")
+
+
+@dataclass
+class LaplacianConfig:
+    """Parent method: Laplacian Eigenmaps (bottom eigenvectors of symmetric normalized Laplacian)."""
+    tolerance: float = 1e-5
+    iterations: int = 300
+
+    def validate(self) -> None:
+        if not (0.0 < self.tolerance < 1.0 and self.iterations > 0):
+            raise ValueError("laplacian requires tolerance in (0, 1) and positive iterations")
+
+
+@dataclass
+class DiffusionConfig:
+    """Parent method: Closed-Form Random-Feature Graph Diffusion (FastRP or directed Ancestor pooling)."""
+    mode: str = "fastrp"  # "fastrp" | "ancestor"
+    diffusion_steps: int = 3
+    # fastrp options
+    degree_exponent: float = -0.5
+    identity_mix: float = 0.0
+    hop_weighting: str = "uniform"  # "uniform" | "geometric"
+    per_hop_normalize: bool = False
+    # ancestor options
+    decay: float = 0.5
+    mix: float = 0.5
+
+    def validate(self) -> None:
+        if self.mode not in ("fastrp", "ancestor"):
+            raise ValueError("diffusion 'mode' must be 'fastrp' or 'ancestor'")
+        if self.diffusion_steps < 1:
+            raise ValueError("diffusion 'diffusion_steps' must be positive")
+        if not math.isfinite(self.degree_exponent):
+            raise ValueError("diffusion 'degree_exponent' must be finite")
+        if not (0.0 <= self.identity_mix <= 1.0):
+            raise ValueError("diffusion 'identity_mix' must lie in [0, 1]")
+        if self.hop_weighting not in ("uniform", "geometric"):
+            raise ValueError("diffusion 'hop_weighting' must be 'uniform' or 'geometric'")
+        if not (0.0 <= self.mix <= 1.0 and 0.0 < self.decay <= 1.0):
+            raise ValueError("ancestor 'mix' (ancestor_mix) must lie in [0, 1] and 'decay' (ancestor_decay) in (0, 1]")
+
+
+@dataclass
+class AutoencoderConfig:
+    """Parent method: Graph Neural Autoencoder (2-layer GCN dot decoder or APPNP residual + Cosine InfoNCE)."""
+    hidden: int = 32
+    epochs: int = 50
+    lr: float = 0.01
+    edge_budget: int = 32768
+    negatives: int = 1
+    decoder: str = "dot"  # "dot" | "cosine_infonce"
+    appnp_alpha: float = 0.35
+    appnp_steps: int = 2
+    temperature: float = 0.12
+
+    def validate(self) -> None:
+        if self.decoder not in ("dot", "cosine_infonce"):
+            raise ValueError("autoencoder 'decoder' must be 'dot' or 'cosine_infonce'")
+        if min(self.hidden, self.epochs, self.edge_budget, self.negatives) < 1:
+            raise ValueError("autoencoder hidden, epochs, edge_budget, negatives must be positive")
+        if not math.isfinite(self.lr) or self.lr <= 0:
+            raise ValueError("autoencoder 'lr' must be finite and positive")
+        if not (0.0 < self.appnp_alpha < 1.0) or self.appnp_steps < 1:
+            raise ValueError("autoencoder 'appnp_alpha' in (0, 1) and 'appnp_steps' >= 1 required")
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("autoencoder 'temperature' must be finite and positive")
+
+
+@dataclass
+class RandomConfig:
+    """Null control: seeded Gaussian vectors keyed by concept ID (edge-independent)."""
+    def validate(self) -> None:
+        pass
+
+
+# Backward-compatible class aliases
+SampledConfig = ContrastiveConfig
+TransitiveSampledConfig = ContrastiveConfig
+EntailmentConesConfig = ConesConfig
+HyperbolicDiskConfig = DisksConfig
+GumbelBoxesConfig = BoxesConfig
+WalkConfig = WalksConfig
+FastRPConfig = DiffusionConfig
+AncestorConfig = DiffusionConfig
+HopeConfig = SVDConfig
+AdjacencySVDConfig = SVDConfig
+ICTCSVDConfig = SVDConfig
+GraphAutoencoderConfig = AutoencoderConfig
+ProductManifoldConfig = ProductGeometryConfig
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical Registry: 6 Families -> 13 Canonical Parents -> 14 Presets
+# ---------------------------------------------------------------------------
+
+METHOD_FAMILIES: Dict[str, str] = {
+    "contrastive": "Metric & Contrastive Learning (pull connected pairs closer than negatives in any geometry)",
+    "region": "Asymmetric Region & Partial-Order Embeddings (directed containment via cones, disks, boxes, or orthants)",
+    "landmark": "Shortest-Path Landmark Projection (spectral MDS / L-Hydra with optional Hydra+ local refinement)",
+    "walks": "Random-Walk Skip-Gram (DeepWalk, node2vec, degree-penalized walks, and OWL2Vec*)",
+    "spectral": "Closed-Form Spectral Factorization & Diffusion (SVD of proximity matrices, Laplacian, FastRP, Ancestor)",
+    "neural": "Graph Neural Autoencoder & Null Controls (GCN / APPNP-InfoNCE and random identity control)",
+}
+
+
+@dataclass(frozen=True)
+class MethodSpec:
+    name: str
+    family: str
+    geometries: Tuple[str, ...]
+    config_cls: Type[Any]
+    legacy_arg_map: Mapping[str, str]
+    description: str
+
+
+@dataclass(frozen=True)
+class MethodPreset:
+    name: str
+    parent: str
+    preset_params: Mapping[str, Any]
+    description: str
+    geometries_override: Tuple[str, ...] | None = None
+    ignored_legacy_args: Tuple[str, ...] = ()
+
+
+PARENT_METHODS: Dict[str, MethodSpec] = {
+    # 1. Contrastive & Metric
+    "contrastive": MethodSpec(
+        "contrastive", "contrastive", ("euclidean", "hyperbolic", "lorentz", "product", "both"), ContrastiveConfig,
+        {"transitive_samples_per_epoch": "samples_per_epoch", "landmarks": "landmarks"},
+        "Nickel & Kiela contrastive distance learning (pairs=direct or pairs=transitive) across all 4 geometries.",
+    ),
+    "dual_context": MethodSpec(
+        "dual_context", "contrastive", ("euclidean", "hyperbolic", "lorentz", "product"), DualContextConfig,
+        {"transitive_samples_per_epoch": "samples_per_epoch", "landmarks": "landmarks"},
+        "Decoupled Dual-Context Metric-Hierarchy (Anc2Vec + stress + radial IC/depth + optional EL++/lexical) across all 4 geometries.",
+    ),
+    # 2. Asymmetric Regions & Partial Order
+    "cones": MethodSpec(
+        "cones", "region", ("hyperbolic", "lorentz"), ConesConfig,
+        {"cone_aperture": "aperture", "cone_margin": "margin", "cone_distance_weight": "distance_weight",
+         "transitive_samples_per_epoch": "samples_per_epoch", "landmarks": "landmarks"},
+        "Hyperbolic entailment cones in Poincaré ball (Ganea 2018) or Lorentz hyperboloid (MERU, Desai & Nickel 2023).",
+    ),
+    "disks": MethodSpec(
+        "disks", "region", ("euclidean", "hyperbolic", "lorentz"), DisksConfig,
+        {"transitive_samples_per_epoch": "samples_per_epoch", "landmarks": "landmarks"},
+        "Ball / Disk containment (center + radius) in Euclidean (ELEm), Poincaré, or Lorentz space (Suzuki ICML 2019).",
+    ),
+    "boxes": MethodSpec(
+        "boxes", "region", ("euclidean",), BoxesConfig,
+        {"box_beta": "beta", "box_temp": "temp", "transitive_samples_per_epoch": "samples_per_epoch",
+         "landmarks": "landmarks"},
+        "Smooth Gumbel Box embeddings (Dasgupta 2020) with optional center metric and Box²EL/TransBox EL++ role bumps.",
+    ),
+    "order": MethodSpec(
+        "order", "region", ("euclidean",), OrderConfig,
+        {"transitive_samples_per_epoch": "samples_per_epoch"},
+        "Coordinate-wise partial order: random topological sorts (mode=linext) or learned Vendrov cones (mode=vendrov).",
+    ),
+    # 3. Landmark Projection
+    "landmark": MethodSpec(
+        "landmark", "landmark", ("euclidean", "hyperbolic", "lorentz", "product", "both"), LandmarkConfig,
+        {"landmarks": "landmarks", "landmark_edge_length": "edge_length"},
+        "Closed-form Landmark MDS / L-Hydra across all 4 geometries with optional Hydra+ refinement (refine_epochs>0).",
+    ),
+    # 4. Random Walks
+    "walks": MethodSpec(
+        "walks", "walks", ("euclidean",), WalksConfig,
+        {"walks_per_node": "walks_per_node", "walk_length": "walk_length", "walk_window": "window",
+         "walk_epochs": "epochs", "walk_negatives": "negatives", "walk_fresh_epochs": "fresh_epochs",
+         "return_p": "return_p", "inout_q": "inout_q"},
+        "Skip-Gram random walks unifying DeepWalk (p=1,q=1), node2vec (p,q), anti-hub walks, and OWL2Vec*.",
+    ),
+    # 5. Closed-Form Spectral & Diffusion
+    "svd": MethodSpec(
+        "svd", "spectral", ("euclidean",), SVDConfig,
+        {"svd_iterations": "svd_iterations", "katz_beta": "katz_beta"},
+        "Closed-form SVD of graph operators: matrix=ic_tc (IC-TC-SVD), adjacency (raw/2-hop), katz (HOPE), or ppr (STRAP-PPR).",
+    ),
+    "laplacian": MethodSpec(
+        "laplacian", "spectral", ("euclidean",), LaplacianConfig,
+        {"spectral_tolerance": "tolerance", "spectral_iterations": "iterations"},
+        "Laplacian Eigenmaps (bottom eigenvectors of symmetric normalized graph Laplacian).",
+    ),
+    "diffusion": MethodSpec(
+        "diffusion", "spectral", ("euclidean",), DiffusionConfig,
+        {"diffusion_steps": "diffusion_steps", "degree_exponent": "degree_exponent",
+         "fastrp_identity_mix": "identity_mix", "ancestor_decay": "decay", "ancestor_mix": "mix"},
+        "Closed-form feature diffusion: mode=fastrp (undirected ternary) or mode=ancestor (directed parent pooling).",
+    ),
+    # 6. Neural GAE & Null Control
+    "autoencoder": MethodSpec(
+        "autoencoder", "neural", ("euclidean",), AutoencoderConfig,
+        {"gae_hidden": "hidden", "gae_epochs": "epochs", "gae_lr": "lr",
+         "gae_edge_budget": "edge_budget", "gae_negatives": "negatives"},
+        "Graph Autoencoder: 2-layer GCN dot decoder (decoder=dot) or APPNP residual + Cosine InfoNCE (decoder=cosine_infonce).",
+    ),
+    "random": MethodSpec(
+        "random", "neural", ("euclidean",), RandomConfig,
+        {},
+        "Zero-structure Gaussian null control keyed by concept ID.",
+    ),
+}
+
+
+METHOD_PRESETS: Dict[str, MethodPreset] = {
+    "sampled": MethodPreset("sampled", "contrastive", {"pairs": "direct"}, "1-hop contrastive distance preset (Nickel & Kiela)."),
+    "transitive_sampled": MethodPreset("transitive_sampled", "contrastive", {"pairs": "transitive"}, "Multi-hop transitive-closure contrastive preset."),
+    "product_manifold": MethodPreset(
+        "product_manifold", "contrastive",
+        {"pairs": "transitive", "hop_weighting": "inverse", "temperature": 0.25, "stress_weight": 0.8, "radial_order_weight": 0.4},
+        "Product-space multi-hop contrastive preset (Gu et al., ICLR 2019).",
+        geometries_override=("product",),
+    ),
+    "entailment_cones": MethodPreset("entailment_cones", "cones", {}, "Alias for parent method 'cones'."),
+    "hyperbolic_disk": MethodPreset("hyperbolic_disk", "disks", {}, "Alias for parent method 'disks' (Suzuki et al., ICML 2019)."),
+    "gumbel_boxes": MethodPreset("gumbel_boxes", "boxes", {}, "Alias for parent method 'boxes'."),
+    "deepwalk": MethodPreset(
+        "deepwalk", "walks", {"return_p": 1.0, "inout_q": 1.0, "objective": "auto"},
+        "Uniform unbiased walks preset (Perozzi 2014).",
+        ignored_legacy_args=("return_p", "inout_q"),
+    ),
+    "node2vec": MethodPreset("node2vec", "walks", {"return_p": 1.0, "inout_q": 0.5, "objective": "ns"}, "Biased 2nd-order walks preset (Grover & Leskovec 2016)."),
+    "adjacency_svd": MethodPreset("adjacency_svd", "svd", {"matrix": "adjacency"}, "Truncated SVD of undirected adjacency preset."),
+    "ic_tc_svd": MethodPreset("ic_tc_svd", "svd", {"matrix": "ic_tc"}, "Intrinsic Sánchez IC-weighted transitive-closure SVD preset."),
+    "hope": MethodPreset("hope", "svd", {"matrix": "katz"}, "Asymmetric dual-role [U, V] Katz/STRAP-PPR SVD preset."),
+    "fastrp": MethodPreset("fastrp", "diffusion", {"mode": "fastrp"}, "Fast Random Projection undirected diffusion preset."),
+    "ancestor": MethodPreset("ancestor", "diffusion", {"mode": "ancestor"}, "Directed all-parent ancestor diffusion preset."),
+    "graph_autoencoder": MethodPreset("graph_autoencoder", "autoencoder", {}, "Alias for parent method 'autoencoder'."),
+}
+
+
+def resolve_method_spec(method: str) -> Tuple[MethodSpec, MethodPreset | None]:
+    """Return `(parent_spec, preset_or_None)` for any canonical parent method or named preset."""
+    if method in PARENT_METHODS:
+        return PARENT_METHODS[method], None
+    if method in METHOD_PRESETS:
+        preset = METHOD_PRESETS[method]
+        return PARENT_METHODS[preset.parent], preset
+    valid = ", ".join((*PARENT_METHODS.keys(), *METHOD_PRESETS.keys()))
+    raise ValueError(f"Unknown training_method {method!r}. Valid methods/presets: {valid}")
+
+
+def allowed_geometries(method: str) -> Tuple[str, ...]:
+    spec, preset = resolve_method_spec(method)
+    return preset.geometries_override if (preset and preset.geometries_override) else spec.geometries
+
+
+# Unified lookup map for callers expecting METHOD_SPECS[name]
+METHOD_SPECS: Dict[str, MethodSpec] = {
+    **PARENT_METHODS,
+    **{
+        pname: MethodSpec(
+            pname,
+            PARENT_METHODS[pr.parent].family,
+            pr.geometries_override or PARENT_METHODS[pr.parent].geometries,
+            PARENT_METHODS[pr.parent].config_cls,
+            PARENT_METHODS[pr.parent].legacy_arg_map,
+            pr.description,
+        )
+        for pname, pr in METHOD_PRESETS.items()
+    },
+}
+
+CANONICAL_METHOD_NAMES: Tuple[str, ...] = tuple(PARENT_METHODS.keys())
+PRESET_METHOD_NAMES: Tuple[str, ...] = tuple(METHOD_PRESETS.keys())
+# Classic 19 historical + new benchmark names retained for panel/ranking completeness checks
+ALL_METHOD_NAMES: Tuple[str, ...] = (
+    "sampled", "transitive_sampled", "dual_context", "product_manifold",
+    "entailment_cones", "gumbel_boxes", "hyperbolic_disk", "order",
+    "landmark",
+    "deepwalk", "node2vec",
+    "ic_tc_svd", "adjacency_svd", "hope", "laplacian", "fastrp", "ancestor",
+    "graph_autoencoder", "random",
+)
+
+
+def _coerce_value(raw: Any, default_val: Any, field_name: str, field_type: Any) -> Any:
+    if not isinstance(raw, str):
+        return raw
+    txt = raw.strip()
+    if txt.lower() in ("none", "null"):
+        return None
+    if isinstance(default_val, bool):
+        low = txt.lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+        raise ValueError(f"Expected boolean for parameter '{field_name}', got {raw!r}")
+    if isinstance(default_val, int) and not isinstance(default_val, bool):
+        return int(txt)
+    if isinstance(default_val, float):
+        return float(txt)
+    if default_val is None:
+        ann = str(field_type)
+        if "int" in ann and "float" not in ann:
+            return int(txt)
+        if "float" in ann:
+            return float(txt)
+        return txt
+    return txt
+
+
+def _split_param_item(raw_item: str) -> list[str]:
+    """Split comma-joined `k1=v1,k2=v2` pairs while preserving comma-valued specs like `blocks=a,b,c`."""
+    text = str(raw_item).strip()
+    if "," not in text:
+        return [text]
+    segments = text.split(",")
+    chunks: list[str] = []
+    for seg in segments:
+        if "=" in seg or not chunks:
+            chunks.append(seg)
+        else:
+            chunks[-1] = chunks[-1] + "," + seg
+    return chunks
+
+
+def parse_param_overrides(method_params: Any = None, param_list: Iterable[str] | None = None) -> Dict[str, Any]:
+    merged: Dict[str, Any] = {}
+    if method_params is not None:
+        if isinstance(method_params, str):
+            s = method_params.strip()
+            if s:
+                parsed = json.loads(s)
+                if not isinstance(parsed, dict):
+                    raise ValueError("method_params JSON must decode to an object/dict")
+                merged.update(parsed)
+        elif isinstance(method_params, Mapping):
+            merged.update(method_params)
+        else:
+            raise ValueError("method_params must be a dict or JSON object string")
+    if param_list:
+        for raw_item in param_list:
+            for item in _split_param_item(raw_item):
+                if "=" not in item:
+                    raise ValueError(f"Expected key=value in --param, got {raw_item!r}")
+                k, v = item.split("=", 1)
+                k = k.strip().replace("-", "_")
+                if not k:
+                    raise ValueError(f"Empty key in --param {raw_item!r}")
+                merged[k] = v.strip()
+    return merged
+
+
+def resolve_method_config(args: Any, method: str | None = None, *, validate: bool = True) -> Any:
+    """Resolve and strictly validate the typed sub-parameter config for `args.training_method`.
+
+    Merge order (later wins):
+      1. Parent MethodConfig dataclass defaults
+      2. Preset defaults (when `training_method` is a named preset like `node2vec`, `ic_tc_svd`, `transitive_sampled`)
+      3. Legacy flat Args flags (when explicitly differing from Args() default or filling None)
+      4. `--method_params` JSON/dict and repeatable `--param key=value` overrides
+    """
+    chosen = getattr(args, "training_method", "sampled") if method is None else method
+    spec, preset = resolve_method_spec(chosen)
+    cfg_cls = spec.config_cls
+    base_cfg = cfg_cls()
+    valid_fields = {f.name: f for f in fields(cfg_cls)}
+    values = asdict(base_cfg)
+
+    # Layer 2: named preset defaults
+    if preset is not None:
+        values.update(preset.preset_params)
+
+    # Layer 3: legacy flat flags on Args
+    from context.args import Args
+    default_args = Args()
+    ignored = set(preset.ignored_legacy_args) if preset is not None else set()
+    for legacy_attr, cfg_field in spec.legacy_arg_map.items():
+        if legacy_attr in ignored:
+            continue
+        if hasattr(args, legacy_attr):
+            cur_v = getattr(args, legacy_attr)
+            def_v = getattr(default_args, legacy_attr, None)
+            if cur_v is not None and (cur_v != def_v or values.get(cfg_field) is None):
+                values[cfg_field] = cur_v
+
+    # Layer 4: unified `--method_params` and `--param key=value` overrides
+    overrides = parse_param_overrides(getattr(args, "method_params", None), getattr(args, "param", None))
+    geom_norm = normalize_geometry(getattr(args, "geometry", "hyperbolic"))
+    for k, raw_v in overrides.items():
+        if k in _PRODUCT_GEOM_KEYS and geom_norm == "product":
+            # Forwarded to resolve_product_geometry(args) cleanly!
+            continue
+        if k not in valid_fields:
+            allowed = ", ".join(sorted(valid_fields)) or "(none)"
+            raise ValueError(f"Unknown sub-parameter {k!r} for method {chosen!r} (parent {spec.name!r}). Allowed parameters: {allowed}")
+        f = valid_fields[k]
+        values[k] = _coerce_value(raw_v, getattr(base_cfg, k), k, f.type)
+
+    cfg = cfg_cls(**values)
+    if validate:
+        cfg.validate()
+    return cfg
+
+
+def format_methods_table() -> str:
+    """Render the clean hierarchical reference: 4 Independent Geometries + 6 Families -> 13 Parent Methods -> Presets."""
+    lines = [
+        "OHDSI/context — Independent Geometries & Hierarchical Method Catalog",
+        "",
+        "AXIS 1: 4 INDEPENDENT GEOMETRIES (--geometry <name>, optional --geometry_param key=value)",
+    ]
+    for gname, gdesc in GEOMETRY_DESCRIPTIONS.items():
+        lines.append(f"  {gname:12s}  {gdesc}")
+    lines.append("")
+    lines.append("AXIS 2: 6 FAMILIES -> 13 PARENT METHODS -> SUB-PARAMETERS (--param key=value) & PRESETS")
+    presets_by_parent: Dict[str, list[MethodPreset]] = {p: [] for p in PARENT_METHODS}
+    for pr in METHOD_PRESETS.values():
+        presets_by_parent[pr.parent].append(pr)
+
+    for fam_id, fam_desc in METHOD_FAMILIES.items():
+        lines.append("")
+        lines.append(f"[{fam_id.upper()}] {fam_desc}")
+        for pname, spec in PARENT_METHODS.items():
+            if spec.family != fam_id:
+                continue
+            geoms = ",".join(display_geometry(g) for g in spec.geometries if g != "both")
+            defaults = asdict(spec.config_cls())
+            params_str = ", ".join(f"{k}={v!r}" for k, v in defaults.items()) if defaults else "(none)"
+            lines.append(f"  * {pname:14s} geometries=[{geoms}]")
+            lines.append(f"      {spec.description}")
+            lines.append(f"      --param: {params_str}")
+            prs = presets_by_parent[pname]
+            if prs:
+                pr_desc = "; ".join(
+                    f"{pr.name} ({', '.join(f'{k}={v}' for k, v in pr.preset_params.items()) or 'alias'})"
+                    for pr in prs
+                )
+                lines.append(f"      presets: {pr_desc}")
+    return "\n".join(lines)

@@ -2,7 +2,7 @@ import json
 import math
 import shutil
 import warnings
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +12,16 @@ from filelock import FileLock
 
 from context.args import Args
 from context.classical import METHODS, fit_classical, validate_settings
+from context.methods import (
+    METHOD_SPECS,
+    allowed_geometries,
+    display_geometry,
+    format_methods_table,
+    normalize_geometry,
+    resolve_method_config,
+    resolve_method_spec,
+    resolve_product_geometry,
+)
 from context.sota import SOTA_METHODS, fit_sota, transitive_closure_pairs, validate_sota_settings
 from context.dataset import GraphEdges, GraphEmbeddingDataset
 from context.eval import evaluate_model
@@ -27,13 +37,16 @@ from context.selection import split_edges
 
 
 def output_folder(args, geometry):
+    geom = normalize_geometry(geometry)
     folder = Path(args.output_directory) / args.experiment_id
     if getattr(args, "training_method", "sampled") != "sampled":
         folder /= args.training_method
-    if geometry == "euclidean":
+    if geom == "euclidean":
         folder = folder / "euclidean"
         if getattr(args, "euclidean_root", "fixed") == "trainable":
             folder = folder / "trainable-root"
+    elif geom in ("lorentz", "product"):
+        folder = folder / geom
     return folder
 
 
@@ -74,32 +87,53 @@ def build_graph(args):
 
 
 def _validate(args):
-    if args.geometry not in ("euclidean", "hyperbolic", "both"):
-        raise ValueError(f"Unknown geometry {args.geometry!r}")
+    geom = normalize_geometry(args.geometry)
     if args.euclidean_root not in ("fixed", "trainable"):
         raise ValueError("euclidean_root must be fixed or trainable")
-    if args.training_method == "landmark":
-        if (args.landmarks is not None and args.landmarks < 2) or args.embedding_dim < 1:
+    spec, _ = resolve_method_spec(args.training_method)
+    cfg = resolve_method_config(args)
+    allowed = allowed_geometries(args.training_method)
+    if geom not in allowed:
+        if len(allowed) == 1:
+            raise ValueError(
+                f"{args.training_method} requires --geometry {display_geometry(allowed[0])} (got {args.geometry!r})"
+            )
+        names = tuple("poincare/hyperbolic" if g == "hyperbolic" else g for g in allowed)
+        raise ValueError(
+            f"{args.training_method} supports geometries {names}, got {args.geometry!r}"
+        )
+    if geom == "product":
+        resolve_product_geometry(args)
+    if spec.name == "landmark":
+        if (cfg.landmarks is not None and cfg.landmarks < 2) or args.embedding_dim < 1:
             raise ValueError("Landmark fitting requires at least two landmarks and a positive embedding dimension")
-        if args.landmark_edge_length is not None and (not math.isfinite(args.landmark_edge_length) or args.landmark_edge_length <= 0):
+        if cfg.edge_length is not None and (not math.isfinite(cfg.edge_length) or cfg.edge_length <= 0):
             raise ValueError("landmark_edge_length must be finite and positive")
-        if str(args.device) != "cpu":
-            raise ValueError("Landmark shortest paths and spectral fitting run on CPU. Use --device cpu.")
-    elif args.training_method == "sampled":
+        if cfg.refine_epochs == 0 and str(args.device) != "cpu":
+            raise ValueError("Landmark shortest paths and spectral fitting run on CPU. Use --device cpu (or set --param refine_epochs>0).")
+    elif spec.name == "contrastive" and cfg.pairs == "direct":
         _validate_sampled(args)
+        if (
+            cfg.hop_weighting != "none"
+            or cfg.target_distance_weight > 0
+            or cfg.radial_order_weight > 0
+            or cfg.stress_weight > 0
+        ):
+            raise ValueError(
+                "contrastive parameters hop_weighting, target_distance_weight, radial_order_weight, "
+                "and stress_weight require --param pairs=transitive (or --training_method transitive_sampled)."
+            )
         if args.directed:
             warnings.warn(
-                "sampled uses symmetric L2/Poincaré distances; directed=True only masks forward edges "
+                "Direct contrastive (sampled) uses symmetric distances; directed=True only masks forward edges "
                 "and pushes internal nodes away from their parents during negative sampling. Use directed=False.",
                 UserWarning,
                 stacklevel=2,
             )
-    elif args.training_method in SOTA_METHODS:
+    elif spec.name in ("contrastive", "dual_context", "cones", "disks", "boxes"):
         validate_sota_settings(args)
-    elif args.training_method in METHODS:
-        validate_settings(args)
     else:
-        raise ValueError(f"Unknown training_method {args.training_method!r}")
+        validate_settings(args)
     if args.eval_interval < 0:
         raise ValueError("Invalid evaluation interval")
     if not 0 <= args.validation_fraction < .5 or (args.validation_fraction and not args.eval_interval):
@@ -149,12 +183,33 @@ def _args_with_defaults(args):
     values = {name: getattr(args, name, default) for name, default in vars(Args()).items()}
     if hasattr(args, "validation_queries"):
         values["eval_queries"] = args.validation_queries
-    return Args(**{k: str(v) if isinstance(v, Path) else v for k, v in values.items()})
+    cleaned = {}
+    for k, v in values.items():
+        if isinstance(v, Path):
+            cleaned[k] = str(v)
+        elif k in ("param", "geometry_param") and v is None:
+            cleaned[k] = []
+        elif k in ("param", "geometry_param") and not isinstance(v, list):
+            cleaned[k] = list(v)
+        else:
+            cleaned[k] = v
+    return Args(**cleaned)
+
+
+def _csv_safe_row(row):
+    out = {}
+    for k, v in row.items():
+        if isinstance(v, (list, dict, tuple)):
+            out[k] = json.dumps(v)
+        else:
+            out[k] = v
+    return out
 
 
 def geometry_settings(args, geometry):
-    root_mode = args.euclidean_root if geometry == "euclidean" else "fixed"
-    return replace(args, geometry=geometry, euclidean_root=root_mode)
+    geom = normalize_geometry(geometry)
+    root_mode = args.euclidean_root if geom == "euclidean" else "fixed"
+    return replace(args, geometry=geom, euclidean_root=root_mode)
 
 
 def _source_hashes(args):
@@ -203,6 +258,9 @@ def graph_for_run(args, path):
 
 def train(args):
     args = _args_with_defaults(args)
+    if args.list_methods:
+        print(format_methods_table())
+        return []
     if args.refit_from:
         from context.refit import refit_selected
         return refit_selected(args.refit_from, args)["evaluation_records"]
@@ -231,7 +289,10 @@ def _train_geometries(args, fixed_rates, selection_identity):
         if selection_identity and selection_identity.get("graph_sha256", graph_digest) != graph_digest:
             raise ValueError("Refit requires the graph used for selection")
         subgraph = graph.select(args.graph_id)
-        if args.training_method != "sampled":
+        spec_run, _ = resolve_method_spec(args.training_method)
+        cfg_run = resolve_method_config(args)
+        is_direct_contrastive = spec_run.name == "contrastive" and cfg_run.pairs == "direct"
+        if not is_direct_contrastive:
             dataset = GraphEdges(subgraph, directed=args.directed)
         else:
             dataset = GraphEmbeddingDataset(subgraph, directed=args.directed, num_negative_samples=args.negative_samples)
@@ -241,7 +302,7 @@ def _train_geometries(args, fixed_rates, selection_identity):
         if args.validation_fraction:
             partition = split_edges(dataset, args)
             dataset = dataset.with_training_edges(partition.training)
-        if args.training_method == "sampled" and not dataset.training_size:
+        if is_direct_contrastive and not dataset.training_size:
             raise ValueError("No source with a positive edge has an eligible negative neighbor")
         root = None
         if args.root_node_label is not None:
@@ -257,7 +318,10 @@ def _train_geometries(args, fixed_rates, selection_identity):
                       [display_labels.get(node, str(node)) for node in dataset.concept_ids])
         label_digest = file_sha(args.concept_map) if args.concept_map else None
         init_digest = file_sha(args.init_embedding) if args.init_embedding else None
-        geometries = ("hyperbolic", "euclidean") if args.geometry == "both" else (args.geometry,)
+        rel_digest = file_sha(args.extra_relationships) if args.extra_relationships else None
+        syn_digest = file_sha(args.synonyms_file) if args.synonyms_file else None
+        geom_req = normalize_geometry(args.geometry)
+        geometries = ("hyperbolic", "euclidean") if geom_req == "both" else (geom_req,)
         records = []
         basis = None
         closure = None
@@ -268,6 +332,10 @@ def _train_geometries(args, fixed_rates, selection_identity):
             extra_id = {"selection": selection_identity, "labels": label_digest}
             if init_digest is not None:
                 extra_id["init_embedding"] = init_digest
+            if rel_digest is not None:
+                extra_id["extra_relationships"] = rel_digest
+            if syn_digest is not None:
+                extra_id["synonyms_file"] = syn_digest
             identity = fit_identity(settings, graph_digest, fixed_rates, extra_id)
             stage = matching_stage(destination, identity) if args.resume else None
             if args.resume:
@@ -283,16 +351,17 @@ def _train_geometries(args, fixed_rates, selection_identity):
             if stage is None:
                 stage = new_stage(destination, identity)
             try:
-                if settings.training_method == "sampled":
+                if is_direct_contrastive:
                     fitted = _fit(settings, dataset, root, labels, stage, graph_digest, partition, fixed_rates, selection_identity)
                 else:
-                    if settings.training_method == "landmark":
+                    if spec_run.name == "landmark":
                         from context.landmarks import fit_coordinates, landmark_distances
+                        l_cfg = resolve_method_config(settings)
                         if basis is None:
-                            budget = settings.landmarks or max(64, 2 * settings.embedding_dim + 1)
+                            budget = l_cfg.landmarks or max(64, 2 * settings.embedding_dim + 1)
                             basis = landmark_distances(dataset, root, budget, settings.seed)
-                        model, details = fit_coordinates(basis, settings, root)
-                    elif settings.training_method in SOTA_METHODS:
+                        model, details = fit_coordinates(basis, settings, root, dataset=dataset)
+                    elif spec_run.name in ("contrastive", "dual_context", "cones", "disks", "boxes"):
                         if closure is None:
                             closure = transitive_closure_pairs(dataset)
                         model, details = fit_sota(dataset, settings, root, stage, closure=closure)
@@ -312,8 +381,10 @@ def _train_geometries(args, fixed_rates, selection_identity):
 
 
 def _export_representation(args, dataset, model, details, root, labels, stage, graph_digest, partition, selection_identity):
+    spec, _ = resolve_method_spec(args.training_method)
     scope = "held_out_edge_selection" if partition else ("full_graph_refit" if selection_identity else "full_graph_reconstruction")
-    provenance = {"training_method": args.training_method, "graph_sha256": graph_digest, "training_scope": scope,
+    provenance = {"training_method": args.training_method, "parent_method": spec.name, "method_family": spec.family,
+                  "graph_sha256": graph_digest, "training_scope": scope,
                   "selection_identity": selection_identity, "seed": args.seed, **details}
     records, counts = [], {}
     if partition:
@@ -331,8 +402,8 @@ def _export_representation(args, dataset, model, details, root, labels, stage, g
     else:
         metrics = None
     if metrics is not None:
-        records.append({**vars(args), **metrics, "evaluation_scope": "validation" if partition else "reconstruction",
-                        "map_score": metrics["macro_average_precision"], "epoch": None})
+        records.append(_csv_safe_row({**vars(args), **metrics, "evaluation_scope": "validation" if partition else "reconstruction",
+                                      "map_score": metrics["macro_average_precision"], "epoch": None}))
         pl.DataFrame(records).write_csv(stage / "eval_metrics.csv")
     export_embedding(stage, model, dataset.concept_ids, labels, None, graph_root_index=root,
                      provenance=provenance, write_tsv=args.write_tsv)
@@ -347,17 +418,40 @@ def _export_representation(args, dataset, model, details, root, labels, stage, g
 
 
 def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed_rates=None, selection_identity=None):
+    spec, _ = resolve_method_spec(args.training_method)
+    cfg = resolve_method_config(args)
+    geom = normalize_geometry(args.geometry)
     order = torch.Generator().manual_seed(args.seed)
     negatives = np.random.default_rng(args.seed)
-    anchor = None if args.geometry == "euclidean" and args.euclidean_root == "trainable" else root
+    anchor = None if geom == "euclidean" and args.euclidean_root == "trainable" else root
+    prod_kwargs = {}
+    if geom == "product":
+        slices, bgeoms, bcurvs, bweights = resolve_product_geometry(args)
+        prod_kwargs = dict(block_slices=slices, block_geoms=bgeoms, block_curvatures=bcurvs, block_weights=bweights)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(args.seed)
-        model = create_embedding(dataset.num_nodes, args.embedding_dim, args.geometry, args.curvature, anchor,
-                                 args.euclidean_distance_scale)
+        model = create_embedding(dataset.num_nodes, args.embedding_dim, geom, args.curvature, anchor,
+                                 args.euclidean_distance_scale, **prod_kwargs)
+        if cfg.init_mode == "landmark":
+            from context.sota import _landmark_basis_for_sota, _lhydra_init_coords
+            basis_init = _landmark_basis_for_sota(dataset, root, cfg.landmarks, args.seed)
+            prod_spec = (
+                (prod_kwargs["block_slices"], prod_kwargs["block_geoms"], prod_kwargs["block_curvatures"], prod_kwargs["block_weights"])
+                if geom == "product" else None
+            )
+            init_pts = _lhydra_init_coords(dataset, basis_init, args.embedding_dim, geom,
+                                           float(args.curvature) if geom in ("hyperbolic", "lorentz") else 0.05,
+                                           anchor, args.seed, prod_spec=prod_spec)
+            with torch.no_grad():
+                model.coordinates().copy_(init_pts)
         if root is not None and anchor is None:
             with torch.no_grad():
                 model.coordinates()[root].zero_()
     model = model.to(args.device)
+    sib_table_np, sib_len_np = (None, None)
+    if cfg.hard_negative_fraction > 0:
+        from context.relations import build_sibling_table
+        sib_table_np, sib_len_np = build_sibling_table(dataset, seed=args.seed)
     burn_epochs = args.burn_in_epochs if args.burn_in else 0
     optimizer = make_optimizer(model, args, args.learning_rate / args.burn_in_lr_divisor if burn_epochs else args.learning_rate)
     forward = torch.compile(model) if args.compile else model
@@ -370,10 +464,52 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
         total = torch.zeros((), device=args.device)
         for indices in torch.randperm(dataset.training_size, generator=order).split(args.batch_size):
             sources, targets = dataset.candidate_nodes(indices.numpy(), negatives)
+            if sib_table_np is not None and targets.shape[1] > 1:
+                n_hard = max(1, int(round((targets.shape[1] - 1) * cfg.hard_negative_fraction)))
+                src_ids = sources[:, 0].numpy()
+                lens = sib_len_np[src_ids]
+                has = lens > 0
+                if np.any(has):
+                    h_rows = np.flatnonzero(has)
+                    slots = negatives.integers(0, sib_table_np.shape[1], size=(len(h_rows), n_hard)) % lens[h_rows, None]
+                    hard_ids = sib_table_np[src_ids[h_rows, None], slots]
+                    # Only replace negative slots that differ from positive target
+                    pos_ids = targets[h_rows, :1].numpy()
+                    t_np = targets.numpy().copy()
+                    t_np[h_rows, 1:1 + n_hard] = np.where(hard_ids != pos_ids, hard_ids, t_np[h_rows, 1:1 + n_hard])
+                    targets = torch.from_numpy(t_np)
             optimizer.zero_grad(set_to_none=True)
-            loss = candidate_loss(forward(sources.to(args.device), targets.to(args.device)))
+            loss = candidate_loss(forward(sources.to(args.device), targets.to(args.device)), temperature=cfg.temperature)
             loss.backward()
+            if model.geometry == "product" and cfg.riemannian_grad and model.coordinates().grad is not None:
+                with torch.no_grad():
+                    w = model.coordinates()
+                    g = w.grad
+                    for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                        if bg == "hyperbolic":
+                            blk = w.data[:, s:e]
+                            sq = (blk * blk).sum(dim=-1, keepdim=True).clamp(max=(1.0 - 1e-4) / bc)
+                            g[:, s:e].mul_(((1.0 - bc * sq) ** 2) * 0.25)
             optimizer.step()
+            if model.geometry == "lorentz":
+                with torch.no_grad():
+                    w = model.coordinates()
+                    nrm = torch.linalg.vector_norm(w, dim=-1, keepdim=True).clamp(min=1e-12)
+                    w.mul_(torch.clamp(40.0 / nrm, max=1.0))
+            elif model.geometry == "product":
+                with torch.no_grad():
+                    w = model.coordinates()
+                    for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                        blk = w[:, s:e]
+                        if bg == "hyperbolic":
+                            max_n = 0.985 / math.sqrt(bc)
+                            nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                            blk.mul_(torch.clamp(max_n / nrm, max=1.0))
+                        elif bg == "lorentz":
+                            nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                            blk.mul_(torch.clamp(40.0 / nrm, max=1.0))
+                    if model.root_concept_index is not None:
+                        w[model.root_concept_index].zero_()
             total += loss.detach() * len(indices)
         mean = total.item() / dataset.training_size
         if not math.isfinite(mean):
@@ -437,9 +573,9 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 if metrics["macro_average_precision"] > state["best_validation"]:
                     state["best_validation"] = metrics["macro_average_precision"]
                     state["best_epoch"] = epoch
-            records.append({**vars(args), **metrics, "curvature": curvature, "epoch": epoch,
-                            "evaluation_scope": "validation" if partition else "reconstruction",
-                            "map_score": metrics["macro_average_precision"], "loss": loss})
+            records.append(_csv_safe_row({**vars(args), **metrics, "curvature": curvature, "epoch": epoch,
+                                          "evaluation_scope": "validation" if partition else "reconstruction",
+                                          "map_score": metrics["macro_average_precision"], "loss": loss}))
             if args.keep_eval_models or (partition and state["best_epoch"] == epoch):
                 save_single_model(model, args, stage, epoch, loss, losses)
         if not fixed_rates and (partition is None or evaluate_now):
@@ -461,8 +597,9 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
         best_path = next(path for _, epoch, path in kept if epoch == best_epoch)
     selected = load_model(best_path)
     mode = "held_out_edge_selection" if partition else ("full_graph_refit" if fixed_rates else "full_graph_reconstruction")
-    provenance = {"training_method": "sampled", "graph_sha256": graph_digest, "training_scope": mode, "seed": args.seed,
-                  "selection_identity": selection_identity}
+    provenance = {"training_method": args.training_method, "parent_method": spec.name, "method_family": spec.family,
+                  "graph_sha256": graph_digest, "training_scope": mode, "seed": args.seed,
+                  "selection_identity": selection_identity, "method_params": asdict(cfg)}
     split_counts = {}
     if partition:
         np.savez(stage / "partitions.npz", train=partition.training, validation=partition.validation, test=partition.test)
@@ -474,7 +611,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
     embedding_hash = export_embedding(stage, selected, dataset.concept_ids, labels, best_epoch,
                                       graph_root_index=root, provenance=provenance, write_tsv=args.write_tsv)
     if records:
-        pl.DataFrame(records, infer_schema_length=None).write_csv(stage / "eval_metrics.csv")
+        pl.DataFrame([_csv_safe_row(r) for r in records], infer_schema_length=None).write_csv(stage / "eval_metrics.csv")
     files = ["embedding.json", str(best_path.relative_to(stage))]
     if args.write_tsv:
         files.extend(["vec.tsv", "labels.tsv"])

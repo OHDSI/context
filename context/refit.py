@@ -9,11 +9,16 @@ from context.train import _args_with_defaults, _train, output_folder
 
 
 def refit(args, learning_rates, selection_identity):
+    from context.methods import normalize_geometry, resolve_method_config, resolve_method_spec
+
     settings = replace(_args_with_defaults(args), validation_fraction=0, eval_interval=0, retrieval_direction="observed")
-    if settings.geometry == "both":
+    if normalize_geometry(settings.geometry) == "both":
         raise ValueError("Choose the selected geometry for the full-graph refit")
     rates = [float(rate) for rate in learning_rates]
-    if settings.training_method != "sampled":
+    spec, _ = resolve_method_spec(settings.training_method)
+    cfg = resolve_method_config(settings)
+    is_direct_contrastive = spec.name == "contrastive" and cfg.pairs == "direct"
+    if not is_direct_contrastive:
         if rates:
             raise ValueError(f"{settings.training_method} refits require an empty sampled learning-rate trace")
     else:

@@ -1,14 +1,17 @@
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import cached_property
 
 import numpy as np
 import scipy
 import torch
+from torch import nn
+from torch.nn import functional as F
 from scipy.sparse import bmat, csr_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
 
-from context.model import create_embedding
+from context.methods import normalize_geometry, resolve_method_config, resolve_product_geometry
+from context.model import create_embedding, lorentz_distance
 
 
 @dataclass
@@ -95,72 +98,289 @@ def _spatial_coordinates(hops, edge_length, center, projection, curvature):
     return coordinates
 
 
+def _lorentz_boost_origin(spatial, root):
+    """Apply Lorentz isometry moving `root` (in unit-curvature spatial coords) to the origin."""
+    if root is None:
+        return spatial
+    time = np.sqrt(1.0 + np.einsum("ij,ij->i", spatial, spatial))
+    root_time = math.sqrt(1.0 + float(np.einsum("i,i->", root, root)))
+    return spatial + (np.einsum("ij,j->i", spatial, root) / (1.0 + root_time) - time)[:, None] * root
+
+
 def _poincare_coordinates(spatial, root, curvature):
-    time = np.sqrt(1 + np.einsum("ij,ij->i", spatial, spatial))
-    if root is not None:
-        root_time = math.sqrt(1 + np.einsum("i,i->", root, root))
-        spatial = spatial + (np.einsum("ij,j->i", spatial, root) / (1 + root_time) - time)[:, None] * root
-        time = np.sqrt(1 + np.einsum("ij,ij->i", spatial, spatial))
-    return spatial / ((1 + time)[:, None] * math.sqrt(curvature))
+    spatial = _lorentz_boost_origin(spatial, root)
+    time = np.sqrt(1.0 + np.einsum("ij,ij->i", spatial, spatial))
+    return spatial / ((1.0 + time)[:, None] * math.sqrt(curvature))
 
 
-def fit_coordinates(basis, args, root):
-    n = basis.hops.shape[1]
-    anchor = None if args.geometry == "euclidean" and args.euclidean_root == "trainable" else root
+def _lorentz_coordinates(spatial, root, curvature):
+    spatial = _lorentz_boost_origin(spatial, root)
+    return spatial / math.sqrt(curvature)
+
+
+def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
+    """Hydra+ (Keller-Ressel 2020): local 1-hop contrastive InfoNCE + landmark stress refinement."""
+    device = torch.device(args.device)
+    n = dataset.num_nodes
+    geom = model.geometry
+    c = float(model.curvature.item()) if model.curvature is not None else None
+    edges = dataset.edges_list.cpu().numpy()
+    if not len(edges):
+        return
+    src_np = np.concatenate([edges[:, 0], edges[:, 1]]).astype(np.int64)
+    dst_np = np.concatenate([edges[:, 1], edges[:, 0]]).astype(np.int64)
+    src_t = torch.from_numpy(src_np).to(device)
+    dst_t = torch.from_numpy(dst_np).to(device)
+    lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device)
+    lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32))  # (N, L) kept on CPU
+
+    rng = np.random.default_rng(args.seed)
+    w_init = model.coordinates().detach().cpu().clone()
+    if cfg.jitter > 0:
+        jit_scale = cfg.jitter if geom != "hyperbolic" else min(cfg.jitter, 0.005 / math.sqrt(c))
+        w_init = w_init + torch.from_numpy(rng.normal(0.0, jit_scale, size=w_init.shape).astype(np.float32))
+        if root is not None and model.root_concept_index is not None:
+            w_init[root].zero_()
+        if geom == "hyperbolic":
+            max_n = 0.985 / math.sqrt(c)
+            nrm = torch.linalg.vector_norm(w_init, dim=-1, keepdim=True).clamp(min=1e-12)
+            w_init = w_init * torch.clamp(max_n / nrm, max=1.0)
+        elif geom == "lorentz":
+            nrm = torch.linalg.vector_norm(w_init, dim=-1, keepdim=True).clamp(min=1e-12)
+            w_init = w_init * torch.clamp(40.0 / nrm, max=1.0)
+        elif geom == "product":
+            for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                blk = w_init[:, s:e]
+                if bg == "hyperbolic":
+                    max_n = 0.985 / math.sqrt(bc)
+                    nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                    blk.mul_(torch.clamp(max_n / nrm, max=1.0))
+                elif bg == "lorentz":
+                    nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                    blk.mul_(torch.clamp(40.0 / nrm, max=1.0))
+
+    sib_table_t = sib_len_t = None
+    if cfg.hard_negative_fraction > 0:
+        from context.relations import build_sibling_table
+        st_np, sl_np = build_sibling_table(dataset, seed=args.seed)
+        sib_table_t = torch.from_numpy(st_np).to(device)
+        sib_len_t = torch.from_numpy(sl_np).to(device)
+
+    emb = nn.Parameter(w_init.to(device))
+    dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
+    opt = torch.optim.Adam([emb, dist_scale], lr=cfg.refine_lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.refine_epochs), eta_min=cfg.refine_lr * 0.1)
+    n_neg = min(max(4, args.negative_samples), max(4, n - 1))
+    bs = min(args.batch_size, len(src_np))
+    anchor = model.root_concept_index
+
+    def _pair_dist(u_v, v_v):
+        if geom == "lorentz":
+            return lorentz_distance(u_v, v_v, c)
+        if geom == "hyperbolic":
+            sqrt_c = math.sqrt(c)
+            chord = torch.sqrt(torch.sum((u_v - v_v) ** 2, dim=-1) + 1e-12)
+            du = torch.clamp(1.0 - c * torch.sum(u_v * u_v, dim=-1), min=1e-6)
+            dv = torch.clamp(1.0 - c * torch.sum(v_v * v_v, dim=-1), min=1e-6)
+            return (2.0 / sqrt_c) * torch.asinh(sqrt_c * chord / torch.sqrt(du * dv))
+        if geom == "product":
+            sq = torch.zeros(u_v.shape[:-1], dtype=u_v.dtype, device=u_v.device)
+            for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
+                ub, vb = u_v[..., s:e], v_v[..., s:e]
+                if bg == "lorentz":
+                    dk = lorentz_distance(ub, vb, bc)
+                elif bg == "hyperbolic":
+                    sc = math.sqrt(bc)
+                    ch = torch.sqrt(torch.sum((ub - vb) ** 2, dim=-1) + 1e-12)
+                    du_b = torch.clamp(1.0 - bc * torch.sum(ub * ub, dim=-1), min=1e-6)
+                    dv_b = torch.clamp(1.0 - bc * torch.sum(vb * vb, dim=-1), min=1e-6)
+                    dk = (2.0 / sc) * torch.asinh(sc * ch / torch.sqrt(du_b * dv_b))
+                else:
+                    dk = torch.sqrt(torch.sum((ub - vb) ** 2, dim=-1) + 1e-12)
+                sq = sq + float(bw) * (dk * dk)
+            return torch.sqrt(sq.clamp(min=1e-12))
+        d_e = torch.sqrt(torch.sum((u_v - v_v) ** 2, dim=-1) + 1e-12)
+        sc = float(getattr(model, "distance_scale", 1.0))
+        return d_e if sc == 1.0 else d_e * sc
+
     with torch.random.fork_rng(devices=[]):
-        model = create_embedding(n, args.embedding_dim, args.geometry, args.curvature, anchor, args.euclidean_distance_scale)
+        torch.manual_seed(args.seed)
+        for _ in range(cfg.refine_epochs):
+            perm = torch.randperm(len(src_t), device=device)
+            for start in range(0, len(src_t), bs):
+                idx = perm[start:start + bs]
+                u, v = src_t[idx], dst_t[idx]
+                negs = torch.randint(0, n, (len(u), n_neg), device=device)
+                if sib_table_t is not None and sib_len_t is not None:
+                    n_hard = max(1, int(round(n_neg * cfg.hard_negative_fraction)))
+                    lens = sib_len_t[u]
+                    has = lens > 0
+                    if has.any():
+                        slot = torch.randint(0, sib_table_t.shape[1], (len(u), n_hard), device=device) % lens.clamp(min=1).unsqueeze(1)
+                        hids = sib_table_t[u.unsqueeze(1), slot].long()
+                        negs[:, :n_hard] = torch.where(has.unsqueeze(1), hids, negs[:, :n_hard])
+                bad_neg = (negs == v.unsqueeze(1)) | (negs == u.unsqueeze(1))
+                eu, ev, en = emb[u], emb[v], emb[negs]
+                dp = _pair_dist(eu, ev)
+                dn = _pair_dist(eu.unsqueeze(1).expand_as(en), en)
+                logits = torch.cat([-dp.unsqueeze(1), -dn], dim=1) / float(cfg.temperature)
+                logits[:, 1:] = logits[:, 1:].masked_fill(bad_neg, -1e9)
+                loss = F.cross_entropy(logits, torch.zeros(len(u), dtype=torch.long, device=device))
+                if cfg.stress_weight > 0:
+                    bn = min(1024, len(u))
+                    ns = u[:bn]
+                    lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
+                    true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
+                    pred_d = _pair_dist(emb[ns], emb[lm_rows_t[lcol]])
+                    loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / true_d.clamp(min=1.0)) ** 2).mean()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                if geom == "hyperbolic" and emb.grad is not None:
+                    with torch.no_grad():
+                        sq = (emb.data * emb.data).sum(dim=-1, keepdim=True).clamp(max=(1.0 - 1e-4) / c)
+                        emb.grad.mul_(((1.0 - c * sq) ** 2) * 0.25)
+                elif geom == "product" and emb.grad is not None:
+                    with torch.no_grad():
+                        for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                            if bg == "hyperbolic":
+                                blk = emb.data[:, s:e]
+                                sq = (blk * blk).sum(dim=-1, keepdim=True).clamp(max=(1.0 - 1e-4) / bc)
+                                emb.grad[:, s:e].mul_(((1.0 - bc * sq) ** 2) * 0.25)
+                torch.nn.utils.clip_grad_norm_([emb], 2.0)
+                opt.step()
+                with torch.no_grad():
+                    if anchor is not None:
+                        emb.data[anchor].zero_()
+                    if geom == "hyperbolic":
+                        max_n = 0.985 / math.sqrt(c)
+                        nrm = torch.linalg.vector_norm(emb.data, dim=-1, keepdim=True).clamp(min=1e-12)
+                        emb.data.mul_(torch.clamp(max_n / nrm, max=1.0))
+                    elif geom == "lorentz":
+                        nrm = torch.linalg.vector_norm(emb.data, dim=-1, keepdim=True).clamp(min=1e-12)
+                        emb.data.mul_(torch.clamp(40.0 / nrm, max=1.0))
+                    elif geom == "product":
+                        for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                            blk = emb.data[:, s:e]
+                            if bg == "hyperbolic":
+                                max_n = 0.985 / math.sqrt(bc)
+                                nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                                blk.mul_(torch.clamp(max_n / nrm, max=1.0))
+                            elif bg == "lorentz":
+                                nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                                blk.mul_(torch.clamp(40.0 / nrm, max=1.0))
+            sched.step()
+
+    with torch.no_grad():
+        model.coordinates().copy_(emb.detach().cpu())
+
+
+def _fit_single_block_landmark(basis, dim, geom, curvature, anchor, length, distance_scale):
+    """Compute closed-form landmark coordinates for one homogeneous block (euclidean, hyperbolic, or lorentz)."""
+    curv = float(curvature) if geom in ("hyperbolic", "lorentz") else None
+    max_hops = int(basis.hops.max())
+    blk_len = length
+    if blk_len is None:
+        blk_len = min(1., 6 / (math.sqrt(curv) * max(1, max_hops))) if curv else 1.
+    if not math.isfinite(blk_len) or blk_len <= 0:
+        raise ValueError("landmark_edge_length must be finite and positive")
+    n = basis.hops.shape[1]
+    representatives, group, counts = basis.distance_profiles
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        center, projection = _spectral_projection(basis.hops[:, basis.rows].astype(float) * blk_len, dim, curv)
+        root_coordinates = None
+        if anchor is not None:
+            root_coordinates = _spatial_coordinates(basis.hops[:, anchor], blk_len, center, projection, curv)
+        unique_coordinates = np.empty((len(representatives), projection.shape[1]), dtype=np.float32)
+        for start in range(0, len(representatives), 8192):
+            block = slice(start, start + 8192)
+            points = _spatial_coordinates(basis.hops[:, representatives[block]].T, blk_len, center, projection, curv)
+            if geom == "hyperbolic":
+                points = _poincare_coordinates(points, root_coordinates, curv)
+            elif geom == "lorentz":
+                points = _lorentz_coordinates(points, root_coordinates, curv)
+            else:
+                if root_coordinates is not None:
+                    points -= root_coordinates
+                points /= distance_scale
+            coordinates = points.astype(np.float32)
+            if not np.isfinite(coordinates).all() or (geom == "hyperbolic" and
+                    np.any(curv * np.square(coordinates.astype(float)).sum(axis=1) >= 1)):
+                raise ValueError("Coordinates exceed export precision. Reduce landmark_edge_length.")
+            coordinates[coordinates == 0] = 0.0
+            unique_coordinates[block] = coordinates
+        if anchor is not None:
+            unique_coordinates[group[anchor]] = 0.
+    return unique_coordinates, projection.shape[1], blk_len, representatives, group, counts
+
+
+def fit_coordinates(basis, args, root, dataset=None):
+    cfg = resolve_method_config(args, method="landmark")
+    geom = normalize_geometry(args.geometry)
+    n = basis.hops.shape[1]
+    anchor = None if geom == "euclidean" and args.euclidean_root == "trainable" else root
+    prod_kwargs = {}
+    if geom == "product":
+        slices, bgeoms, bcurvs, bweights = resolve_product_geometry(args)
+        prod_kwargs = dict(block_slices=slices, block_geoms=bgeoms, block_curvatures=bcurvs, block_weights=bweights)
+    with torch.random.fork_rng(devices=[]):
+        model = create_embedding(n, args.embedding_dim, geom, args.curvature, anchor, args.euclidean_distance_scale, **prod_kwargs)
     curvature = model.curvature.item() if model.curvature is not None else None
     max_hops = int(basis.hops.max())
-    length = args.landmark_edge_length
-    if length is None:
-        length = min(1., 6 / (math.sqrt(curvature) * max(1, max_hops))) if curvature else 1.
-    if not math.isfinite(length) or length <= 0:
-        raise ValueError("landmark_edge_length must be finite and positive")
     try:
-        with np.errstate(over="raise", invalid="raise", divide="raise"), torch.no_grad():
-            center, projection = _spectral_projection(basis.hops[:, basis.rows].astype(float) * length,
-                                                       args.embedding_dim, curvature)
-            root_coordinates = None
-            if anchor is not None:
-                root_coordinates = _spatial_coordinates(basis.hops[:, anchor], length, center, projection, curvature)
-            representatives, group, counts = basis.distance_profiles
-            unique_coordinates = np.empty((len(representatives), projection.shape[1]), dtype=np.float32)
-            for start in range(0, len(representatives), 8192):
-                block = slice(start, start + 8192)
-                points = _spatial_coordinates(basis.hops[:, representatives[block]].T, length, center, projection, curvature)
-                if curvature is not None:
-                    points = _poincare_coordinates(points, root_coordinates, curvature)
-                else:
-                    if root_coordinates is not None:
-                        points -= root_coordinates
-                    points /= model.distance_scale
-                coordinates = points.astype(np.float32)
-                if not np.isfinite(coordinates).all() or (curvature and
-                        np.any(curvature * np.square(coordinates.astype(float)).sum(axis=1) >= 1)):
-                    raise ValueError("Coordinates exceed export precision. Reduce landmark_edge_length.")
-                coordinates[coordinates == 0] = 0.0
-                unique_coordinates[block] = coordinates
-            if anchor is not None:
-                unique_coordinates[group[anchor]] = 0.
+        with torch.no_grad():
             model.coordinates().zero_()
-            for start in range(0, n, 32768):
-                block = slice(start, start + 32768)
-                model.coordinates()[block, :projection.shape[1]].copy_(torch.from_numpy(unique_coordinates[group[block]]))
+            if geom == "product":
+                eff_dims = 0
+                representatives, group, counts = basis.distance_profiles
+                length = cfg.edge_length or 1.0
+                for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                    u_blk, r_blk, _, _, _, _ = _fit_single_block_landmark(
+                        basis, e - s, bg, bc, anchor, cfg.edge_length, 1.0
+                    )
+                    eff_dims += r_blk
+                    for start in range(0, n, 32768):
+                        block = slice(start, start + 32768)
+                        model.coordinates()[block, s:s + r_blk].copy_(torch.from_numpy(u_blk[group[block]]))
+                unique_coordinates = model.coordinates().detach().cpu().numpy()[representatives]
+                eff_proj_cols = eff_dims
+            else:
+                unique_coordinates, eff_proj_cols, length, representatives, group, counts = _fit_single_block_landmark(
+                    basis, args.embedding_dim, geom, curvature, anchor, cfg.edge_length, getattr(model, "distance_scale", 1.0)
+                )
+                for start in range(0, n, 32768):
+                    block = slice(start, start + 32768)
+                    model.coordinates()[block, :eff_proj_cols].copy_(torch.from_numpy(unique_coordinates[group[block]]))
     except (FloatingPointError, np.linalg.LinAlgError) as error:
         raise ValueError("Unstable landmark spectrum. Reduce landmark_edge_length.") from error
-    if projection.shape[1]:
+
+    if cfg.refine_epochs > 0 and dataset is not None:
+        _refine_hydra_plus(model, dataset, basis, cfg, args, root)
+
+    coords_np = model.coordinates().detach().cpu().numpy()
+    if eff_proj_cols and cfg.refine_epochs == 0:
         row_type = np.dtype((np.void, unique_coordinates.itemsize * unique_coordinates.shape[1]))
-        _, row_groups = np.unique(unique_coordinates.view(row_type).ravel(), return_inverse=True)
+        _, row_groups = np.unique(np.ascontiguousarray(unique_coordinates).view(row_type).ravel(), return_inverse=True)
         multiplicity = np.zeros(row_groups.max() + 1, dtype=np.int64)
         np.add.at(multiplicity, row_groups, counts)
+    elif len(coords_np):
+        rounded = np.round(coords_np, decimals=4)
+        row_type = np.dtype((np.void, rounded.itemsize * rounded.shape[1]))
+        _, multiplicity = np.unique(np.ascontiguousarray(rounded).view(row_type).ravel(), return_counts=True)
     else:
         multiplicity = np.array([n])
+
+    algo_map = {"euclidean": "landmark_mds", "hyperbolic": "l_hydra", "lorentz": "l_hydra_lorentz", "product": "product_landmark"}
+    algo = algo_map[geom]
+    if cfg.refine_epochs > 0:
+        algo += "+hydra_plus"
     details = {"distinct_distance_profiles": len(representatives), "distinct_coordinate_rows": len(multiplicity),
                "nodes_sharing_coordinates": int(multiplicity[multiplicity > 1].sum()),
                "largest_tied_group": int(multiplicity.max()), "numpy_version": np.__version__,
-               "scipy_version": scipy.__version__, "algorithm": "landmark_mds" if curvature is None else "l_hydra",
-               "landmark_rows": basis.rows.tolist(), "effective_dimensions": projection.shape[1],
+               "scipy_version": scipy.__version__, "algorithm": algo,
+               "landmark_rows": basis.rows.tolist(), "effective_dimensions": eff_proj_cols,
                "edge_length": length, "maximum_landmark_hops": max_hops, "training_components": basis.components,
                "synthetic_hub_links": basis.components if basis.components > 1 else 0,
-               "graph_metric": "undirected shortest path on training edges", "compute_device": "cpu"}
+               "graph_metric": "undirected shortest path on training edges",
+               "compute_device": str(args.device) if cfg.refine_epochs > 0 else "cpu",
+               "method_params": asdict(cfg)}
     return model.eval(), details

@@ -1,0 +1,614 @@
+"""Comprehensive portable regression tests for refactored PR #10:
+- 4 Independent Geometries: `euclidean`, `poincare` (alias `hyperbolic`), `lorentz`, `product` (`--geometry_param`)
+- 3-Level Method Hierarchy: 6 Families -> 13 Canonical Parent Methods -> 14 Named Parameter Presets
+- Consistent `--param key=value` / `--method_params` / `--list_methods` sub-parameter system
+- Geometry x Method orthogonality across contrastive, dual_context, cones, disks, landmark, walks, svd, diffusion, order, autoencoder
+- Exact Poincare <-> Lorentz isometry & bit-exact CPU determinism
+"""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import replace
+
+import polars as pl
+import pytest
+import torch
+
+from context.args import Args
+from context.export import load_embedding, to_linear_features
+from context.graph import Graph
+from context.methods import (
+    ALL_METHOD_NAMES,
+    CANONICAL_METHOD_NAMES,
+    METHOD_FAMILIES,
+    METHOD_PRESETS,
+    PARENT_METHODS,
+    format_methods_table,
+    normalize_geometry,
+    resolve_method_config,
+    resolve_method_spec,
+    resolve_product_geometry,
+)
+from context.model import (
+    create_embedding,
+    lorentz_logmap0,
+    lorentz_pairwise_distance,
+    lorentz_to_poincare,
+    pairwise_distance,
+    poincare_logmap0,
+    poincare_to_lorentz,
+)
+from context.sota import disk_subsumption_margin, lorentz_cone_energy
+from context.train import output_folder, train
+
+
+@pytest.fixture
+def rich_dag(tmp_path):
+    """20-node multi-parent DAG + synthetic EL++ extra relationships + synonym labels."""
+    edges = [
+        (0, 1), (0, 2), (0, 3),
+        (1, 4), (1, 5), (2, 5), (2, 6), (3, 6), (3, 7),
+        (4, 8), (4, 9), (5, 9), (5, 10), (6, 10), (6, 11), (7, 11), (7, 12),
+        (8, 13), (9, 13), (9, 14), (10, 14), (10, 15), (11, 15), (11, 16), (12, 16),
+        (13, 17), (14, 17), (14, 18), (15, 18), (15, 19), (16, 19),
+    ]
+    g = Graph(pl.DataFrame([(p, c, 1) for p, c in edges], schema=["parent", "child", "weight"], orient="row"))
+    graph_path = tmp_path / "rich_dag.pkl"
+    g.save(graph_path)
+
+    rel_path = tmp_path / "extra_rels.csv"
+    rel_rows = ["source,relation,target"]
+    for i in range(4, 20):
+        rel_rows.append(f"{i},finding_site,{100 + (i % 4)}")
+        rel_rows.append(f"{i},associated_morphology,{200 + (i % 3)}")
+    rel_rows.extend(["13,due_to,8", "17,due_to,13"])
+    rel_path.write_text("\n".join(rel_rows) + "\n")
+
+    syn_path = tmp_path / "synonyms.csv"
+    terms = ["root", "thoracic", "cardiac", "vascular", "pulmonary", "inflammatory", "neoplasm", "chronic"]
+    syn_rows = ["concept_id,text"]
+    for i in range(20):
+        t1, t2 = terms[i % len(terms)], terms[(i * 3 + 1) % len(terms)]
+        syn_rows.append(f"{i},{t1} {t2} disorder node{i}")
+        syn_rows.append(f"{i},clinical {t1} finding")
+    syn_path.write_text("\n".join(syn_rows) + "\n")
+
+    return graph_path, rel_path, syn_path
+
+
+def test_orthogonal_hierarchy_registry_and_list_methods(capsys):
+    assert len(METHOD_FAMILIES) == 6
+    assert len(PARENT_METHODS) == 13
+    assert len(CANONICAL_METHOD_NAMES) == 13
+    assert len(METHOD_PRESETS) == 14
+    assert len(ALL_METHOD_NAMES) == 19
+    assert normalize_geometry("poincare") == "hyperbolic"
+    assert normalize_geometry("hyperbolic") == "hyperbolic"
+
+    # Completeness invariant: Poincare ('hyperbolic') retained alongside Lorentz, Euclidean, Product
+    for m in ("contrastive", "dual_context", "landmark"):
+        assert set(("euclidean", "hyperbolic", "lorentz", "product")).issubset(PARENT_METHODS[m].geometries)
+    assert set(("hyperbolic", "lorentz")).issubset(PARENT_METHODS["cones"].geometries)
+    assert set(("euclidean", "hyperbolic", "lorentz")).issubset(PARENT_METHODS["disks"].geometries)
+
+    table = format_methods_table()
+    for fam in METHOD_FAMILIES:
+        assert fam.upper() in table
+    for pname in CANONICAL_METHOD_NAMES:
+        assert pname in table
+    for prname in METHOD_PRESETS:
+        assert prname in table
+
+    assert train(Args(list_methods=True)) == []
+    out = capsys.readouterr().out
+    assert "4 INDEPENDENT GEOMETRIES" in out and "6 FAMILIES" in out
+
+
+def test_unified_params_presets_and_independent_product_geometry_parser():
+    # Preset resolution: deepwalk -> walks(p=1,q=1); node2vec -> walks(p=1,q=0.5,ns)
+    dw_spec, dw_pre = resolve_method_spec("deepwalk")
+    assert dw_spec.name == "walks" and dw_pre is not None
+    dw_cfg = resolve_method_config(Args(training_method="deepwalk"))
+    n2v_cfg = resolve_method_config(Args(training_method="node2vec"))
+    assert dw_cfg.return_p == 1.0 and dw_cfg.inout_q == 1.0 and dw_cfg.objective == "auto"
+    assert n2v_cfg.inout_q == 0.5 and n2v_cfg.objective == "ns"
+
+    # Precedence: defaults < preset < legacy flag < method_params < --param
+    cfg = resolve_method_config(
+        Args(
+            training_method="cones",
+            cone_aperture=0.2,
+            method_params='{"aperture": 0.3, "stress_weight": 0.7}',
+            param=["aperture=0.4", "init-mode=landmark", "riemannian_grad=false"],
+        )
+    )
+    assert cfg.aperture == pytest.approx(0.4)
+    assert cfg.stress_weight == pytest.approx(0.7)
+    assert cfg.init_mode == "landmark" and cfg.riemannian_grad is False
+
+    # Independent compact `--geometry_param blocks=...` syntax accepts poincare + lorentz + euclidean!
+    slices, geoms, curvs, weights = resolve_product_geometry(
+        Args(
+            geometry="product",
+            embedding_dim=12,
+            geometry_param=["blocks=poincare:4@0.05*1.0,lorentz:6@0.2*0.8,euclidean:2*0.5"],
+        )
+    )
+    assert slices == [(0, 4), (4, 10), (10, 12)]
+    assert geoms == ["hyperbolic", "lorentz", "euclidean"]
+    assert curvs == [0.05, 0.2, 0.0]
+    assert weights == [1.0, 0.8, 0.5]
+
+    # Strict validation rejects typos and invalid bounds
+    with pytest.raises(ValueError, match="Unknown sub-parameter"):
+        resolve_method_config(Args(training_method="dual_context", param=["nonexistent_key=1"]))
+    with pytest.raises(ValueError, match="Unknown --geometry_param"):
+        resolve_product_geometry(Args(geometry="product", embedding_dim=8, geometry_param=["bogus=1"]))
+    with pytest.raises(ValueError, match="Unknown geometry"):
+        normalize_geometry("hyperbolic_disk")
+
+
+@pytest.mark.parametrize("c", [0.05, 0.25, 1.0])
+def test_poincare_lorentz_exact_isometry_logmaps_and_3geom_disks(c):
+    torch.manual_seed(11)
+    x_p = torch.randn(10, 6, dtype=torch.float64) * (0.15 / math.sqrt(c))
+    x_l = poincare_to_lorentz(x_p, curvature=c)
+    torch.testing.assert_close(lorentz_to_poincare(x_l, curvature=c), x_p, rtol=1e-5, atol=1e-5)
+
+    m_p = create_embedding(10, 6, "poincare", c, None, 1.0)
+    m_l = create_embedding(10, 6, "lorentz", c, None, 1.0)
+    assert m_p.geometry == "hyperbolic" and m_l.geometry == "lorentz"
+    with torch.no_grad():
+        m_p.coordinates().copy_(x_p.float())
+        m_l.coordinates().copy_(x_l.float())
+    d_p = pairwise_distance(m_p.coordinates(), m_p.coordinates(), curvature=c, geometry="poincare")
+    d_l = lorentz_pairwise_distance(m_l.coordinates(), m_l.coordinates(), curvature=c)
+    torch.testing.assert_close(d_p, d_l, rtol=2e-4, atol=2e-4)
+
+    # Exact vector-for-vector isometric agreement between Poincare and Lorentz logmap0!
+    t_p = poincare_logmap0(x_p, curvature=c)
+    t_l = lorentz_logmap0(x_l, curvature=c)
+    torch.testing.assert_close(t_p, t_l, rtol=1e-5, atol=1e-5)
+
+    # MERU Lorentz cone asymmetry
+    parent_l = torch.tensor([[0.8, 0.0, 0.0, 0.0]], dtype=torch.float64) / math.sqrt(c)
+    child_l = torch.tensor([[2.2, 0.0, 0.0, 0.0]], dtype=torch.float64) / math.sqrt(c)
+    assert float(lorentz_cone_energy(parent_l, child_l, curvature=c, aperture=0.1)) == pytest.approx(0.0, abs=1e-5)
+    assert float(lorentz_cone_energy(child_l, parent_l, curvature=c, aperture=0.1)) > 1.0
+
+    # Ball / Disk subsumption margin works cleanly in ALL 3 geometries (euclidean, poincare, lorentz)!
+    for g in ("euclidean", "poincare", "lorentz"):
+        dp = torch.tensor([[0.0, 0.0, 0.0, 4.0]])
+        dc = torch.tensor([[0.2, 0.0, 0.0, 1.0]])
+        assert float(disk_subsumption_margin(dp, dc, curvature=c, geometry=g)) > 0.0
+        assert float(disk_subsumption_margin(dc, dp, curvature=c, geometry=g)) < 0.0
+
+
+@pytest.mark.parametrize(
+    "method,geometry,gparams,mparams",
+    [
+        # Contrastive (direct & transitive) across ALL 4 independent geometries!
+        ("contrastive", "euclidean", [], ["pairs=direct", "temperature=0.3"]),
+        ("contrastive", "poincare", [], ["pairs=direct", "temperature=0.3"]),
+        ("contrastive", "lorentz", [], ["pairs=direct", "temperature=0.3", "hard_negative_fraction=0.5"]),
+        ("contrastive", "product", ["blocks=poincare:4@0.05,lorentz:4@0.05,euclidean:4"], ["pairs=direct", "temperature=0.3"]),
+        ("contrastive", "poincare", [], ["pairs=transitive", "hop_weighting=inverse", "stress_weight=0.4", "landmarks=8"]),
+        ("contrastive", "lorentz", [], ["pairs=transitive", "hop_weighting=inverse", "init_mode=landmark", "landmarks=8"]),
+        ("contrastive", "product", ["blocks=poincare:4@0.05,lorentz:4@0.05,euclidean:4"], ["pairs=transitive", "stress_weight=0.5", "landmarks=8"]),
+        # Dual-Context across ALL 4 independent geometries + optional disk radius!
+        ("dual_context", "euclidean", [], ["landmarks=8", "stress_weight=0.8", "depth_weight=0.4"]),
+        ("dual_context", "poincare", [], ["landmarks=8", "stress_weight=0.5", "depth_weight=0.3"]),
+        ("dual_context", "lorentz", [], ["landmarks=8", "disk_weight=0.5"]),
+        ("dual_context", "product", ["blocks=poincare:4@0.05,lorentz:4@0.05,euclidean:4"], ["landmarks=8", "stress_weight=0.5"]),
+        # Cones in Poincare (Ganea) & Lorentz (MERU)
+        ("cones", "poincare", [], ["init_mode=landmark", "landmarks=8"]),
+        ("cones", "lorentz", [], ["init_mode=landmark", "landmarks=8", "stress_weight=0.5"]),
+        # Disks in ALL 3 compatible geometries: Euclidean (ELEm), Poincare, Lorentz (Suzuki 2019)!
+        ("disks", "euclidean", [], ["landmarks=8", "init_mode=landmark"]),
+        ("disks", "poincare", [], ["landmarks=8", "init_mode=landmark"]),
+        ("disks", "lorentz", [], ["landmarks=8", "init_mode=landmark"]),
+        # Landmark across ALL 4 geometries (including Product + Hydra+ refinement!)
+        ("landmark", "poincare", [], ["landmarks=8", "refine_epochs=0"]),
+        ("landmark", "lorentz", [], ["landmarks=8", "refine_epochs=4"]),
+        ("landmark", "product", ["blocks=poincare:4@0.05,lorentz:4@0.05,euclidean:4"], ["landmarks=8", "refine_epochs=4"]),
+    ],
+)
+def test_orthogonal_geometry_x_method_end_to_end_and_cpu_determinism(rich_dag, tmp_path, method, geometry, gparams, mparams):
+    graph_path, _, _ = rich_dag
+    is_direct = method == "contrastive" and "pairs=direct" in mparams
+    base = Args(
+        graph_file=str(graph_path),
+        graph_id="full",
+        output_directory=str(tmp_path),
+        experiment_id="run1",
+        training_method=method,
+        geometry=geometry,
+        geometry_param=gparams,
+        root_node_label=0 if (is_direct or method == "landmark") else None,
+        embedding_dim=12,
+        curvature=0.05,
+        epochs=4,
+        learning_rate=0.02,
+        optimizer="adam",
+        burn_in=False,
+        batch_size=32,
+        negative_samples=4,
+        eval_interval=4 if is_direct else 1,
+        write_tsv=False,
+        seed=19,
+        device="cpu",
+        param=mparams,
+    )
+    recs = train(base)
+    assert isinstance(recs, list) and len(recs) >= 1
+    folder1 = output_folder(base, geometry)
+    art1 = load_embedding(folder1 / "embedding.pt", geometry=geometry)
+    assert art1["embeddings"].shape == (20, 12)
+    assert torch.isfinite(art1["embeddings"]).all()
+
+    meta = json.loads((folder1 / "embedding.json").read_text())
+    assert meta["parent_method"] == resolve_method_spec(method)[0].name
+    assert meta["method_family"] in METHOD_FAMILIES
+    assert meta["effective_rank"] > 0.0
+    assert 0.0 <= meta["exact_collision_frac"] <= 1.0
+    if method == "disks" or "disk_weight=0.5" in mparams:
+        assert meta["representation_format"] == "disk_center_plus_radius"
+        assert (art1["embeddings"][:, -1] > 0).all()
+
+    # Downstream linear features work for EVERY geometry & representation format!
+    feats = to_linear_features(art1)
+    assert feats.shape == (20, 12) and torch.isfinite(feats).all()
+
+    # Bit-exact CPU determinism across independent runs
+    run2 = replace(base, experiment_id="run2")
+    train(run2)
+    art2 = load_embedding(output_folder(run2, geometry) / "embedding.pt", geometry=geometry)
+    assert torch.equal(art1["embeddings"], art2["embeddings"])
+
+
+def test_parent_methods_match_named_presets_and_multi_relational_fusion(rich_dag, tmp_path):
+    graph_path, rel_path, syn_path = rich_dag
+
+    # 1. Parent `svd` reproduces `ic_tc_svd`, `adjacency_svd(normalize=true)`, `hope(katz)`, `hope(strap_ppr)`!
+    for parent_p, preset_name, preset_p in (
+        (["matrix=ic_tc", "svd_iterations=2"], "ic_tc_svd", []),
+        (["matrix=adjacency", "normalize=true"], "adjacency_svd", ["normalize=true"]),
+        (["matrix=ppr", "ppr_alpha=0.25"], "hope", ["mode=strap_ppr", "ppr_alpha=0.25"]),
+    ):
+        a1 = Args(graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+                  experiment_id=f"p_{preset_name}", training_method="svd", geometry="euclidean",
+                  embedding_dim=12, eval_interval=1, write_tsv=False, seed=7, device="cpu", param=parent_p)
+        a2 = replace(a1, experiment_id=f"pr_{preset_name}", training_method=preset_name, param=preset_p)
+        train(a1)
+        train(a2)
+        t1 = load_embedding(output_folder(a1, "euclidean") / "embedding.pt")["embeddings"]
+        t2 = load_embedding(output_folder(a2, "euclidean") / "embedding.pt")["embeddings"]
+        assert torch.equal(t1, t2)
+
+    # 2. Parent `diffusion` reproduces `fastrp` (geometric) & `ancestor`!
+    for mode, preset_name, extra in (
+        ("fastrp", "fastrp", ["hop_weighting=geometric", "per_hop_normalize=true", "identity_mix=0.25"]),
+        ("ancestor", "ancestor", ["mix=0.6", "decay=0.4"]),
+    ):
+        a1 = Args(graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+                  experiment_id=f"d_{preset_name}", training_method="diffusion", geometry="euclidean",
+                  embedding_dim=12, eval_interval=1, write_tsv=False, seed=7, device="cpu", param=[f"mode={mode}", *extra])
+        a2 = replace(a1, experiment_id=f"dr_{preset_name}", training_method=preset_name, param=extra)
+        train(a1)
+        train(a2)
+        assert torch.equal(
+            load_embedding(output_folder(a1, "euclidean") / "embedding.pt")["embeddings"],
+            load_embedding(output_folder(a2, "euclidean") / "embedding.pt")["embeddings"],
+        )
+
+    # 3. Parent `order` (`vendrov`) & `autoencoder` (`cosine_infonce`) deterministic
+    for m, extra in (
+        ("order", ["mode=vendrov", "epochs=5"]),
+        ("autoencoder", ["decoder=cosine_infonce", "epochs=5"]),
+    ):
+        a1 = Args(graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+                  experiment_id=f"{m}_1", training_method=m, geometry="euclidean",
+                  embedding_dim=12, eval_interval=1, write_tsv=False, seed=9, device="cpu", param=extra)
+        a2 = replace(a1, experiment_id=f"{m}_2")
+        train(a1)
+        train(a2)
+        assert torch.equal(
+            load_embedding(output_folder(a1, "euclidean") / "embedding.pt")["embeddings"],
+            load_embedding(output_folder(a2, "euclidean") / "embedding.pt")["embeddings"],
+        )
+
+    # 4. Multi-relational EL++ + Lexical fusion across dual_context, boxes (Box²EL), contrastive(product), walks (OWL2Vec*)
+    dc_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="dc_elpp_lex", training_method="dual_context", geometry="euclidean",
+        embedding_dim=12, epochs=4, learning_rate=0.025, batch_size=32, negative_samples=4,
+        eval_interval=1, write_tsv=False, seed=7, device="cpu",
+        extra_relationships=str(rel_path), synonyms_file=str(syn_path),
+        param=["landmarks=8"],
+    )
+    train(dc_args)
+    dc_meta = json.loads((output_folder(dc_args, "euclidean") / "training.json").read_text())
+    assert dc_meta["has_extra_relations"] is True and dc_meta["has_lexical_tokens"] is True
+
+    # Modified extra_relationships invalidates cached resume
+    rel_path2 = tmp_path / "extra_rels_v2.csv"
+    rel_path2.write_text(rel_path.read_text() + "19,finding_site,101\n")
+    with pytest.raises(ValueError, match="No saved run matches"):
+        train(replace(dc_args, extra_relationships=str(rel_path2), resume=True))
+
+    box_args = replace(dc_args, experiment_id="box2el", training_method="boxes", synonyms_file=None,
+                       param=["center_metric_weight=0.5", "stress_weight=0.4", "landmarks=8"])
+    train(box_args)
+    assert json.loads((output_folder(box_args, "euclidean") / "training.json").read_text())["has_extra_relations"] is True
+
+    pytest.importorskip("gensim")
+    owl_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="owl2vec", training_method="walks", geometry="euclidean",
+        embedding_dim=12, eval_interval=1, write_tsv=False, seed=7, threads=1, device="cpu",
+        extra_relationships=str(rel_path), synonyms_file=str(syn_path),
+        param=["walks_per_node=2", "walk_length=8", "window=3", "epochs=2", "degree_penalty=0.5", "subsample=0.001"],
+    )
+    train(owl_args)
+    owl_meta = json.loads((output_folder(owl_args, "euclidean") / "training.json").read_text())
+    assert owl_meta["has_extra_relations"] is True and owl_meta["has_lexical_tokens"] is True and "OWL2Vec" in owl_meta["algorithm"]
+
+
+@pytest.mark.parametrize(
+    "method,geometry,gparams,mparams",
+    [
+        ("dual_context", "lorentz", [], ["landmarks=6"]),
+        ("disks", "poincare", [], ["landmarks=6"]),
+        ("contrastive", "product", ["blocks=lorentz@0.05,euclidean"], ["pairs=transitive", "landmarks=6"]),
+        ("svd", "euclidean", [], ["matrix=ic_tc"]),
+    ],
+)
+def test_held_out_split_and_refit_orthogonal_methods(rich_dag, tmp_path, method, geometry, gparams, mparams):
+    graph_path, _, _ = rich_dag
+    sel_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="sel", training_method=method, geometry=geometry, geometry_param=gparams,
+        embedding_dim=10, curvature=0.05, epochs=3, learning_rate=0.02, batch_size=32,
+        negative_samples=4, validation_fraction=0.08, split_policy="preserve_degrees",
+        retrieval_direction="parents", eval_interval=1, write_tsv=False, seed=5, device="cpu",
+        param=mparams,
+    )
+    train(sel_args)
+    sel_folder = output_folder(sel_args, geometry)
+    summary = json.loads((sel_folder / "training.json").read_text())
+    assert summary["test"]["queries"] > 0 and math.isfinite(summary["best_validation_ap"])
+
+    train(Args(output_directory=str(tmp_path), experiment_id="refit", graph_file=str(graph_path), refit_from=str(sel_folder)))
+    refit_folder = output_folder(replace(sel_args, experiment_id="refit"), geometry)
+    refit_summary = json.loads((refit_folder / "training.json").read_text())
+    assert refit_summary["training_scope"] == "full_graph_refit"
+    assert refit_summary["training_edges"] == refit_summary["graph_edges"]
+
+
+def test_audit_controls_preserve_product_blocks_and_disk_radius(rich_dag, tmp_path):
+    """Audit regression: permute_embedding must preserve product block specs and disk representation format."""
+    from context.controls import permute_embedding
+
+    graph_path, _, _ = rich_dag
+    # Product manifold permutation control
+    p_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="prod_ctrl", training_method="contrastive", geometry="product",
+        geometry_param=["blocks=poincare:4@0.05,lorentz:4@0.05,euclidean:4"],
+        param=["pairs=transitive", "landmarks=8"], embedding_dim=12, epochs=2,
+        learning_rate=0.02, batch_size=32, negative_samples=4, eval_interval=1, write_tsv=False, seed=7,
+    )
+    train(p_args)
+    src_p = output_folder(p_args, "product") / "embedding.pt"
+    permute_embedding(src_p, tmp_path / "perm_prod", matching="degree", graph_file=graph_path, seed=11)
+    art_p = load_embedding(tmp_path / "perm_prod/embedding.pt", geometry="product")
+    assert art_p["metadata"]["block_geoms"] == ["hyperbolic", "lorentz", "euclidean"]
+    assert art_p["metadata"]["block_slices"] == [[0, 4], [4, 8], [8, 12]]
+    assert to_linear_features(art_p).shape == (20, 12)
+
+    # Disks permutation control
+    d_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="disk_ctrl", training_method="disks", geometry="poincare",
+        param=["landmarks=8"], embedding_dim=12, curvature=0.05, epochs=2,
+        learning_rate=0.02, batch_size=32, negative_samples=4, eval_interval=1, write_tsv=False, seed=7,
+    )
+    train(d_args)
+    src_d = output_folder(d_args, "poincare") / "embedding.pt"
+    permute_embedding(src_d, tmp_path / "perm_disk", matching="degree", graph_file=graph_path, seed=11)
+    art_d = load_embedding(tmp_path / "perm_disk/embedding.pt", geometry="poincare")
+    assert art_d["metadata"]["representation_format"] == "disk_center_plus_radius"
+    assert (art_d["embeddings"][:, -1] > 0).all()
+    assert to_linear_features(art_d).shape == (20, 12)
+
+
+def test_audit_anchored_root_disk_export_and_checkpoint_roundtrip(tmp_path):
+    """Audit regression: anchored-root disk models zero center coords while keeping strictly positive radii."""
+    from context.export import export_embedding, load_model, save_checkpoint
+
+    model = create_embedding(6, 5, "poincare", curvature=0.05, root_concept_index=0, has_radius_column=True)
+    with torch.no_grad():
+        model.coordinates().fill_(0.1)
+        model.coordinates()[0, :-1].zero_()
+        model.coordinates()[:, -1] = torch.tensor([3.0, 2.0, 1.5, 1.0, 0.8, 0.5])
+    export_embedding(
+        tmp_path, model, list(range(6)), [str(i) for i in range(6)], 1,
+        graph_root_index=0, provenance={"representation_format": "disk_center_plus_radius"}, write_tsv=False,
+    )
+    art = load_embedding(tmp_path / "embedding.pt", geometry="poincare")
+    assert art["metadata"]["root_index"] == 0
+    assert float(art["embeddings"][0, -1]) == pytest.approx(3.0)
+    assert torch.count_nonzero(art["embeddings"][0, :-1]) == 0
+
+    ckpt = tmp_path / "disk_ckpt.pt"
+    save_checkpoint(ckpt, model, Args(), 1, [0.5])
+    loaded = load_model(ckpt)
+    assert loaded.has_radius_column is True
+
+
+def test_audit_comma_joined_params_and_direct_contrastive_guards(rich_dag, tmp_path):
+    """Audit regression: comma-joined --param works alongside blocks=a,b,c; direct contrastive guards multi-hop params."""
+    graph_path, _, _ = rich_dag
+    cfg = resolve_method_config(
+        Args(training_method="cones", param=["aperture=0.15,init_mode=landmark,landmarks=8,riemannian_grad=false"])
+    )
+    assert cfg.aperture == pytest.approx(0.15) and cfg.init_mode == "landmark" and cfg.landmarks == 8 and cfg.riemannian_grad is False
+
+    # Comma-valued geometry_param blocks remains intact while combining with other keys
+    slices, geoms, curvs, _ = resolve_product_geometry(
+        Args(geometry="product", embedding_dim=12, geometry_param=["blocks=poincare:4@0.05,lorentz:4@0.05,euclidean:4"])
+    )
+    assert slices == [(0, 4), (4, 8), (8, 12)] and geoms == ["hyperbolic", "lorentz", "euclidean"]
+
+    # Direct contrastive rejects multi-hop-only options instead of silently ignoring them
+    with pytest.raises(ValueError, match="pairs=transitive"):
+        train(Args(
+            graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+            experiment_id="bad_direct", training_method="contrastive", geometry="lorentz",
+            param=["pairs=direct,stress_weight=0.5"], embedding_dim=8, epochs=2, learning_rate=0.02,
+        ))
+
+    # Direct contrastive supports init_mode=landmark cleanly
+    ok_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="direct_lm_init", training_method="contrastive", geometry="lorentz",
+        param=["pairs=direct,init_mode=landmark,landmarks=8"], embedding_dim=8, curvature=0.05,
+        epochs=2, learning_rate=0.02, optimizer="adam", burn_in=False, batch_size=32,
+        negative_samples=4, eval_interval=2, write_tsv=False, seed=7,
+    )
+    train(ok_args)
+    assert load_embedding(output_folder(ok_args, "lorentz") / "embedding.pt")["embeddings"].shape == (20, 8)
+
+
+@pytest.mark.parametrize("c", [0.05, 0.25, 1.0])
+def test_audit_lorentz_poincare_cone_energy_exact_isometry(c):
+    """Audit regression: cancellation-free lorentz_cone_energy equals Ganea 2018 cone_energy under exact isometry."""
+    from context.sota import cone_energy
+
+    torch.manual_seed(42)
+    xp = torch.randn(16, 6, dtype=torch.float64) * (0.18 / math.sqrt(c))
+    xc = torch.randn(16, 6, dtype=torch.float64) * (0.28 / math.sqrt(c))
+    # Keep norms above cone inner radius
+    xp = xp / torch.linalg.vector_norm(xp, dim=-1, keepdim=True) * (0.35 / math.sqrt(c))
+    xc = xc / torch.linalg.vector_norm(xc, dim=-1, keepdim=True) * (0.65 / math.sqrt(c))
+    ep_p = cone_energy(xp, xc, curvature=c, aperture=0.1)
+    ep_l = lorentz_cone_energy(poincare_to_lorentz(xp, curvature=c), poincare_to_lorentz(xc, curvature=c), curvature=c, aperture=0.1)
+    torch.testing.assert_close(ep_p, ep_l, rtol=1e-4, atol=1e-4)
+
+
+def test_audit_cones_init_embedding_cross_curvature_and_row_alignment(rich_dag, tmp_path):
+    """Audit regression: cones --init_embedding converts curvature cleanly and aligns permuted concept_ids."""
+    from context.export import export_embedding
+
+    graph_path, _, _ = rich_dag
+    # Create a Poincare c=0.05 warm-start with REVERSED concept_ids order
+    m_src = create_embedding(20, 8, "poincare", curvature=0.05, root_concept_index=None)
+    with torch.no_grad():
+        torch.manual_seed(3)
+        m_src.coordinates().uniform_(-0.2, 0.2)
+    src_dir = tmp_path / "src_init"
+    src_dir.mkdir()
+    rev_ids = list(reversed(range(20)))
+    export_embedding(src_dir, m_src, rev_ids, [str(i) for i in rev_ids], 1, write_tsv=False)
+
+    # Warm-start Lorentz cones at a DIFFERENT curvature c=0.25 from the reversed-ID Poincare c=0.05 artifact!
+    c_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="cones_cross_c", training_method="cones", geometry="lorentz",
+        init_embedding=str(src_dir / "embedding.pt"), embedding_dim=8, curvature=0.25,
+        epochs=2, learning_rate=0.02, batch_size=32, negative_samples=4, eval_interval=1, write_tsv=False, seed=9,
+    )
+    train(c_args)
+    art = load_embedding(output_folder(c_args, "lorentz") / "embedding.pt", geometry="lorentz")
+    assert torch.isfinite(art["embeddings"]).all()
+
+
+def test_audit_tsv_inch_quotes_and_omop_is_a_dedup(tmp_path):
+    """Audit regression: TSV auxiliary readers handle unescaped quotes and skip OMOP Is a/Subsumes backbone rows."""
+    from context.relations import load_extra_relationships, load_lexical_tokens
+
+    syn_tsv = tmp_path / "synonyms.tsv"
+    syn_tsv.write_text('concept_id\tconcept_name\n1\t3" needle gauge injury\n2\tType "A" viral syndrome\n1\tneedle gauge finding\n2\tviral syndrome acute\n')
+    lex = load_lexical_tokens(syn_tsv, [1, 2], min_count=1)
+    assert lex is not None and len(lex["pairs"]) >= 4
+
+    rel_tsv = tmp_path / "concept_rel.tsv"
+    rel_tsv.write_text("concept_id_1\trelationship_id\tconcept_id_2\n1\tIs a\t2\n2\tSubsumes\t1\n1\tFinding site\t999\n2\tFinding site\t999\n")
+    rels = load_extra_relationships(rel_tsv, [1, 2], seed=1)
+    assert rels is not None
+    assert rels["role_names"] == ["Finding site"]
+    assert len(rels["triples"]) == 2
+
+
+def test_audit_high_curvature_product_dual_context_and_svd_preset_equivalence(rich_dag, tmp_path):
+    """Audit regression: high-curvature Poincare product dual_context stays inside ball; svd(ic_tc) == ic_tc_svd."""
+    graph_path, _, _ = rich_dag
+    # Pure high-curvature Poincare product blocks in dual_context (previously pushed ||x|| -> 4.2 into ball wall!)
+    dc_prod = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="dc_prod_highc", training_method="dual_context", geometry="product",
+        geometry_param=["blocks=poincare:6@1.0,poincare:6@1.0"],
+        param=["landmarks=8,depth_weight=1.0,stress_weight=0.8"],
+        embedding_dim=12, epochs=4, learning_rate=0.025, batch_size=32, negative_samples=4,
+        eval_interval=1, write_tsv=False, seed=7,
+    )
+    train(dc_prod)
+    art = load_embedding(output_folder(dc_prod, "product") / "embedding.pt", geometry="product")
+    pts = art["embeddings"]
+    assert (pts[:, :6].square().sum(-1) < 1.0).all()
+    assert (pts[:, 6:].square().sum(-1) < 1.0).all()
+
+    # Exact bit-for-bit equivalence: parent `svd --param matrix=ic_tc` == preset `ic_tc_svd`
+    a_par = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="svd_par", training_method="svd", geometry="euclidean",
+        param=["matrix=ic_tc"], embedding_dim=8, eval_interval=1, write_tsv=False, seed=5,
+    )
+    a_pre = replace(a_par, experiment_id="svd_pre", training_method="ic_tc_svd", param=[])
+    train(a_par)
+    train(a_pre)
+    e_par = load_embedding(output_folder(a_par, "euclidean") / "embedding.pt")["embeddings"]
+    e_pre = load_embedding(output_folder(a_pre, "euclidean") / "embedding.pt")["embeddings"]
+    torch.testing.assert_close(e_par, e_pre, rtol=0.0, atol=0.0)
+
+
+def test_audit_panel_extra_relations_and_hydra_product_jitter(rich_dag, tmp_path):
+    """Audit regression: landmark Hydra+ with hard negatives & jitter on product stays inside ball; panel accepts extras."""
+    from context.panel import prepare
+
+    graph_path, rel_path, syn_path = rich_dag
+    lm_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="lm_prod_hneg", training_method="landmark", geometry="product",
+        geometry_param=["blocks=poincare:6@1.0,lorentz:6@0.05"],
+        param=["landmarks=8,refine_epochs=4,hard_negative_fraction=0.5,jitter=0.25"],
+        embedding_dim=12, batch_size=32, negative_samples=4, eval_interval=1, write_tsv=False, seed=7,
+    )
+    train(lm_args)
+    art = load_embedding(output_folder(lm_args, "product") / "embedding.pt", geometry="product")
+    assert (art["embeddings"][:, :6].square().sum(-1) < 1.0).all()
+
+    # Mini 2-arm panel forwarding extra_relationships & synonyms_file cleanly
+    tpl = tmp_path / "mini_panel.json"
+    tpl.write_text(json.dumps({
+        "schema": "context-representation-panel/1",
+        "shared": {"graph_id": "full", "root_node_label": None, "directed": False, "embedding_dim": 8,
+                   "seed": 7, "eval_interval": 1, "write_tsv": False, "device": "cpu"},
+        "arms": [
+            {"name": "dc", "settings": {"training_method": "dual_context", "geometry": "euclidean",
+                                        "epochs": 2, "learning_rate": 0.02, "batch_size": 32, "negative_samples": 4,
+                                        "param": ["landmarks=8"]}},
+            {"name": "prod", "settings": {"training_method": "contrastive", "geometry": "product",
+                                          "geometry_param": ["blocks=poincare:4@0.05,euclidean:4"],
+                                          "epochs": 2, "learning_rate": 0.02, "batch_size": 32, "negative_samples": 4,
+                                          "param": ["pairs=transitive", "landmarks=8"]}},
+        ],
+        "permutations": [{"arm": "prod", "matching": "degree", "seed": 11}],
+    }))
+    res = prepare(template=tpl, graph=graph_path, output=tmp_path / "panel_extra",
+                  extra_relationships=rel_path, synonyms_file=syn_path)
+    assert "extra_relationships_sha256" in res and "synonyms_file_sha256" in res
+    assert len(res["controls"]) == 1
+    perm_art = load_embedding(tmp_path / "panel_extra" / res["controls"][0]["path"], geometry="product")
+    assert perm_art["metadata"]["block_geoms"] == ["hyperbolic", "euclidean"]

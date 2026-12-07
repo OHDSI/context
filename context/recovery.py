@@ -11,9 +11,28 @@ from context.export import atomic_save, file_sha
 
 
 def fit_identity(args, graph_digest, fixed_rates, selection_identity):
+    from dataclasses import asdict
+    from context.methods import normalize_geometry, resolve_method_config, resolve_method_spec, resolve_product_geometry
+
     locations = {"resume", "checkpoint_interval", "output_directory", "experiment_id", "graph_file", "concept_map",
-                 "relationship_file_path", "hierarchy_file_path", "concept_id_file", "edges", "nodes", "init_embedding"}
+                 "relationship_file_path", "hierarchy_file_path", "concept_id_file", "edges", "nodes", "init_embedding",
+                 "extra_relationships", "synonyms_file", "list_methods"}
+    spec, _ = resolve_method_spec(args.training_method)
+    cfg = resolve_method_config(args)
+    geom_norm = normalize_geometry(args.geometry)
     settings = {name: value for name, value in vars(args).items() if name not in locations}
+    settings["geometry"] = geom_norm
+    settings["parent_method"] = spec.name
+    settings["method_family"] = spec.family
+    settings["resolved_method_params"] = asdict(cfg)
+    if geom_norm == "product":
+        slices, geoms, curvs, weights = resolve_product_geometry(args)
+        settings["resolved_product_geometry"] = {
+            "block_slices": [list(s) for s in slices],
+            "block_geoms": geoms,
+            "block_curvatures": curvs,
+            "block_weights": weights,
+        }
     if settings["root_node_label"] is not None:
         settings["root_node_label"] = str(settings["root_node_label"])
     implementation = hashlib.sha256()
@@ -23,12 +42,13 @@ def fit_identity(args, graph_digest, fixed_rates, selection_identity):
     payload = {"settings": settings, "graph_sha256": graph_digest, "fixed_rates": fixed_rates,
                "selection": selection_identity, "source_sha256": implementation.hexdigest(),
                "torch": str(torch.__version__), "threads": args.threads or torch.get_num_threads()}
-    if args.training_method != "sampled":
+    is_direct_contrastive = spec.name == "contrastive" and cfg.pairs == "direct"
+    if not is_direct_contrastive:
         import numpy
         import scipy
         payload["numpy"] = numpy.__version__
         payload["scipy"] = scipy.__version__
-    if args.training_method in ("deepwalk", "node2vec"):
+    if spec.name == "walks":
         from importlib.metadata import version, PackageNotFoundError
         try:
             payload["gensim"] = version("gensim")

@@ -1,0 +1,276 @@
+"""Optional auxiliary ontology inputs (multi-relational EL++ triples, official lexical/synonyms)
+and shared structural helpers (Sánchez intrinsic IC, sibling hard-negative tables) for OHDSI/context.
+
+Strictly optional: when callers do not pass `--extra_relationships` or `--synonyms_file`,
+all methods operate purely on the supplied `Is a` taxonomy graph with zero overhead.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict, deque
+import math
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import polars as pl
+import torch
+
+_TOKEN_RE = re.compile(r"[a-z]{3,}")
+_STOPWORDS = {
+    "and", "the", "with", "without", "for", "from", "due", "not", "elsewhere",
+    "classified", "finding", "disorder", "disease", "structure", "body", "other",
+    "unspecified", "part", "left", "right", "bilateral", "type", "site", "lesion",
+}
+
+
+def compute_dag_depth_and_ic(dataset) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute exact min_depth and Sánchez intrinsic Information Content IC(u) in [0, 1] on a DAG.
+
+    Works safely even if the graph has multiple roots or slight cycles (falls back cleanly).
+    """
+    n = dataset.num_nodes
+    adj_dir = dataset.adjacency(True)  # parent -> child
+    adj_rev = adj_dir.T.tocsr()        # child -> parent
+    parents_of = [adj_rev.indices[adj_rev.indptr[i]:adj_rev.indptr[i + 1]].tolist() for i in range(n)]
+    children_of = [adj_dir.indices[adj_dir.indptr[i]:adj_dir.indptr[i + 1]].tolist() for i in range(n)]
+
+    # Min depth from roots (in-degree == 0) via BFS
+    in_deg = np.array([len(p) for p in parents_of], dtype=np.int32)
+    roots = np.flatnonzero(in_deg == 0)
+    if len(roots) == 0:
+        roots = np.array([0], dtype=np.int32)
+    min_depth = np.full(n, -1, dtype=np.int32)
+    q = deque(int(r) for r in roots)
+    for r in roots:
+        min_depth[int(r)] = 0
+    while q:
+        u = q.popleft()
+        du = min_depth[u] + 1
+        for v in children_of[u]:
+            if min_depth[v] == -1:
+                min_depth[v] = du
+                q.append(v)
+    min_depth[min_depth < 0] = 0
+
+    # Topological descendant count for exact intrinsic IC
+    in_rem = in_deg.copy()
+    tq = deque(int(r) for r in np.flatnonzero(in_rem == 0))
+    topo = []
+    while tq:
+        u = tq.popleft()
+        topo.append(u)
+        for v in children_of[u]:
+            in_rem[v] -= 1
+            if in_rem[v] == 0:
+                tq.append(v)
+
+    desc_count = np.zeros(n, dtype=np.int32)
+    if len(topo) == n and n <= 250_000:
+        anc_sets: List[set] = [set() for _ in range(n)]
+        for u in topo:
+            aset: set = set()
+            for p in parents_of[u]:
+                aset.add(p)
+                aset.update(anc_sets[p])
+            anc_sets[u] = aset
+            for a in aset:
+                desc_count[a] += 1
+    else:
+        # Fallback for cyclic graphs: use out-degree proxy
+        desc_count = np.diff(adj_dir.indptr).astype(np.int32)
+
+    denom = math.log(max(2.0, float(n)))
+    ic = -np.log((desc_count.astype(np.float64) + 1.0) / max(2.0, float(n))) / denom
+    ic = np.clip(ic, 0.0, 1.0).astype(np.float32)
+    return min_depth, ic
+
+
+def build_sibling_table(dataset, max_sibs: int = 16, seed: int = 1) -> Tuple[np.ndarray, np.ndarray]:
+    """Precompute fast (N, max_sibs) sibling candidate table for O(1) hard negative sampling."""
+    n = dataset.num_nodes
+    adj_dir = dataset.adjacency(True)
+    adj_rev = adj_dir.T.tocsr()
+    rng = np.random.default_rng(seed)
+    sib_table = np.full((n, max_sibs), -1, dtype=np.int32)
+    sib_len = np.zeros(n, dtype=np.int32)
+    for u in range(n):
+        pars = adj_rev.indices[adj_rev.indptr[u]:adj_rev.indptr[u + 1]]
+        sibs: List[int] = []
+        for p in pars:
+            ch = adj_dir.indices[adj_dir.indptr[p]:adj_dir.indptr[p + 1]]
+            if len(ch) <= 1:
+                continue
+            if len(ch) <= 32:
+                for c in ch:
+                    if int(c) != u:
+                        sibs.append(int(c))
+            else:
+                picks = rng.choice(ch, size=min(16, len(ch)), replace=False)
+                for c in picks:
+                    if int(c) != u:
+                        sibs.append(int(c))
+            if len(sibs) >= max_sibs:
+                break
+        if sibs:
+            uniq = list(dict.fromkeys(sibs))[:max_sibs]
+            sib_table[u, : len(uniq)] = uniq
+            sib_len[u] = len(uniq)
+    return sib_table, sib_len
+
+
+def _read_delimited(path: str | Path) -> pl.DataFrame:
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"Auxiliary input file does not exist: {path}")
+    sep = "\t" if p.suffix.lower() in (".tsv", ".tab") else ","
+    if sep == "\t":
+        return pl.read_csv(p, separator="\t", quote_char=None, infer_schema_length=0)
+    return pl.read_csv(p, separator=",", infer_schema_length=0)
+
+
+def load_extra_relationships(
+    path: str | Path | None,
+    concept_ids: List[Any],
+    hub_cap: int = 2500,
+    seed: int = 1,
+) -> Optional[Dict[str, Any]]:
+    """Load optional multi-relational (EL++) triples from CSV/TSV aligned to `concept_ids`.
+
+    Accepts standard column names:
+      - `(source, relation, target)` OR `(concept_id_1, relationship_id, concept_id_2)`
+    Targets may be either in-graph concept IDs (yielding direct concept-to-concept causal/associative
+    pairs) or external attribute IDs (e.g. SNOMED body structures / morphologies), yielding
+    `(node_idx, role_id, attr_id)` triples AND degree-capped co-attribute pairs!
+    """
+    if not path:
+        return None
+    df = _read_delimited(path)
+    cols = set(df.columns)
+    if {"source", "relation", "target"} <= cols:
+        c_src, c_rel, c_dst = "source", "relation", "target"
+    elif {"concept_id_1", "relationship_id", "concept_id_2"} <= cols:
+        c_src, c_rel, c_dst = "concept_id_1", "relationship_id", "concept_id_2"
+    else:
+        raise ValueError(
+            "extra_relationships file must contain (source, relation, target) or "
+            "(concept_id_1, relationship_id, concept_id_2) columns"
+        )
+
+    id_to_idx = {str(cid): i for i, cid in enumerate(concept_ids)}
+    role_to_id: Dict[str, int] = {}
+    attr_to_id: Dict[Tuple[str, str], int] = {}
+    raw_triples: List[Tuple[int, int, int]] = []
+    direct_pairs: List[Tuple[int, int, int]] = []  # (u_idx, v_idx, role_id)
+
+    is_omop_rel = c_rel == "relationship_id"
+    backbone_rels = {"is a", "subsumes"}
+    for src, rel, dst in df.select(c_src, c_rel, c_dst).iter_rows():
+        if src is None or rel is None or dst is None:
+            continue
+        rname = str(rel)
+        if is_omop_rel and rname.strip().lower() in backbone_rels:
+            continue
+        u = id_to_idx.get(str(src))
+        if u is None:
+            continue
+        rid = role_to_id.setdefault(rname, len(role_to_id))
+        dst_s = str(dst)
+        if dst_s in id_to_idx and id_to_idx[dst_s] != u:
+            direct_pairs.append((u, id_to_idx[dst_s], rid))
+        akey = (rname, dst_s)
+        aid = attr_to_id.setdefault(akey, len(attr_to_id))
+        raw_triples.append((u, rid, aid))
+
+    if not raw_triples and not direct_pairs:
+        return None
+
+    # Apply hub_cap to filter ultra-generic attributes
+    attr_counts = Counter(t[2] for t in raw_triples)
+    kept_triples = [t for t in raw_triples if attr_counts[t[2]] <= hub_cap]
+    # Compact attribute IDs
+    uniq_attrs = sorted({t[2] for t in kept_triples})
+    remap = {old: i for i, old in enumerate(uniq_attrs)}
+    triples_arr = np.array([(u, r, remap[a]) for u, r, a in kept_triples], dtype=np.int32) if kept_triples else np.zeros((0, 3), dtype=np.int32)
+
+    # Sample balanced co-attribute pairs (u, v sharing the same attribute)
+    by_attr: Dict[int, List[int]] = defaultdict(list)
+    for u, _, a in triples_arr:
+        by_attr[int(a)].append(int(u))
+    rng = np.random.default_rng(seed)
+    valid = [lst for lst in by_attr.values() if 2 <= len(lst) <= hub_cap]
+    co_pairs = []
+    if valid:
+        target_pairs = min(200_000, max(1000, len(triples_arr)))
+        weights = np.array([math.sqrt(len(lst)) for lst in valid], dtype=np.float64)
+        weights /= weights.sum()
+        picks = rng.choice(len(valid), size=target_pairs, replace=True, p=weights)
+        for pi in picks:
+            lst = valid[int(pi)]
+            a_i, b_i = rng.choice(lst, size=2, replace=False)
+            co_pairs.append((int(a_i), int(b_i)))
+    co_arr = np.array(co_pairs, dtype=np.int32) if co_pairs else np.zeros((0, 2), dtype=np.int32)
+    dir_arr = np.array(direct_pairs, dtype=np.int32) if direct_pairs else np.zeros((0, 3), dtype=np.int32)
+
+    return {
+        "triples": triples_arr,
+        "direct_pairs": dir_arr,
+        "co_attr_pairs": co_arr,
+        "n_roles": len(role_to_id),
+        "role_names": list(role_to_id.keys()),
+        "n_attrs": len(uniq_attrs),
+    }
+
+
+def load_lexical_tokens(
+    path: str | Path | None,
+    concept_ids: List[Any],
+    min_count: int = 2,
+    max_vocab: int = 25000,
+) -> Optional[Dict[str, Any]]:
+    """Load optional official concept names/synonyms from CSV/TSV into `(node_idx, token_id)` pairs."""
+    if not path:
+        return None
+    df = _read_delimited(path)
+    cols = set(df.columns)
+    id_col = next((c for c in ("concept_id", "id", "node", "conceptId") if c in cols), None)
+    txt_col = next((c for c in ("text", "concept_name", "concept_synonym_name", "label", "name", "synonym") if c in cols), None)
+    if id_col is None or txt_col is None:
+        raise ValueError(
+            "synonyms_file must contain an ID column (concept_id/id/node) and a text column "
+            "(text/concept_name/concept_synonym_name/label/name)"
+        )
+
+    id_to_idx = {str(cid): i for i, cid in enumerate(concept_ids)}
+    per_node: Dict[int, List[str]] = defaultdict(list)
+    for cid, txt in df.select(id_col, txt_col).iter_rows():
+        if cid is None or txt is None:
+            continue
+        idx = id_to_idx.get(str(cid))
+        if idx is not None:
+            per_node[idx].append(str(txt))
+
+    cnt: Counter = Counter()
+    node_toks: Dict[int, List[str]] = {}
+    for idx, texts in per_node.items():
+        toks = list(dict.fromkeys(t for t in _TOKEN_RE.findall(" ".join(texts[:4]).lower()) if t not in _STOPWORDS))[:14]
+        if toks:
+            node_toks[idx] = toks
+            cnt.update(toks)
+
+    vocab = [w for w, c in cnt.most_common(max_vocab) if c >= min_count]
+    if not vocab:
+        # On tiny synthetic graphs allow min_count=1
+        vocab = [w for w, _ in cnt.most_common(max_vocab)]
+    if not vocab:
+        return None
+    w2i = {w: i for i, w in enumerate(vocab)}
+    pairs = [(idx, w2i[w]) for idx, toks in node_toks.items() for w in toks if w in w2i]
+    if not pairs:
+        return None
+    return {
+        "pairs": np.array(pairs, dtype=np.int32),
+        "n_vocab": len(vocab),
+        "vocab": vocab,
+        "node_tokens": node_toks,
+    }

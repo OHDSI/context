@@ -11,6 +11,7 @@ from filelock import FileLock
 from context.args import Args
 from context.controls import permute_embedding
 from context.export import file_sha, load_embedding
+from context.methods import normalize_geometry, resolve_method_spec
 from context.train import _validate, graph_for_run, output_folder, train
 
 
@@ -91,7 +92,8 @@ def _permutation(source, output, graph, arm, geometry, source_sha, control, writ
 
 def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, id_type="string", root=None,
             vocabulary=None, vocabulary_id=None, concept_policy=None, relationship_id="Is a",
-            relationship_direction="child_to_parent", concept_ids=None, taxonomy_scope=None, snomed_concepts=None):
+            relationship_direction="child_to_parent", concept_ids=None, taxonomy_scope=None, snomed_concepts=None,
+            extra_relationships=None, synonyms_file=None):
     spec, arms, template_sha = _read_template(template)
     if output is None:
         raise ValueError("Specify the output directory for the panel")
@@ -106,7 +108,7 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         raise ValueError("A saved graph already supplies the selected taxonomy")
     if root is not None:
         arms = {name: replace(args, root_node_label=root) for name, args in arms.items()}
-    if any(opts.training_method in ("deepwalk", "node2vec") for opts in arms.values()):
+    if any(resolve_method_spec(opts.training_method)[0].name == "walks" for opts in arms.values()):
         try:
             version("gensim")
         except PackageNotFoundError as error:
@@ -147,6 +149,10 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         identity = {"template_sha256": template_sha, "graph_sha256": file_sha(graph), "package_version": version("context")}
         if root is not None:
             identity["root_node_label"] = root
+        if extra_relationships is not None:
+            identity["extra_relationships_sha256"] = file_sha(extra_relationships)
+        if synonyms_file is not None:
+            identity["synonyms_file_sha256"] = file_sha(synonyms_file)
         if inputs is not None:
             identity["vocabulary_inputs" if vocabulary is not None else "table_inputs"] = inputs
         signature = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -159,9 +165,12 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         split = None
         for name, args in arms.items():
             opts = replace(args, graph_file=str(graph), output_directory=str(output), experiment_id=name, resume=True,
-                           concept_map=concept_map if args.write_tsv else None, **policy)
+                           concept_map=concept_map if args.write_tsv else None,
+                           extra_relationships=str(extra_relationships) if extra_relationships is not None else args.extra_relationships,
+                           synonyms_file=str(synonyms_file) if synonyms_file is not None else args.synonyms_file, **policy)
             train(opts)
-            geometries = ("euclidean", "hyperbolic") if opts.geometry == "both" else (opts.geometry,)
+            geom_req = normalize_geometry(opts.geometry)
+            geometries = ("euclidean", "hyperbolic") if geom_req == "both" else (geom_req,)
             for geometry in geometries:
                 folder = output_folder(opts, geometry)
                 fit = json.loads((folder / "training.json").read_text())
@@ -185,7 +194,7 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
 
 def main():
     parser = argparse.ArgumentParser(description="Prepare matched concept embeddings from one taxonomy.")
-    parser.add_argument("--template", type=Path, help="Panel JSON. Defaults to the bundled fifteen-method template.")
+    parser.add_argument("--template", type=Path, help="Panel JSON. Defaults to the bundled nineteen-method template.")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--edges", type=Path, help="Parent-child CSV or TSV")
     inputs.add_argument("--graph", type=Path, help="Trusted context graph pickle")
@@ -200,6 +209,8 @@ def main():
     parser.add_argument("--relationship-direction", choices=("child_to_parent", "parent_to_child"), default="child_to_parent")
     parser.add_argument("--taxonomy-scope", choices=("all", "subtree", "seeds"))
     parser.add_argument("--snomed-concepts", choices=("active", "standard"))
+    parser.add_argument("--extra-relationships", type=Path, help="Optional CSV/TSV of non-Is-a EL++ ontology triples")
+    parser.add_argument("--synonyms-file", type=Path, help="Optional CSV/TSV of official concept names/synonyms")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--dry-run", action="store_true", help="Validate and print the template without reading a graph")
     args = parser.parse_args()

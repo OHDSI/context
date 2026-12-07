@@ -25,9 +25,9 @@ class RowWiseSGD(torch.optim.Optimizer):
 
 def make_optimizer(model, args, rate):
     device = model.coordinates().device.type
-    sparse_capable = device in ("cpu", "cuda") and args.optimizer == "sgd"
+    sparse_capable = device in ("cpu", "cuda") and args.optimizer == "sgd" and model.geometry in ("hyperbolic", "euclidean")
     if args.sgd_updates == "sparse" and not sparse_capable:
-        raise ValueError("Sparse row updates require SGD on CPU or CUDA")
+        raise ValueError("Sparse row updates require SGD on CPU or CUDA for hyperbolic or euclidean geometry")
     sampled_rows = args.batch_size * (args.negative_samples + 2)
     sparse = args.sgd_updates == "sparse" or (args.sgd_updates == "auto" and sparse_capable
              and model.geometry == "hyperbolic" and model.num_embeddings >= 4 * sampled_rows)

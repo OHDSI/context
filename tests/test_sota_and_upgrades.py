@@ -224,12 +224,13 @@ def test_surgical_fixes_walks_fastrp_warnings_controls_and_sql(dag_graph_file, t
 
 
 def test_method_ranking_catalog_complete():
-    assert len(METHOD_CATALOG) == 18 and REFERENCE_BENCHMARK["nodes"] > 0
+    from context.methods import ALL_METHOD_NAMES
+    assert len(METHOD_CATALOG) == 25 and REFERENCE_BENCHMARK["nodes"] > 0
     methods = {row["method"] for row in METHOD_CATALOG}
-    assert {"sampled", "landmark", *SOTA_METHODS}.issubset(methods)
+    assert set(ALL_METHOD_NAMES) == methods
     for crit in ("overall", "local_1hop", "global_metric", "asymmetric_subsumption", "multiparent_dag", "low_dim", "speed"):
         ranked = rank_methods(crit)
-        assert len(ranked) == 18
+        assert len(ranked) == 25
         assert ranked[0]["scores"][crit] >= ranked[-1]["scores"][crit]
     assert recommend_method("asymmetric_subsumption")["method"] in ("gumbel_boxes", "entailment_cones")
     assert recommend_method("global_metric")["method"] == "landmark"

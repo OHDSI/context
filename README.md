@@ -1,43 +1,106 @@
 # OHDSI/context
 
-Train node embeddings from a parent–child taxonomy in Euclidean space or a Poincaré ball. Select one of fifteen methods with `--training_method` (twelve original methods plus three SOTA DAG-native methods: `transitive_sampled`, `entailment_cones`, and `gumbel_boxes`). Sampled neighbor ranking, transitive-closure sampled ranking, and landmark fitting each support both geometries, giving eighteen method and geometry combinations in total. Run `python -m context.ranking` to inspect empirical rankings and guidance for each use case. The default is sampled neighbor ranking in the Poincaré ball.
+Train node embeddings from a parent–child taxonomy or multi-relational ontology using a clean orthogonal design separating **4 independent geometries** (`--geometry`) from **6 method families → 13 canonical parent methods** (`--training_method`, plus all 14 named parameter presets / legacy aliases). Every method uses ONE consistent sub-parameter syntax: repeatable `--param key=value` or `--method_params '{"key": value}'`, while all legacy flat CLI flags remain 100% backward-compatible.
 
-For thirteen methods, `context` implements the algorithm using NumPy, SciPy, rustworkx or PyTorch, with HyPLL for sampled Poincaré training. For DeepWalk and node2vec, `context` generates the graph walks and Gensim’s `Word2Vec` trains the embeddings. Install the optional `walks` extra with `uv sync --frozen --extra walks` to enable these two methods.
+Run `python -m context --list_methods` to print the 4 independent geometries and the full 3-level hierarchy (`Family → Parent Method → Sub-Parameters & Presets`). Run `python -m context.ranking` to inspect empirical rankings and guidance for each use case. The default remains `sampled` (the 1-hop preset of `contrastive`) in the Poincaré ball (`--geometry poincare` / `hyperbolic`).
 
-[Package workflow](#package-overview) · [Method selection & ranking](#which-method-should-i-use) · [SOTA DAG methods](#sota-dag-methods) · [Python class diagram](#core-python-classes)
+For all non-walk methods, `context` implements the algorithm using NumPy, SciPy, rustworkx or PyTorch (with HyPLL for Riemannian Poincaré optimization). For random-walk methods (`walks`, presets `deepwalk` / `node2vec`, and `OWL2Vec*` when extra relationships/synonyms are supplied), `context` generates the walks and Gensim’s `Word2Vec` trains Skip-Gram. Install the optional `walks` extra with `uv sync --frozen --extra walks` to enable walk-based training.
+
+[Orthogonal geometries & method hierarchy](#orthogonal-geometries-and-method-hierarchy) · [Method selection & ranking](#which-method-should-i-use) · [SOTA & multi-relational methods](#sota-dag-and-multi-relational-methods) · [Package workflow](#package-overview) · [Python class diagram](#core-python-classes)
+
+## Orthogonal geometries and method hierarchy
+
+### Axis 1: 4 Independent Geometries (`--geometry`, optional `--geometry_param`)
+
+| Geometry | Mathematical Space | Distance / Key Property |
+| --- | --- | --- |
+| `euclidean` | Flat $\mathbb{R}^d$ | Straight-line L2 norm; directly ready for linear probes, trees, and MLPs. |
+| `poincare` *(alias: `hyperbolic`)* | Poincaré ball $\mathbb{B}_c^d$ (`\|\|x\|\| < 1/sqrt(c)`) | Classic hyperbolic model; directly compatible with `HyPLL` and `PoincareEmbeddings`. |
+| `lorentz` | Lorentz hyperboloid $\mathcal{L}_c^d$ | Exact isometry of `poincare` in unbounded coordinates (zero float32 boundary clamping). |
+| `product` | Mixed-curvature $\mathcal{M}_1 \times \mathcal{M}_2 \times \dots$ | Combines any mix of `euclidean`, `poincare`, and `lorentz` blocks via `--geometry_param blocks=poincare:16@0.05,lorentz:32@0.05,euclidean:16`. |
+
+### Axis 2: 6 Families → 13 Canonical Parent Methods → Parameter Variations & Presets
+
+| Family | Parent Method | Parameter Variations (`--param`) & Named Presets | Compatible Geometries |
+| --- | --- | --- | --- |
+| **1. Contrastive / Metric** | `contrastive` | `pairs=direct` (`sampled`), `pairs=transitive` (`transitive_sampled`, `product_manifold`), `hop_weighting=inverse`, `temperature`, `stress_weight`, `init_mode=landmark` | `euclidean`, `poincare`, `lorentz`, `product` |
+| | `dual_context` | Pure L1, `+ --extra_relationships` (L2 EL++), `+ --synonyms_file` (Lexical), optional `disk_weight>0` | `euclidean`, `poincare`, `lorentz`, `product` |
+| **2. Asymmetric Regions & Order** | `cones` *(alias: `entailment_cones`)* | `poincare` = Ganea 2018 · `lorentz` = MERU 2023 · `aperture`, `margin`, `init_mode=landmark`, `stress_weight` | `poincare`, `lorentz` |
+| | `disks` *(alias: `hyperbolic_disk`)* | `euclidean` = ELEm balls · `poincare`/`lorentz` = Suzuki 2019 hyperbolic disks · `margin`, `stress_weight` | `euclidean`, `poincare`, `lorentz` |
+| | `boxes` *(alias: `gumbel_boxes`)* | Dasgupta 2020 Gumbel boxes · `+ center_metric_weight` · `+ --extra_relationships` = `Box²EL`/`TransBox` | `euclidean` |
+| | `order` | `mode=linext` (topological sorts) · `mode=vendrov` (learned Vendrov ICLR 2016 cones) | `euclidean` |
+| **3. Landmark Projection** | `landmark` | `refine_epochs=0` (LMDS / `L-Hydra`) · `refine_epochs>0` (`Hydra+` local contrastive+stress refinement) | `euclidean`, `poincare`, `lorentz`, `product` |
+| **4. Random Walks** | `walks` | `p=1,q=1` (`deepwalk`) · `p,q` (`node2vec`) · `degree_penalty`, `subsample` · `+ --extra_relationships / --synonyms_file` (`OWL2Vec*`) | `euclidean` |
+| **5. Spectral & Diffusion** | `svd` | `matrix=ic_tc` (`ic_tc_svd`) · `matrix=adjacency` (`adjacency_svd`, `normalize=false\|true`) · `matrix=katz` (`hope`) · `matrix=ppr` (`strap_ppr`) | `euclidean` |
+| | `laplacian` | Laplacian Eigenmaps (`tolerance`, `iterations`) | `euclidean` |
+| | `diffusion` | `mode=fastrp` (`fastrp`, `hop_weighting=uniform\|geometric`) · `mode=ancestor` (`ancestor`, `mix`, `decay`) | `euclidean` |
+| **6. Neural GAE & Control** | `autoencoder` *(alias: `graph_autoencoder`)* | `decoder=dot` (2-layer GCN) · `decoder=cosine_infonce` (APPNP residual + Cosine InfoNCE) | `euclidean` |
+| | `random` | Seeded Gaussian concept-ID null control | `euclidean` |
+
+```sh
+# Print the 4 geometries and 6-family hierarchical catalog with all --param defaults
+uv run --frozen python -m context --list_methods
+
+# Same parent method (`contrastive`) across ANY of the 4 independent geometries!
+uv run --frozen python -m context --edges edges.csv --training_method contrastive --geometry poincare --param pairs=transitive
+uv run --frozen python -m context --edges edges.csv --training_method contrastive --geometry lorentz  --param pairs=transitive --param hop_weighting=inverse
+uv run --frozen python -m context --edges edges.csv --training_method contrastive --geometry product \
+  --embedding_dim 64 --geometry_param blocks=poincare:16@0.05,lorentz:32@0.05,euclidean:16 --param pairs=transitive
+
+# Disk/Ball containment (`disks`) across Euclidean (ELEm), Poincaré, or Lorentz (Suzuki 2019)!
+uv run --frozen python -m context --edges edges.csv --training_method disks --geometry lorentz --curvature 0.05 --embedding_dim 64 --learning_rate 0.025
+uv run --frozen python -m context --edges edges.csv --training_method disks --geometry euclidean --embedding_dim 64 --learning_rate 0.025
+
+# Dual-Context Metric-Hierarchy (#1 all-rounder) with optional EL++ relations & synonyms
+uv run --frozen python -m context --edges edges.csv --training_method dual_context --geometry euclidean \
+  --embedding_dim 64 --learning_rate 0.025 --epochs 40 \
+  --param temperature=0.22 --param stress_weight=1.2 --param depth_weight=0.55
+```
+
+All four geometries export via the same `embedding.pt` + SHA-256 `embedding.json` contract, which automatically records `parent_method`, `method_family`, `method_params`, `effective_rank`, and `exact_collision_frac`. Convert any geometry (including Poincaré, Lorentz, Product, or Disk representations) into flat Euclidean feature vectors for downstream ML models via `context.export.to_linear_features(artifact)`.
 
 ## Which method should I use?
 
-All eighteen method–geometry pairs are retained for completeness and benchmarked on a 140,039-node active SNOMED CT `Clinical finding` DAG (`279,043` direct edges, `3,181,015` transitive pairs). Run `uv run --frozen python -m context.ranking --criterion <overall|local_1hop|global_metric|asymmetric_subsumption|multiparent_dag|low_dim|speed>` to query scores programmatically via `context.ranking`.
+All 25 representative method–geometry combinations across all families are retained for completeness and benchmarked on a 140,039-node active SNOMED CT `Clinical finding` DAG (`279,043` direct edges, `3,181,015` transitive pairs). Run `uv run --frozen python -m context.ranking --criterion <overall|local_1hop|global_metric|asymmetric_subsumption|multiparent_dag|low_dim|speed>` to query scores programmatically via `context.ranking`.
 
-| Rank | Method | Geometry | Tier | Overall | Best for | Key caveat |
+| Rank | Method (Parent) | Geometry | Tier | Overall | Best for | Key caveat / sub-parameters |
 | ---: | --- | --- | --- | ---: | --- | --- |
-| 1 | `sampled` | `hyperbolic` | Recommended | 95 | Best all-round & #1 low-dim (`d=16`) single-vector embedding | Use `--curvature 0.02`–`0.05` on deep DAGs (`c=1.0` saturates float32 ball) & `--directed false` |
-| 2 | `transitive_sampled` | `hyperbolic` | Recommended | 93 | Multi-hop ancestry (`Anc2–4 AUROC 0.999`) in Poincaré ball | Requires an acyclic DAG; use `--curvature 0.05` |
-| 3 | `gumbel_boxes` | `euclidean` | Recommended | 92 | #1 directed subsumption (`AUROC 1.000`) & multi-parent intersections | Even `embedding_dim` (`[center, log_delta]`); use `context.sota.box_log_probability` |
-| 4 | `deepwalk` | `euclidean` | Recommended | 91 | #1 CPU-only Euclidean local+global balance (`SP 0.686`) | Pass `--walk_fresh_epochs true` and `--threads >= 4` |
-| 5 | `entailment_cones` | `hyperbolic` | Recommended | 90 | #1 single-vector Poincaré coordinates with directed entailment cones | Cone spreading lowers symmetric 1-hop kNN MRR; score with `context.sota.cone_energy` |
-| 6 | `transitive_sampled` | `euclidean` | Recommended | 89 | High-precision Euclidean (`1h-MRR 0.767`) + `Anc2–4 0.999` | Moderate global `SP-ρ` (`0.223`); fixes direct `sampled` Euclidean global collapse |
-| 7 | `sampled` | `euclidean` | Recommended | 87 | #1 1-hop local & multi-parent precision (`1h-MRR 0.900, MP-W 4.0`) | Global `SP-ρ` collapses (`-0.041`) without transitive closure |
-| 8 | `node2vec` | `euclidean` | Recommended | 85 | High-ancestry mid-dim (`d=32`) CPU walk embeddings (`Anc2–4 0.965`) | Prefer `--inout_q 1.0 --walk_fresh_epochs true` |
-| 9 | `landmark` | `hyperbolic` | Situational | 76 | #1 global shortest-path metric (`SP-ρ 0.934`) in ~40s CPU | Hard `34%` collision floor on identical-parent leaves |
-| 10 | `landmark` | `euclidean` | Situational | 74 | #2 global shortest-path metric (`SP-ρ 0.859`) in ~40s CPU | Same `34%` identical-parent leaf collision floor |
-| 11 | `fastrp` | `euclidean` | Situational | 68 | #1 ultra-fast prototyping (1–2s CPU) | Set `--fastrp_identity_mix 0.25` to eliminate `22.8%` leaf collisions |
-| 12 | `ancestor` | `euclidean` | Situational | 64 | Fast (1.3s CPU) zero-collision multi-parent pooling | Reach bounded by `--diffusion_steps` |
-| 13 | `laplacian` | `euclidean` | Situational | 56 | Smooth global spectral coordinates (~10s CPU) | `37%` leaf collisions; slow eigensolver at high `d` |
-| 14 | `order` | `euclidean` | Avoid (large DAG) | 44 | Exact coordinate-wise partial order baseline | Weak metric/multi-parent recall; prefer `gumbel_boxes` or `entailment_cones` |
-| 15 | `graph_autoencoder` | `euclidean` | Avoid (large DAG) | 30 | Small-graph GCN baseline | Global & ancestor collapse (`SP -0.174, Anc2–4 0.251`) on 140k DAG |
-| 16 | `hope` | `euclidean` | Avoid (large DAG) | 12 | Small shallow DAG Katz baseline | Collapses on deep 140k DAGs (`SP -0.483, MRR 0.008`) |
-| 17 | `adjacency_svd` | `euclidean` | Avoid (large DAG) | 10 | Small dense graph SVD baseline | Hub-dominated collapse (`SP -0.472, MRR 0.002`) on sparse taxonomies |
-| 18 | `random` | `euclidean` | Control | 1 | Mandatory null identity control | Intentionally edge-independent |
+| 1 | `dual_context` | `euclidean` | Recommended | 99 | #1 overall taxonomy & multi-relational ontology embedding (`1h-MRR 0.874, SP 0.841, Anc2–4 0.998`; `+EL++/synonyms` OVR `0.919`) | Requires a DAG; tune `--param temperature=0.22 --param stress_weight=1.2 --param depth_weight=0.55` |
+| 2 | `dual_context` | `lorentz` | Recommended | 97 | #1 hyperbolic dual-context embedding with optional Lorentz disk radius (`1h-MRR 0.846, SP 0.848, Anc2–4 0.999`) | Enable disk radius via `--param disk_weight=0.65`; score with `context.sota.disk_subsumption_margin` |
+| 3 | `entailment_cones` (`cones`) | `lorentz` | Recommended | 95 | MERU Lorentzian cones with zero float32 ball-boundary saturation (`SP 0.840, depth-r 0.917, Sub 0.9997`) | Use `--param init_mode=landmark --param stress_weight=0.8`; score with `lorentz_cone_energy` |
+| 4 | `sampled` (`contrastive`) | `poincare` | Recommended | 95 | Best classic Poincaré ball single-vector embedding & strong at `d=16` | Use `--curvature 0.02`–`0.05` on deep DAGs & `--directed false`; optional `--param temperature=0.25` |
+| 5 | `product_manifold` (`contrastive`) | `product` | Recommended | 94 | Mixed-curvature Riemannian product combining Poincaré, Lorentz, and Euclidean blocks (`SP 0.849, depth-r 0.919`) | Configure via `--geometry_param blocks=lorentz:32@0.05,euclidean:32` |
+| 6 | `hyperbolic_disk` (`disks`) | `lorentz` | Recommended | 93 | Ball / Disk containment (`disks`: Lorentz Suzuki 2019, also `poincare` & `euclidean` ELEm; `1h-MRR 0.747, SP 0.836, Sub 0.9993`) | Score containment with `context.sota.disk_subsumption_margin(..., geometry=...)` |
+| 7 | `transitive_sampled` (`contrastive`) | `poincare` | Recommended | 93 | Multi-hop ancestry (`Anc2–4 0.999`) in Poincaré ball (also `lorentz`, `euclidean`, `product`) | Supports `--param hop_weighting=inverse --param stress_weight=0.8 --param init_mode=landmark` |
+| 8 | `gumbel_boxes` (`boxes`) | `euclidean` | Recommended | 92 | #1 exact directed subsumption (`AUROC 1.000`) & multi-parent intersections (`Box²EL` with `--extra_relationships`) | Even `embedding_dim`; tune `--param center_metric_weight=0.5 --param stress_weight=0.5` |
+| 9 | `deepwalk` (`walks`) | `euclidean` | Recommended | 91 | #1 CPU-only Euclidean walk baseline (`SP 0.686`; `OWL2Vec*` with `--extra_relationships` / `--synonyms_file`) | Tune `--param degree_penalty=0.5 --param subsample=1e-4 --param fresh_epochs=true` |
+| 10 | `entailment_cones` (`cones`) | `poincare` | Recommended | 90 | Classic Ganea ICML 2018 Poincaré ball entailment cones (`Sub 0.99996`) | Score with `context.sota.cone_energy`; optional `--param init_mode=landmark` |
+| 11 | `transitive_sampled` (`contrastive`) | `euclidean` | Recommended | 89 | High-precision Euclidean (`1h-MRR 0.767`) + `Anc2–4 0.999` | Add `--param hop_weighting=inverse --param stress_weight=0.8` for strong global `SP-ρ` |
+| 12 | `ic_tc_svd` (`svd`) | `euclidean` | Recommended | 88 | #1 deterministic closed-form spectral baseline (`1.7s` CPU: `Anc2–4 0.992, Sub 0.999, SP 0.612`) | Parent `svd --param matrix=ic_tc --param ic_gamma=1.5` |
+| 13 | `sampled` (`contrastive`) | `euclidean` | Recommended | 87 | #1 1-hop local precision (`1h-MRR 0.900, MP-W 4.0`) at `d>=64` | Global `SP-ρ` collapses (`-0.041`) without `pairs=transitive` or `stress_weight>0` |
+| 14 | `node2vec` (`walks`) | `euclidean` | Recommended | 85 | Biased 2nd-order walks (`Anc2–4 0.965`; supports `OWL2Vec*` relations/synonyms) | Parent `walks --param inout_q=1.0 --param degree_penalty=0.5 --param fresh_epochs=true` |
+| 15 | `landmark` | `lorentz` | Recommended | 82 | #1 global shortest-path metric directly in Lorentz (`SP-ρ 0.934`); `Hydra+` with `--param refine_epochs=30` | Pure mode (`refine_epochs=0`) has `34%` twin-leaf collisions; `refine_epochs>0` eliminates them |
+| 16 | `landmark` | `poincare` | Situational | 76 | #1 global shortest-path metric in Poincaré ball (`SP-ρ 0.934`) in ~40s CPU | Same `34%` twin-leaf collision floor unless `--param refine_epochs=30` is enabled |
+| 17 | `landmark` | `euclidean` | Situational | 74 | #2 global shortest-path metric in Euclidean (`SP-ρ 0.859`) in ~40s CPU | Same `34%` twin-leaf collision floor unless `--param refine_epochs=30` is enabled |
+| 18 | `fastrp` (`diffusion`) | `euclidean` | Situational | 68 | Ultra-fast prototyping (`1–2s` CPU) | Parent `diffusion --param mode=fastrp --param identity_mix=0.25 --param hop_weighting=geometric` |
+| 19 | `ancestor` (`diffusion`) | `euclidean` | Situational | 64 | Instant (`1.3s` CPU) zero-collision multi-parent pooling | Parent `diffusion --param mode=ancestor --param mix=0.5 --param decay=0.5` |
+| 20 | `laplacian` | `euclidean` | Situational | 56 | Smooth global spectral coordinates (~10s CPU) | `37%` leaf collisions; tune `--param iterations=500 --param tolerance=1e-5` |
+| 21 | `order` | `euclidean` | Avoid (default) | 44 | Exact coordinate-wise partial order (`mode=linext`) or learned Vendrov cones (`--param mode=vendrov`) | `mode=vendrov` learns smooth $\mathbb{R}_+^d$ partial-order cones on CPU/GPU |
+| 22 | `graph_autoencoder` (`autoencoder`) | `euclidean` | Avoid (default) | 30 | Legacy 2-layer GCN (`decoder=dot`) or repaired APPNP residual + Cosine InfoNCE (`--param decoder=cosine_infonce`) | Default dot decoder collapses on large DAGs; use `--param decoder=cosine_infonce` |
+| 23 | `hope` (`svd`) | `euclidean` | Avoid (default) | 12 | Directed Katz SVD (`matrix=katz`) or bounded forward/backward PPR (`--param matrix=ppr`) | Default Katz collapses on deep DAGs; `--param matrix=ppr` (`STRAP-PPR`) fixes rank collapse |
+| 24 | `adjacency_svd` (`svd`) | `euclidean` | Avoid (default) | 10 | Raw adjacency SVD (`normalize=false`) or 2-hop normalized $D^{-1/2}AD^{-1/2}$ (`--param normalize=true`) | Raw `A` is hub-dominated; `--param normalize=true` repairs sparse taxonomies |
+| 25 | `random` | `euclidean` | Control | 1 | Mandatory null identity control | Intentionally edge-independent |
 
-## SOTA DAG methods
+## SOTA DAG and multi-relational methods
 
-Three DAG-native taxonomy methods complement the original twelve methods and support CPU, Apple MPS, and CUDA:
+All DAG-native neural trainers support CPU, Apple MPS, and CUDA, and accept optional `--extra_relationships` (e.g., SNOMED EL++ role triples or OMOP `CONCEPT_RELATIONSHIP`) and `--synonyms_file` (`(concept_id, text)`) for multi-relational and lexical supervision:
 
-- **`transitive_sampled`** (Nickel & Kiela 2017): Samples both direct edges and exact multi-hop transitive `(ancestor, descendant)` pairs with ancestor-masked negatives (`--geometry both|hyperbolic|euclidean`, recommended `--curvature 0.05`).
-- **`entailment_cones`** (Ganea et al. ICML 2018): Hyperbolic entailment cones in the Poincaré ball (`--geometry hyperbolic --curvature 0.05 --cone_aperture 0.1`), optionally warm-started via `--init_embedding`. Score directed subsumption with `context.sota.cone_energy(parent, child, curvature, aperture)`.
-- **`gumbel_boxes`** (Dasgupta et al. NeurIPS 2020): Smooth Gumbel box embeddings (`--geometry euclidean`, even `--embedding_dim` encoding `[center, log_delta]`). Decode boxes with `context.sota.split_box_coordinates`, intersect multiple parents with `context.sota.box_intersection`, and score directed containment $\log P(\text{parent}\mid\text{child})$ with `context.sota.box_log_probability`.
+- **`dual_context`**: Decoupled Dual-Context Metric-Hierarchy across all 4 geometries (`euclidean`, `poincare`, `lorentz`, `product`), optionally attaching disk radii via `--param disk_weight>0` and fusing `--extra_relationships` / `--synonyms_file`.
+- **`contrastive`** (presets `sampled`, `transitive_sampled`, `product_manifold`): Nickel & Kiela (2017/2018) and Gu et al. (2019) distance learning across all 4 geometries (`pairs=direct|transitive`, `hop_weighting=inverse`, conformal Poincaré gradients, `stress_weight`, `init_mode=landmark`).
+- **`cones`** (alias `entailment_cones`): Hyperbolic entailment cones in `poincare` (Ganea 2018, `cone_energy`) or `lorentz` (MERU 2023, `lorentz_cone_energy`).
+- **`disks`** (alias `hyperbolic_disk`): Ball / Disk containment (`[center, radius]`, `representation_format="disk_center_plus_radius"`) in `euclidean` (ELEm), `poincare`, or `lorentz` (Suzuki 2019). Score inclusion with `context.sota.disk_subsumption_margin(parent, child, curvature, geometry=...)`.
+- **`boxes`** (alias `gumbel_boxes`): Smooth Gumbel box embeddings (Dasgupta 2020) and `Box²EL`/`TransBox` existential role bumps when `--extra_relationships` is given.
+- **`svd` (`matrix=ic_tc`)**: Deterministic closed-form Intrinsic Sánchez IC-weighted transitive-closure SVD (`<4s` CPU on 140k nodes).
 
 For OMOP vocabularies stored in any SQL database (PostgreSQL, SQLite, DuckDB, SQLAlchemy, etc.), pass an open DB-API 2.0 or SQLAlchemy connection to `context.taxonomy.sql_omop_taxonomy(connection, vocabulary_id=..., schema=...)` to extract the active hierarchy directly from `concept` and `concept_relationship` without opening patient tables. For downstream controls, `context.controls.permute_embedding` accepts `observed_ids` and external `strata` maps.
 
@@ -53,7 +116,7 @@ fiction,historical-fiction
 history,historical-fiction
 ```
 
-Run all fifteen methods (eighteen representations) and four shuffled controls using Python 3.12 and the locked environment.
+Run all nineteen methods (twenty-two representations) and four shuffled controls using Python 3.12 and the locked environment.
 
 ```sh
 uv sync --frozen --extra walks
