@@ -108,13 +108,33 @@ def _validate_export(ids, values, info):
         root_row = values[info["root_index"], :-1] if has_radius else values[info["root_index"]]
         if torch.count_nonzero(root_row):
             raise ValueError("The anchored root moved")
+    if geom == "product":
+        slices = info.get("block_slices") or []
+        geoms = info.get("block_geoms") or []
+        curvs = info.get("block_curvatures") or []
+        weights = info.get("block_weights") or []
+        coord_width = values.shape[1] - (1 if has_radius else 0)
+        if not slices or not (len(slices) == len(geoms) == len(curvs) == len(weights)):
+            raise ValueError("Product embedding metadata requires equal-length non-empty block_slices, block_geoms, block_curvatures, and block_weights")
+        for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
+            if not (isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= coord_width):
+                raise ValueError(f"Product block slice {(s, e)!r} is out of bounds for width {coord_width}")
+            if not isinstance(bw, (int, float)) or isinstance(bw, bool) or not (bw == bw and bw > 0 and bw != float("inf")):
+                raise ValueError("Product block weights must be finite and positive")
+            bg_n = normalize_geometry(bg)
+            if bg_n not in ("euclidean", "hyperbolic", "lorentz"):
+                raise ValueError(f"Unsupported product block geometry {bg!r}")
+            if bg_n in ("hyperbolic", "lorentz"):
+                if not isinstance(bc, (int, float)) or isinstance(bc, bool) or not (bc == bc and bc > 0 and bc != float("inf")):
+                    raise ValueError(f"Product {bg_n} block curvature must be finite and positive")
     for block in values.split(32768):
         _check_points(block.double(), curvature, geometry=geom, has_radius_column=has_radius)
         if geom == "product" and info.get("block_slices"):
             blk_coords = block[:, :-1] if has_radius else block
             for (s, e), bg, bc in zip(info["block_slices"], info["block_geoms"], info["block_curvatures"]):
-                if normalize_geometry(bg) == "hyperbolic":
-                    _check_points(blk_coords[:, s:e].double(), float(bc), geometry="hyperbolic")
+                bg_n = normalize_geometry(bg)
+                if bg_n in ("hyperbolic", "lorentz"):
+                    _check_points(blk_coords[:, s:e].double(), float(bc), geometry=bg_n)
 
 
 def load_embedding(path, *, geometry=None, curvature=None):

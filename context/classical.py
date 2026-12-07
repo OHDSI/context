@@ -181,11 +181,11 @@ def _vendrov_order_coordinates(dataset, args, cfg):
         raw = nn.Parameter((0.05 * depth_t.unsqueeze(1) + 0.05 * torch.rand(n, d, device=device)).clone())
         opt = torch.optim.Adam([raw], lr=cfg.lr)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.epochs), eta_min=cfg.lr * 0.1)
-        cap = cfg.samples_per_epoch or 900_000
-        bs = min(args.batch_size, max(1, min(len(anc_all), cap)))
+        cap = 900_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
+        bs = min(args.batch_size, max(1, min(len(anc_all), cap) if cap > 0 else len(anc_all)))
 
         for _ in range(cfg.epochs):
-            if len(anc_all) > cap:
+            if cap > 0 and len(anc_all) > cap:
                 sel = rng.choice(len(anc_all), size=cap, replace=False)
                 p_arr, c_arr = anc_all[sel], des_all[sel]
             else:

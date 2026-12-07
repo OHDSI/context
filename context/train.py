@@ -456,6 +456,8 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                                            anchor, args.seed, prod_spec=prod_spec)
             with torch.no_grad():
                 model.coordinates().copy_(init_pts)
+                if anchor is not None:
+                    model.coordinates()[anchor].zero_()
         if root is not None and anchor is None:
             with torch.no_grad():
                 model.coordinates()[root].zero_()

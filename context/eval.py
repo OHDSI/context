@@ -65,20 +65,19 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
         slices = meta.get("block_slices") or []
         geoms = meta.get("block_geoms") or []
         curvs = meta.get("block_curvatures") or []
-        if slices and len(slices) == len(geoms) == len(curvs):
-            parts = []
-            for (s, e), bg, bc in zip(slices, geoms, curvs):
-                blk = centers[:, s:e]
-                bg_n = normalize_geometry(bg)
-                if bg_n == "hyperbolic":
-                    parts.append(poincare_logmap0(blk, curvature=float(bc)))
-                elif bg_n == "lorentz":
-                    parts.append(lorentz_logmap0(blk, curvature=float(bc)))
-                else:
-                    parts.append(blk)
-            proj = torch.cat(parts, dim=-1)
-        else:
-            proj = centers
+        if not (slices and len(slices) == len(geoms) == len(curvs)):
+            raise ValueError("Product geometry requires block_slices, block_geoms, and block_curvatures in metadata")
+        parts = []
+        for (s, e), bg, bc in zip(slices, geoms, curvs):
+            blk = centers[:, s:e]
+            bg_n = normalize_geometry(bg)
+            if bg_n == "hyperbolic":
+                parts.append(poincare_logmap0(blk, curvature=float(bc)))
+            elif bg_n == "lorentz":
+                parts.append(lorentz_logmap0(blk, curvature=float(bc)))
+            else:
+                parts.append(blk)
+        proj = torch.cat(parts, dim=-1)
     else:
         proj = centers
     return torch.cat([proj, radii], dim=-1) if radii is not None else proj

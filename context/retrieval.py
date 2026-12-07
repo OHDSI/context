@@ -116,9 +116,17 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
     elif geometry == "product":
         if block_spec is None or len(block_spec) != 4:
             raise ValueError("Product geometry retrieval requires block_spec=(slices, geoms, curvs, weights)")
-        slices, geoms, curvs, _ = block_spec
-        for (s, e), bg, bc in zip(slices, geoms, curvs):
+        slices, geoms, curvs, weights = block_spec
+        if not slices or not (len(slices) == len(geoms) == len(curvs) == len(weights)):
+            raise ValueError("Product block_spec entries (slices, geoms, curvs, weights) must be non-empty and of equal length")
+        for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
+            if not (isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= points.shape[1]):
+                raise ValueError(f"Product block slice {(s, e)!r} is out of bounds for width {points.shape[1]}")
+            if not np.isfinite(bw) or float(bw) <= 0:
+                raise ValueError("Product block weights must be finite and positive")
             bg_n = normalize_geometry(bg)
+            if bg_n not in ("euclidean", "hyperbolic", "lorentz"):
+                raise ValueError(f"Unsupported product block geometry {bg!r}")
             if bg_n == "hyperbolic":
                 if not np.isfinite(bc) or float(bc) <= 0:
                     raise ValueError("Poincaré product block curvature must be finite and positive")

@@ -1129,4 +1129,167 @@ def test_audit4_geometry_both_dual_context_and_disks(rich_dag, tmp_path):
         assert load_embedding(output_folder(a, "euclidean") / "embedding.pt")["metadata"]["geometry"] == "euclidean"
 
 
+def test_audit5_direct_contrastive_landmark_init_with_anchored_root(rich_dag, tmp_path):
+    """Audit #5 regression: direct contrastive init_mode=landmark preserves anchored root across all 4 geometries."""
+    graph_path, _, _ = rich_dag
+    for geom, euc_root, gprm in (
+        ("euclidean", "fixed", []),
+        ("euclidean", "trainable", []),
+        ("poincare", "fixed", []),
+        ("lorentz", "fixed", []),
+        ("product", "fixed", ["blocks=lorentz@0.05,euclidean"]),
+    ):
+        a = Args(
+            graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+            experiment_id=f"dlm_{geom}_{euc_root}", training_method="contrastive", geometry=geom,
+            root_node_label=0, euclidean_root=euc_root, curvature=0.05, embedding_dim=4,
+            epochs=2, burn_in=False, optimizer="adam", learning_rate=0.02, negative_samples=3,
+            eval_interval=0, seed=3, write_tsv=False,
+            param=["pairs=direct", "init_mode=landmark", "landmarks=6"], geometry_param=gprm,
+        )
+        train(a)
+        art = load_embedding(output_folder(a, geom) / "embedding.pt")
+        if euc_root == "fixed":
+            assert art["metadata"]["root_index"] == 0 and torch.count_nonzero(art["embeddings"][0]) == 0
+        else:
+            assert art["metadata"]["root_index"] is None and art["metadata"]["graph_root_index"] == 0
+
+
+def test_audit5_lorentz_cones_zero_vector_apex_fallback(tmp_path):
+    """Audit #5 regression: untouched zero rows in Lorentz cones are projected out of the forbidden cone apex."""
+    import polars as pl
+    from context.export import export_embedding
+    from context.graph import Graph
+
+    df = pl.DataFrame(schema={"parent": pl.String, "child": pl.String, "w": pl.Int64})
+    gp = tmp_path / "empty_edges.pkl"
+    Graph(df, nodes=["R", "A", "B"]).save(gp)
+    c, k_ap = 0.05, 0.1
+    m = create_embedding(3, 4, "lorentz", c, root_concept_index=0)
+    src = tmp_path / "src"
+    src.mkdir()
+    export_embedding(src, m, ["R", "A", "B"], ["R", "A", "B"], 1, write_tsv=False)
+    a = Args(
+        graph_file=str(gp), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="lcone_zero", training_method="cones", geometry="lorentz",
+        init_embedding=str(src / "embedding.pt"), curvature=c, embedding_dim=4,
+        epochs=2, learning_rate=0.01, negative_samples=2, eval_interval=0, seed=1,
+        write_tsv=False, param=[f"aperture={k_ap}"],
+    )
+    train(a)
+    emb = load_embedding(output_folder(a, "lorentz") / "embedding.pt")["embeddings"]
+    assert float(torch.linalg.vector_norm(emb, dim=-1).min().item()) >= (2.1 * k_ap) / math.sqrt(c)
+
+
+def test_audit5_samples_per_epoch_zero_unlimited_and_distance_scale(rich_dag, tmp_path):
+    """Audit #5 regression: samples_per_epoch=0 means unlimited in transitive contrastive; distance_scale matches training."""
+    graph_path, _, _ = rich_dag
+    a0 = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="sp0", training_method="contrastive", geometry="lorentz",
+        curvature=0.05, embedding_dim=4, epochs=2, learning_rate=0.02, negative_samples=3,
+        eval_interval=0, seed=7, write_tsv=False, param=["pairs=transitive", "samples_per_epoch=0"],
+    )
+    abig = replace(a0, experiment_id="spbig", param=["pairs=transitive", "samples_per_epoch=100000"])
+    train(a0)
+    train(abig)
+    torch.testing.assert_close(
+        load_embedding(output_folder(a0, "lorentz") / "embedding.pt")["embeddings"],
+        load_embedding(output_folder(abig, "lorentz") / "embedding.pt")["embeddings"],
+    )
+
+    for meth, prm in (("dual_context", ["landmarks=6"]), ("disks", ["init_mode=random", "landmarks=6"])):
+        s1 = Args(
+            graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+            experiment_id=f"{meth}_s1", training_method=meth, geometry="euclidean",
+            euclidean_distance_scale=1.0, embedding_dim=4, epochs=2, learning_rate=0.02,
+            negative_samples=3, eval_interval=0, seed=3, write_tsv=False, param=prm,
+        )
+        s3 = replace(s1, experiment_id=f"{meth}_s3", euclidean_distance_scale=3.0)
+        train(s1)
+        train(s3)
+        e1 = load_embedding(output_folder(s1, "euclidean") / "embedding.pt")["embeddings"]
+        e3 = load_embedding(output_folder(s3, "euclidean") / "embedding.pt")["embeddings"]
+        assert not torch.equal(e1, e3)
+
+    ab = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="box_sc", training_method="boxes", geometry="euclidean",
+        euclidean_distance_scale=3.0, embedding_dim=4, epochs=2, learning_rate=0.02,
+        negative_samples=3, eval_interval=0, seed=3, write_tsv=False,
+    )
+    train(ab)
+    assert load_embedding(output_folder(ab, "euclidean") / "embedding.pt")["metadata"]["distance_scale"] == 1.0
+
+
+def test_audit5_product_validation_in_retrieval_export_and_linear_features(tmp_path):
+    """Audit #5 regression: strict product block validation in retrieval.py, export.py, and eval.to_linear_features."""
+    import numpy as np
+    from context.eval import to_linear_features
+    from context.export import export_embedding, file_sha
+    from context.retrieval import edge_index, rank_neighbors
+
+    pts = np.zeros((4, 6), dtype=np.float64)
+    adj = edge_index([[0, 1], [1, 2], [2, 3]], 4)
+    for bad_spec in (
+        ([(0, 3), (3, 6)], ["lorentz", "euclidean"], [0.05, 0.0], [-1.0, 1.0]),
+        ([(0, 3), (3, 6)], ["lorentz", "euclidean"], [0.05, 0.0], [0.0, 1.0]),
+        ([(0, 3), (3, 6)], ["lorentz", "euclidean"], [0.05, 0.0], [float("nan"), 1.0]),
+        ([(0, 3), (3, 10)], ["lorentz", "euclidean"], [0.05, 0.0], [1.0, 1.0]),
+        ([(0, 3), (3, 6)], ["lorentz"], [0.05, 0.0], [1.0, 1.0]),
+    ):
+        with pytest.raises(ValueError):
+            rank_neighbors(pts, adj, [0, 1], None, geometry="product", block_spec=bad_spec)
+
+    m = create_embedding(
+        4, 4, "product", None, None,
+        block_slices=[(0, 2), (2, 4)], block_geoms=["poincare", "lorentz"],
+        block_curvatures=[1.0, 0.05], block_weights=[1.0, 1.0],
+    )
+    export_embedding(tmp_path, m, [1, 2, 3, 4], ["1", "2", "3", "4"], 1, write_tsv=False)
+    art = torch.load(tmp_path / "embedding.pt", weights_only=True)
+    art["metadata"]["block_curvatures"] = [1.0, -0.05]
+    torch.save(art, tmp_path / "embedding.pt")
+    js = json.loads((tmp_path / "embedding.json").read_text())
+    js["block_curvatures"] = [1.0, -0.05]
+    js["payload_sha256"] = file_sha(tmp_path / "embedding.pt")
+    (tmp_path / "embedding.json").write_text(json.dumps(js))
+    with pytest.raises(ValueError, match="curvature"):
+        load_embedding(tmp_path / "embedding.pt")
+
+    with pytest.raises(ValueError, match="block_slices"):
+        to_linear_features(torch.randn(4, 4), geometry="product")
+
+
+def test_audit5_readme_ranking_sync_and_large_graph_solvers(tmp_path):
+    """Audit #5 regression: README ranking table stays synced with context.ranking; >256-node randomized SVD & ARPACK Laplacian pass."""
+    from pathlib import Path
+    import polars as pl
+    from context.graph import Graph
+    from context.ranking import rank_methods
+
+    readme_path = Path(__file__).resolve().parents[1] / "README.md"
+    readme = readme_path.read_text(encoding="utf-8")
+    for row in rank_methods("overall"):
+        assert f"| {row['rank']} | `{row['method']}`" in readme
+
+    # 270-node 2-component DAG + 2 isolates (exercises n > 256 randomized block SVD & ARPACK eigsh)
+    nodes = [f"G{i}" for i in range(270)]
+    edges = [(nodes[(i - 1) // 2], nodes[i], 1) for i in range(1, 140)] + [
+        (nodes[140 + (i - 141) // 2], nodes[i], 1) for i in range(141, 268)
+    ]
+    gp = tmp_path / "dag270.pkl"
+    Graph(pl.DataFrame(edges, schema=["parent", "child", "w"], orient="row"), nodes=nodes).save(gp)
+    for meth, prm in (("svd", ["matrix=ic_tc"]), ("svd", ["matrix=ppr"]), ("laplacian", ["iterations=500"])):
+        a = Args(
+            graph_file=str(gp), graph_id="full", output_directory=str(tmp_path),
+            experiment_id=f"lg_{meth}_{'_'.join(prm)}", training_method=meth, geometry="euclidean",
+            embedding_dim=6, eval_interval=0, seed=5, write_tsv=False, param=prm,
+        )
+        train(a)
+        emb = load_embedding(output_folder(a, "euclidean") / "embedding.pt")["embeddings"]
+        assert emb.shape == (270, 6) and torch.isfinite(emb).all()
+
+
+
 

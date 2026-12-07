@@ -78,8 +78,8 @@ All 25 representative method–geometry combinations across all families are ret
 | 11 | `transitive_sampled` (`contrastive`) | `euclidean` | Recommended | 89 | High-precision Euclidean (`1h-MRR 0.767`) + `Anc2–4 0.999` | Add `--param hop_weighting=inverse --param stress_weight=0.8` for strong global `SP-ρ` |
 | 12 | `ic_tc_svd` (`svd`) | `euclidean` | Recommended | 88 | #1 deterministic closed-form spectral baseline (`1.7s` CPU: `Anc2–4 0.992, Sub 0.999, SP 0.612`) | Parent `svd --param matrix=ic_tc --param ic_gamma=1.5` |
 | 13 | `sampled` (`contrastive`) | `euclidean` | Recommended | 87 | #1 1-hop local precision (`1h-MRR 0.900, MP-W 4.0`) at `d>=64` | Global `SP-ρ` collapses (`-0.041`) without `pairs=transitive` or `stress_weight>0` |
-| 14 | `node2vec` (`walks`) | `euclidean` | Recommended | 85 | Biased 2nd-order walks (`Anc2–4 0.965`; supports `OWL2Vec*` relations/synonyms) | Parent `walks --param inout_q=1.0 --param degree_penalty=0.5 --param fresh_epochs=true` |
-| 15 | `landmark` | `lorentz` | Recommended | 82 | #1 global shortest-path metric directly in Lorentz (`SP-ρ 0.934`); `Hydra+` with `--param refine_epochs=30` | Pure mode (`refine_epochs=0`) has `34%` twin-leaf collisions; `refine_epochs>0` eliminates them |
+| 14 | `landmark` | `lorentz` | Recommended | 86 | #1 global shortest-path metric directly in Lorentz (`SP-ρ 0.934`); `Hydra+` with `--param refine_epochs=30` (`1h-MRR 0.948`, `0%` coll) | Pure mode (`refine_epochs=0`) has `34%` twin-leaf collisions; `refine_epochs>0` eliminates them |
+| 15 | `node2vec` (`walks`) | `euclidean` | Recommended | 85 | Biased 2nd-order walks (`Anc2–4 0.965`; supports `OWL2Vec*` relations/synonyms) | Parent `walks --param inout_q=1.0 --param degree_penalty=0.5 --param fresh_epochs=true` |
 | 16 | `landmark` | `poincare` | Situational | 76 | #1 global shortest-path metric in Poincaré ball (`SP-ρ 0.934`) in ~40s CPU | Same `34%` twin-leaf collision floor unless `--param refine_epochs=30` is enabled |
 | 17 | `landmark` | `euclidean` | Situational | 74 | #2 global shortest-path metric in Euclidean (`SP-ρ 0.859`) in ~40s CPU | Same `34%` twin-leaf collision floor unless `--param refine_epochs=30` is enabled |
 | 18 | `fastrp` (`diffusion`) | `euclidean` | Situational | 68 | Ultra-fast prototyping (`1–2s` CPU) | Parent `diffusion --param mode=fastrp --param identity_mix=0.25 --param hop_weighting=geometric` |
@@ -321,23 +321,25 @@ Rerun the same fitting command with `--resume true`. Keep the output directory i
 ```mermaid
 flowchart TD
     accTitle: From a taxonomy to node embeddings
-    accDescr: A parent–child table, a saved graph or an OMOP vocabulary supplies node IDs and edges. Sampled and landmark methods support Euclidean and Poincaré coordinates. The other methods produce Euclidean coordinates. All methods export one vector per retained concept ID.
-    source["Parent–child table, saved graph<br/>or OMOP vocabulary"] --> edges["Concept IDs and training edges"]
-    edges --> both["Sampled or landmark fit<br/>Euclidean or Poincaré"]
-    edges --> euclidean["Ancestor, walk and other fits<br/>Euclidean"]
-    both --> output["embedding.pt<br/>Concept IDs and coordinates"]
+    accDescr: A parent–child table, a saved graph or an OMOP vocabulary supplies node IDs and edges, optionally enriched with EL++ relationships and synonyms. Geometry-orthogonal methods run across Euclidean, Poincaré, Lorentz, or Product manifolds; specialized methods use their compatible spaces. All methods export one vector per retained concept ID with SHA-256 provenance and verified paper references.
+    source["Parent–child table, saved graph,<br/>or OMOP / SQL vocabulary"] --> edges["Concept IDs, training edges<br/>(+ optional EL++ / synonyms)"]
+    edges --> ortho["Contrastive, Dual-Context, Landmark<br/>Euclidean · Poincaré · Lorentz · Product"]
+    edges --> region["Cones & Disks<br/>Poincaré · Lorentz (· Euclidean)"]
+    edges --> euclidean["Boxes, Order, Walks, SVD,<br/>Laplacian, Diffusion, Autoencoder"]
+    ortho --> output["embedding.pt + embedding.json<br/>Concept IDs, coordinates & citations"]
+    region --> output
     euclidean --> output
 ```
 
 ### Core Python classes
 
-`Graph` stores the taxonomy as rustworkx `PyDiGraph` objects. `GraphEdges` maps the selected graph's concepts to embedding rows. Its subclass `GraphEmbeddingDataset` adds negative sampling for the sampled method. Both embedding classes share distance evaluation through `_EdgeDistances` and expose `coordinates()` to the exporter. [Graph storage](context/graph.py) · [Edge datasets](context/dataset.py) · [Embedding models](context/model.py) · [Export](context/export.py)
+`Graph` stores the taxonomy as rustworkx `PyDiGraph` objects. `GraphEdges` maps the selected graph's concepts to embedding rows. Its subclass `GraphEmbeddingDataset` adds negative sampling for direct contrastive (`sampled`) training. All four geometry classes (`EuclideanEmbedding`, `PoincareEmbedding`, `LorentzEmbedding`, `ProductManifoldEmbedding`) share distance evaluation through `_EdgeDistances` and expose `coordinates()` to the exporter. [Graph storage](context/graph.py) · [Edge datasets](context/dataset.py) · [Embedding models](context/model.py) · [Export](context/export.py)
 
 ```mermaid
 classDiagram
     direction LR
     accTitle: Graph storage, edge datasets and embedding models
-    accDescr: Graph stores PyDiGraph objects, which GraphEdges indexes. GraphEmbeddingDataset inherits from GraphEdges. EuclideanEmbedding and PoincareEmbedding both inherit the distance operations of _EdgeDistances.
+    accDescr: Graph stores PyDiGraph objects, which GraphEdges indexes. GraphEmbeddingDataset inherits from GraphEdges. EuclideanEmbedding, PoincareEmbedding, LorentzEmbedding, and ProductManifoldEmbedding all inherit distance operations from _EdgeDistances.
     class Graph {
         full_graph
         subgraph
@@ -359,11 +361,19 @@ classDiagram
     class PoincareEmbedding {
         coordinates()
     }
+    class LorentzEmbedding {
+        coordinates()
+    }
+    class ProductManifoldEmbedding {
+        coordinates()
+    }
     Graph --> PyDiGraph : stores
     GraphEdges ..> PyDiGraph : indexes
     GraphEdges <|-- GraphEmbeddingDataset
     _EdgeDistances <|-- EuclideanEmbedding
     _EdgeDistances <|-- PoincareEmbedding
+    _EdgeDistances <|-- LorentzEmbedding
+    _EdgeDistances <|-- ProductManifoldEmbedding
 ```
 
 ## References
