@@ -287,7 +287,17 @@ class ProductGeometryConfig:
     def parse_blocks(self, total_dim: int) -> Tuple[list[tuple[int, int]], list[str], list[float], list[float]]:
         if total_dim < 1:
             raise ValueError("embedding_dim must be positive")
-        if self.blocks:
+        if self.blocks is not None:
+            if (
+                self.block_geometries != "lorentz,euclidean"
+                or self.block_dims != "auto"
+                or self.block_curvatures != "auto"
+                or self.block_weights != "auto"
+            ):
+                raise ValueError(
+                    "Specify either compact product 'blocks' or component keys "
+                    "(block_geometries/block_dims/block_curvatures/block_weights), not both"
+                )
             # Parse compact syntax: "geom[:dim][@curv][*weight],..." (or JSON list of specs)
             raw_blocks = (
                 [str(x).strip() for x in self.blocks if str(x).strip()]
@@ -364,7 +374,7 @@ class ProductGeometryConfig:
                 if isinstance(self.block_dims, (list, tuple))
                 else [x.strip() for x in str(self.block_dims).split(",") if x.strip()]
             )
-            if any(isinstance(x, bool) for x in raw_dims):
+            if any(isinstance(x, (bool, float)) for x in raw_dims):
                 raise ValueError("product 'block_dims' entries must be positive integers")
             dims_i = [int(x) for x in raw_dims]
             if len(dims_i) != len(geoms) or sum(dims_i) != total_dim or any(d < 1 for d in dims_i):
@@ -422,13 +432,22 @@ def resolve_product_geometry(args: Any) -> Tuple[list[tuple[int, int]], list[str
     # Also accept product block keys supplied via --method_params / --param for ergonomic compatibility
     m_over = parse_param_overrides(getattr(args, "method_params", None), getattr(args, "param", None))
     merged: Dict[str, Any] = {}
+    if "blocks" in m_over and any(k in (_PRODUCT_GEOM_KEYS - {"blocks"}) for k in m_over):
+        raise ValueError("Specify either compact product 'blocks' or component keys, not both")
     for k, v in m_over.items():
         if k in _PRODUCT_GEOM_KEYS:
             merged[k] = v
-    for k, v in raw.items():
+    for k in raw:
         if k not in _PRODUCT_GEOM_KEYS:
             raise ValueError(f"Unknown --geometry_param {k!r}. Allowed: {', '.join(sorted(_PRODUCT_GEOM_KEYS))}")
-        merged[k] = v
+    if "blocks" in raw and any(k != "blocks" for k in raw):
+        raise ValueError("Specify either compact product 'blocks' or component keys in --geometry_param, not both")
+    if "blocks" in raw:
+        for comp in (_PRODUCT_GEOM_KEYS - {"blocks"}):
+            merged.pop(comp, None)
+    elif raw:
+        merged.pop("blocks", None)
+    merged.update(raw)
     cfg = ProductGeometryConfig(**merged)
     return cfg.parse_blocks(int(getattr(args, "embedding_dim", 16)))
 
@@ -1285,6 +1304,8 @@ def _coerce_value(raw: Any, default_val: Any, field_name: str, field_type: Any) 
         if txt.lower() in ("none", "null"):
             if allow_none:
                 return None
+            if isinstance(default_val, str):
+                return txt
             raise ValueError(f"Parameter '{field_name}' cannot be None")
         if isinstance(default_val, bool):
             low = txt.lower()
@@ -1358,9 +1379,11 @@ def parse_param_overrides(method_params: Any = None, param_list: Iterable[str] |
                 parsed = json.loads(s)
                 if not isinstance(parsed, dict):
                     raise ValueError("method_params JSON must decode to an object/dict")
-                merged.update(parsed)
+                for k, v in parsed.items():
+                    merged[str(k).strip().replace("-", "_")] = v
         elif isinstance(method_params, Mapping):
-            merged.update(method_params)
+            for k, v in method_params.items():
+                merged[str(k).strip().replace("-", "_")] = v
         else:
             raise ValueError("method_params must be a dict or JSON object string")
     if param_list:

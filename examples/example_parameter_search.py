@@ -17,8 +17,14 @@ def cached_metrics(settings, graph_digest):
     folder = output_folder(settings, settings.geometry)
     if not (folder / "training.json").is_file():
         return None
-    labels = file_sha(settings.concept_map) if settings.concept_map else None
-    identity = fit_identity(settings, graph_digest, None, {"selection": None, "labels": labels})
+    extra = {"selection": None, "labels": file_sha(settings.concept_map) if settings.concept_map else None}
+    if settings.init_embedding:
+        extra["init_embedding"] = file_sha(settings.init_embedding)
+    if settings.extra_relationships:
+        extra["extra_relationships"] = file_sha(settings.extra_relationships)
+    if settings.synonyms_file:
+        extra["synonyms_file"] = file_sha(settings.synonyms_file)
+    identity = fit_identity(settings, graph_digest, None, extra)
     return completed_records(folder, identity)
 
 

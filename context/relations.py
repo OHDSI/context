@@ -30,6 +30,8 @@ def compute_dag_depth_and_ic(dataset) -> Tuple[np.ndarray, np.ndarray]:
     Works safely even if the graph has multiple roots or slight cycles (falls back cleanly).
     """
     n = dataset.num_nodes
+    if n == 0:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
     adj_dir = dataset.adjacency(True)  # parent -> child
     adj_rev = adj_dir.T.tocsr()        # child -> parent
     parents_of = [adj_rev.indices[adj_rev.indptr[i]:adj_rev.indptr[i + 1]].tolist() for i in range(n)]
@@ -86,36 +88,72 @@ def compute_dag_depth_and_ic(dataset) -> Tuple[np.ndarray, np.ndarray]:
     return min_depth, ic
 
 
-def build_sibling_table(dataset, max_sibs: int = 16, seed: int = 1) -> Tuple[np.ndarray, np.ndarray]:
-    """Precompute fast (N, max_sibs) sibling candidate table for O(1) hard negative sampling."""
+def build_sibling_table(
+    dataset, max_sibs: int = 16, seed: int = 1, *, blocked_sorted: Optional[np.ndarray] = None
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Precompute fast (N, max_sibs) sibling candidate table for O(1) hard negative sampling.
+
+    Excludes direct neighbors and (for DAGs) all multi-hop ancestors and descendants so true
+    transitive-closure positives are never injected as false hard negatives.
+    """
     n = dataset.num_nodes
     adj_dir = dataset.adjacency(True)
     adj_rev = adj_dir.T.tocsr()
     rng = np.random.default_rng(seed)
     sib_table = np.full((n, max_sibs), -1, dtype=np.int32)
     sib_len = np.zeros(n, dtype=np.int32)
+    if n == 0 or max_sibs <= 0:
+        return sib_table, sib_len
+
+    anc_sets: Optional[List[set]] = None
+    if blocked_sorted is None and n <= 250_000:
+        in_rem = np.diff(adj_rev.indptr).astype(np.int32)
+        tq = deque(int(r) for r in np.flatnonzero(in_rem == 0))
+        topo: List[int] = []
+        while tq:
+            u = tq.popleft()
+            topo.append(u)
+            for v in adj_dir.indices[adj_dir.indptr[u]:adj_dir.indptr[u + 1]]:
+                vi = int(v)
+                in_rem[vi] -= 1
+                if in_rem[vi] == 0:
+                    tq.append(vi)
+        if len(topo) == n:
+            anc_sets = [set() for _ in range(n)]
+            for u in topo:
+                aset: set = set()
+                for p in adj_rev.indices[adj_rev.indptr[u]:adj_rev.indptr[u + 1]]:
+                    pi = int(p)
+                    aset.add(pi)
+                    aset.update(anc_sets[pi])
+                anc_sets[u] = aset
+
+    has_blocked = blocked_sorted is not None and len(blocked_sorted) > 0
     for u in range(n):
         pars = adj_rev.indices[adj_rev.indptr[u]:adj_rev.indptr[u + 1]]
         own_ch = adj_dir.indices[adj_dir.indptr[u]:adj_dir.indptr[u + 1]]
         direct_nbrs = {u}
         direct_nbrs.update(int(x) for x in pars)
         direct_nbrs.update(int(x) for x in own_ch)
+        if has_blocked:
+            lo = int(np.searchsorted(blocked_sorted, u * n, side="left"))
+            hi = int(np.searchsorted(blocked_sorted, (u + 1) * n, side="left"))
+            if hi > lo:
+                direct_nbrs.update((blocked_sorted[lo:hi] - u * n).tolist())
+        u_anc = anc_sets[u] if anc_sets is not None else None
         sibs: List[int] = []
         for p in pars:
             ch = adj_dir.indices[adj_dir.indptr[p]:adj_dir.indptr[p + 1]]
             if len(ch) <= 1:
                 continue
-            if len(ch) <= 32:
-                for c in ch:
-                    ci = int(c)
-                    if ci not in direct_nbrs:
-                        sibs.append(ci)
-            else:
-                picks = rng.choice(ch, size=min(16, len(ch)), replace=False)
-                for c in picks:
-                    ci = int(c)
-                    if ci not in direct_nbrs:
-                        sibs.append(ci)
+            cand_iter = ch if len(ch) <= 32 else rng.choice(ch, size=min(16, len(ch)), replace=False)
+            for c in cand_iter:
+                ci = int(c)
+                if ci in direct_nbrs:
+                    continue
+                if u_anc is not None and (ci in u_anc or u in anc_sets[ci]):  # type: ignore[index]
+                    continue
+                sibs.append(ci)
             if len(sibs) >= max_sibs:
                 break
         if sibs:
@@ -130,9 +168,12 @@ def _read_delimited(path: str | Path) -> pl.DataFrame:
     if not p.is_file():
         raise ValueError(f"Auxiliary input file does not exist: {path}")
     sep = "\t" if p.suffix.lower() in (".tsv", ".tab") else ","
-    if sep == "\t":
-        return pl.read_csv(p, separator="\t", quote_char=None, infer_schema_length=0)
-    return pl.read_csv(p, separator=",", infer_schema_length=0)
+    try:
+        if sep == "\t":
+            return pl.read_csv(p, separator="\t", quote_char=None, infer_schema_length=0)
+        return pl.read_csv(p, separator=",", infer_schema_length=0)
+    except pl.exceptions.PolarsError as error:
+        raise ValueError(f"Could not read auxiliary input file {path}: {error}") from error
 
 
 def load_extra_relationships(
@@ -153,6 +194,8 @@ def load_extra_relationships(
         return None
     df = _read_delimited(path)
     cols = set(df.columns)
+    if "invalid_reason" in cols:
+        df = df.filter(pl.col("invalid_reason").fill_null("") == "")
     if {"source", "relation", "target"} <= cols:
         c_src, c_rel, c_dst = "source", "relation", "target"
     elif {"concept_id_1", "relationship_id", "concept_id_2"} <= cols:

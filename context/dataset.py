@@ -95,7 +95,6 @@ class GraphEmbeddingDataset(GraphEdges):
         self.num_negative_samples = num_negative_samples
         self._seed = seed
         super().__init__(graph, device=device, directed=directed)
-        self._seed = None
 
     def _set_edges(self, concept_ids, pairs):
         unique_keys = super()._set_edges(concept_ids, pairs)

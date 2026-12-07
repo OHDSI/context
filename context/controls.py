@@ -56,8 +56,9 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
                 lookup[val] = code
             codes.append(code)
         ext = np.asarray(codes, dtype=np.int64)
-        span = int(groups.max() - groups.min() + 2) if len(groups) else 1
-        groups = ext * span + (groups - groups.min())
+        if len(groups):
+            span = int(groups.max() - groups.min() + 2)
+            groups = ext * span + (groups - groups.min())
     fixed = {row for row in (meta.get("root_index"), meta.get("graph_root_index")) if row is not None}
     if observed_ids is not None:
         obs_set = set(observed_ids)
@@ -96,7 +97,7 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
             model.coordinates()[block].copy_(shuffled)
     labels = ids
     if write_tsv and (source.parent / "labels.tsv").is_file():
-        labels = pl.read_csv(source.parent / "labels.tsv", has_header=False, separator="\t", quote_char=None, infer_schema=False).to_series().to_list()
+        labels = (source.parent / "labels.tsv").read_text(encoding="utf-8").splitlines()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(destination.parent / ("." + destination.name + ".lock")):
         if destination.exists():

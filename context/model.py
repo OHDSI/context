@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import math
 
 import torch
@@ -9,6 +10,34 @@ from torch.nn import functional as F
 from context.methods import normalize_geometry
 
 SUPPORTED_GEOMETRIES = ("euclidean", "hyperbolic", "lorentz", "product")
+
+
+@contextmanager
+def scoped_torch_seed(seed: int, device: torch.device | str | None = None):
+    """Deterministically seed CPU and (only when active) the target accelerator without mutating caller RNG state."""
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    cpu_state = torch.random.get_rng_state()
+    mps_state = None
+    cuda_state = None
+    cuda_idx = None
+    if dev.type == "mps" and torch.backends.mps.is_available():
+        mps_state = torch.mps.get_rng_state()
+    elif dev.type == "cuda" and torch.cuda.is_available():
+        cuda_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        cuda_state = torch.cuda.get_rng_state(cuda_idx)
+    try:
+        torch.random.default_generator.manual_seed(int(seed))
+        if mps_state is not None:
+            torch.mps.manual_seed(int(seed))
+        elif cuda_state is not None:
+            torch.cuda.manual_seed(int(seed))
+        yield
+    finally:
+        torch.random.set_rng_state(cpu_state)
+        if mps_state is not None:
+            torch.mps.set_rng_state(mps_state)
+        elif cuda_state is not None:
+            torch.cuda.set_rng_state(cuda_state, cuda_idx)
 
 
 def _check_curvature(curvature) -> float:
@@ -33,22 +62,94 @@ def lorentz_distance(left: torch.Tensor, right: torch.Tensor, curvature: float =
     """Elementwise exact geodesic distance on the Lorentz hyperboloid L_c^d from unconstrained space coords."""
     c = _check_curvature(curvature)
     sqrt_c = math.sqrt(c)
-    tl = torch.sqrt((1.0 / c) + left.square().sum(dim=-1))
-    tr = torch.sqrt((1.0 / c) + right.square().sum(dim=-1))
+    inv_c = 1.0 / c
+    orig_dtype = left.dtype
+    if orig_dtype in (torch.float16, torch.bfloat16):
+        left = left.float()
+        right = right.float()
+    u_sq = left.square().sum(dim=-1)
+    v_sq = right.square().sum(dim=-1)
+    tl = torch.sqrt(inv_c + u_sq)
+    tr = torch.sqrt(inv_c + v_sq)
+    # 3-regime cancellation-free identity for delta = -c * <x, y>_L - 1 >= 0:
+    #   (A) Both away from origin (c*r^2 > 1e-2): exact polar factorization
+    #       (A - B)^2 / (2AB) + 0.5*c*r_u*r_v*||u_hat - v_hat||^2, A = t_u + r_u, B = t_v + r_v
+    #       eliminates catastrophic O(||x||^2) cancellation even at ||x|| = 1e6 in float32.
+    #   (B) Both near origin (c*r^2 <= 1e-2): 0.5*c*(||u - v||^2 - (t_u - t_v)^2), smooth at 0.
+    #   (C) One near, one far: c*(t_u*t_v - u.v) - 1 (at most 10% subtraction).
+    thresh = 1e-2 * inv_c
+    ru_safe = torch.sqrt(u_sq.clamp(min=thresh))
+    rv_safe = torch.sqrt(v_sq.clamp(min=thresh))
+    a_rad = tl + ru_safe
+    b_rad = tr + rv_safe
+    u_hat = left / ru_safe.unsqueeze(-1)
+    v_hat = right / rv_safe.unsqueeze(-1)
+    delta_polar = ((a_rad - b_rad).square() / (2.0 * a_rad * b_rad)) + (
+        0.5 * c * ru_safe * rv_safe * (u_hat - v_hat).square().sum(dim=-1)
+    )
     sq_diff = (left - right).square().sum(dim=-1)
-    delta = (0.5 * c * (sq_diff - (tl - tr).square())).clamp(min=0.0)
-    return torch.log1p(delta + torch.sqrt((delta * (delta + 2.0)).clamp(min=1e-12))) / sqrt_c
+    delta_cart = (0.5 * c * (sq_diff - (tl - tr).square())).clamp(min=0.0)
+    delta_direct = (c * (tl * tr - (left * right).sum(dim=-1)) - 1.0).clamp(min=0.0)
+    far_u = u_sq > thresh
+    far_v = v_sq > thresh
+    delta = torch.where(far_u & far_v, delta_polar, torch.where(~far_u & ~far_v, delta_cart, delta_direct))
+    inner = delta * (delta + 2.0)
+    if torch.is_grad_enabled():
+        eps = 1e-24 if left.dtype == torch.float64 else 1e-14
+        root = torch.sqrt(inner + eps)
+    else:
+        root = torch.sqrt(inner)
+    out = torch.log1p(delta + root) / sqrt_c
+    return out.to(orig_dtype) if out.dtype != orig_dtype else out
+
+
+def _pairwise_sq_l2(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if a.shape[0] * b.shape[0] * a.shape[1] <= 16_000_000:
+        return (a.unsqueeze(1) - b.unsqueeze(0)).square().sum(dim=-1)
+    if not torch.is_grad_enabled() or a.device.type != "mps":
+        return torch.cdist(a, b, compute_mode="donot_use_mm_for_euclid_dist").square()
+    a_sq = a.square().sum(dim=-1, keepdim=True)
+    b_sq = b.square().sum(dim=-1).unsqueeze(0)
+    return (a_sq + b_sq - 2.0 * (a @ b.T)).clamp(min=0.0)
 
 
 def lorentz_pairwise_distance(left: torch.Tensor, right: torch.Tensor, curvature: float = 1.0) -> torch.Tensor:
     """Pairwise exact Lorentz geodesic distance matrix between left (B, d) and right (N, d)."""
     c = _check_curvature(curvature)
     sqrt_c = math.sqrt(c)
-    tl = torch.sqrt((1.0 / c) + left.square().sum(dim=-1, keepdim=True))
-    tr = torch.sqrt((1.0 / c) + right.square().sum(dim=-1)).unsqueeze(0)
-    sq_diff = torch.cdist(left, right, compute_mode="donot_use_mm_for_euclid_dist").square()
-    delta = (0.5 * c * (sq_diff - (tl - tr).square())).clamp(min=0.0)
-    return torch.log1p(delta + torch.sqrt(delta * (delta + 2.0))) / sqrt_c
+    inv_c = 1.0 / c
+    orig_dtype = left.dtype
+    if orig_dtype in (torch.float16, torch.bfloat16):
+        left = left.float()
+        right = right.float()
+    u_sq = left.square().sum(dim=-1, keepdim=True)
+    v_sq = right.square().sum(dim=-1).unsqueeze(0)
+    tl = torch.sqrt(inv_c + u_sq)
+    tr = torch.sqrt(inv_c + v_sq)
+    thresh = 1e-2 * inv_c
+    ru_safe = torch.sqrt(u_sq.clamp(min=thresh))
+    rv_safe = torch.sqrt(v_sq.clamp(min=thresh))
+    a_rad = tl + ru_safe
+    b_rad = tr + rv_safe
+    u_hat = left / ru_safe
+    v_hat = right / rv_safe.transpose(0, 1)
+    delta_polar = ((a_rad - b_rad).square() / (2.0 * a_rad * b_rad)) + (
+        0.5 * c * ru_safe * rv_safe * _pairwise_sq_l2(u_hat, v_hat)
+    )
+    sq_diff = _pairwise_sq_l2(left, right)
+    delta_cart = (0.5 * c * (sq_diff - (tl - tr).square())).clamp(min=0.0)
+    delta_direct = (c * (tl * tr - (left @ right.T)) - 1.0).clamp(min=0.0)
+    far_u = u_sq > thresh
+    far_v = v_sq > thresh
+    delta = torch.where(far_u & far_v, delta_polar, torch.where(~far_u & ~far_v, delta_cart, delta_direct))
+    inner = delta * (delta + 2.0)
+    if torch.is_grad_enabled():
+        eps = 1e-24 if left.dtype == torch.float64 else 1e-14
+        root = torch.sqrt(inner + eps)
+    else:
+        root = torch.sqrt(inner)
+    out = torch.log1p(delta + root) / sqrt_c
+    return out.to(orig_dtype) if out.dtype != orig_dtype else out
 
 
 def poincare_to_lorentz(points: torch.Tensor, curvature: float = 1.0, eps: float = 1e-5) -> torch.Tensor:
@@ -148,12 +249,13 @@ class _EdgeDistances:
         return _ball_distance(chord, _margin(left, c), _margin(right, c), c)
 
     def _lookup(self, indices):
-        pad = None if getattr(self, "has_radius_column", False) else self.root_concept_index
+        has_radius = getattr(self, "has_radius_column", False)
+        pad = None if has_radius else self.root_concept_index
         points = F.embedding(indices, self.coordinates(), padding_idx=pad,
                              sparse=getattr(self, "sparse_gradients", False))
-        if points.device.type == "mps" and self.root_concept_index is not None:
+        if self.root_concept_index is not None and (has_radius or points.device.type == "mps"):
             mask = (indices == self.root_concept_index).unsqueeze(-1)
-            if getattr(self, "has_radius_column", False):
+            if has_radius:
                 centers = points[..., :-1].masked_fill(mask, 0.0)
                 points = torch.cat([centers, points[..., -1:]], dim=-1)
             else:
@@ -247,7 +349,8 @@ class ProductManifoldEmbedding(_EdgeDistances, torch.nn.Embedding):
     ):
         self.distance_scale = 1.0
         self.has_radius_column = bool(has_radius_column)
-        self.block_slices = list(block_slices) if block_slices is not None else [(0, embedding_dim)]
+        coord_width = embedding_dim - (1 if self.has_radius_column else 0)
+        self.block_slices = list(block_slices) if block_slices is not None else [(0, coord_width)]
         self.block_geoms = [normalize_geometry(g) for g in (block_geoms if block_geoms is not None else ["euclidean"] * len(self.block_slices))]
         self.block_curvatures = [float(x) for x in (block_curvatures if block_curvatures is not None else [0.0] * len(self.block_slices))]
         self.block_weights = [float(x) for x in (block_weights if block_weights is not None else [1.0] * len(self.block_slices))]

@@ -7,6 +7,8 @@ from scipy.sparse.csgraph import breadth_first_order, connected_components
 
 
 def integer_id(value):
+    if isinstance(value, bool):
+        raise ValueError(f"Expected an integer concept ID, got {value!r}")
     number = int(value)
     if not isinstance(value, str) and number != value:
         raise ValueError(f"Expected an integer concept ID, got {value!r}")
@@ -46,9 +48,15 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         requested_count = len(covered)
         outside_root = ineligible = 0
     else:
-        requested = np.unique(np.asarray(concept_ids, dtype=valid_ids.dtype))
-        eligible_ids = np.intersect1d(valid_ids, requested, assume_unique=True)
-        covered = np.intersect1d(below_root, valid_ids.searchsorted(eligible_ids), assume_unique=True)
+        if valid_ids.dtype.kind in ("U", "S"):
+            requested = np.unique(np.asarray(concept_ids, dtype=object))
+            valid_cmp = valid_ids.astype(object)
+            eligible_ids = np.intersect1d(valid_cmp, requested, assume_unique=True)
+            covered = np.intersect1d(below_root, valid_cmp.searchsorted(eligible_ids), assume_unique=True)
+        else:
+            requested = np.unique(np.asarray(concept_ids, dtype=valid_ids.dtype))
+            eligible_ids = np.intersect1d(valid_ids, requested, assume_unique=True)
+            covered = np.intersect1d(below_root, valid_ids.searchsorted(eligible_ids), assume_unique=True)
         if not len(covered):
             raise ValueError("None of the requested concepts is in the specified rooted taxonomy")
         retained = below_root if len(covered) == len(below_root) else np.intersect1d(
@@ -74,9 +82,12 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
 
 def _table(path):
     is_tsv = Path(path).suffix.lower() in (".tsv", ".tab")
-    if is_tsv:
-        return pl.read_csv(path, separator="\t", quote_char=None, infer_schema_length=0)
-    return pl.read_csv(path, separator=",", infer_schema_length=0)
+    try:
+        if is_tsv:
+            return pl.read_csv(path, separator="\t", quote_char=None, infer_schema_length=0)
+        return pl.read_csv(path, separator=",", infer_schema_length=0)
+    except pl.exceptions.PolarsError as error:
+        raise ValueError(f"Could not read table {path}: {error}") from error
 
 
 def _ids(table, columns, id_type):
@@ -86,7 +97,10 @@ def _ids(table, columns, id_type):
     if any(selected[c].is_null().any() or selected[c].str.strip_chars().eq("").any() for c in columns):
         raise ValueError("Node IDs must be nonempty")
     if id_type == "integer":
-        return selected.cast(pl.Int64)
+        try:
+            return selected.select([pl.col(c).str.strip_chars().cast(pl.Int64) for c in columns])
+        except pl.exceptions.PolarsError as error:
+            raise ValueError(f"Expected integer node IDs: {error}") from error
     if id_type != "string":
         raise ValueError("id_type must be string or integer")
     return selected

@@ -54,7 +54,12 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
     else:
         meta = metadata or {}
     g = normalize_geometry(geometry or "euclidean")
-    c = float(curvature) if curvature is not None else float(meta.get("effective_curvature_magnitude") or 1.0)
+    if curvature is not None:
+        c = float(curvature)
+    elif "effective_curvature_magnitude" in meta and meta["effective_curvature_magnitude"] is not None:
+        c = float(meta["effective_curvature_magnitude"])
+    else:
+        c = 1.0
     has_radius = meta.get("representation_format") == "disk_center_plus_radius"
     centers, radii = (embeddings[:, :-1], embeddings[:, -1:]) if has_radius else (embeddings, None)
     if g == "hyperbolic":
@@ -99,9 +104,10 @@ def effective_rank(embeddings: torch.Tensor) -> tuple[float, float]:
 
 def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
     """Return fraction of nodes sharing an identical rounded coordinate vector."""
-    arr = np.round(embeddings.detach().cpu().numpy().astype(np.float32), decimals=decimals)
+    arr = np.round(embeddings.detach().to(device="cpu", dtype=torch.float32).numpy(), decimals=decimals)
     if len(arr) == 0:
         return 0.0
+    arr[arr == 0] = 0.0
     view = np.ascontiguousarray(arr).view(np.dtype((np.void, arr.dtype.itemsize * arr.shape[1]))).ravel()
     _, counts = np.unique(view, return_counts=True)
     return float(counts[counts > 1].sum() / len(arr))

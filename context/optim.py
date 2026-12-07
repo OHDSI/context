@@ -12,6 +12,8 @@ class RowWiseSGD(torch.optim.Optimizer):
     def step(self):
         for group in self.param_groups:
             weights, = group["params"]
+            if weights.grad is None:
+                continue
             gradient = weights.grad.coalesce()
             rows = gradient.indices()[0]
             values = gradient.values()

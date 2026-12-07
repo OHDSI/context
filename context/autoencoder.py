@@ -9,6 +9,7 @@ from torch.nn import functional as F
 
 from context.export import atomic_save
 from context.methods import resolve_method_config
+from context.model import scoped_torch_seed
 
 
 def normalized_graph(adjacency):
@@ -77,8 +78,7 @@ def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
             h = (1.0 - cfg.appnp_alpha) * agg + cfg.appnp_alpha * x
         return h
 
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(args.seed)
+    with scoped_torch_seed(args.seed, device):
         base = nn.Parameter(torch.randn(n, d, device=device) * 0.1)
         lin1 = nn.Linear(d, d).to(device)
         opt = torch.optim.Adam([base] + list(lin1.parameters()), lr=cfg.lr)
@@ -152,9 +152,17 @@ def autoencoder_coordinates(dataset, args, stage):
         model = GraphAutoencoder(dataset.num_nodes, cfg.hidden, args.embedding_dim)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     checkpoint = stage / "progress.pt"
+    stage_identity = (stage / "identity").read_text() if (stage / "identity").is_file() else None
     completed = 0
     if checkpoint.is_file():
-        saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
+        try:
+            saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
+        except Exception as error:
+            raise ValueError(f"Corrupt autoencoder recovery checkpoint: {checkpoint}") from error
+        if not isinstance(saved, dict) or any(k not in saved for k in ("epoch", "model", "optimizer", "rng")):
+            raise ValueError(f"Malformed autoencoder recovery checkpoint: {checkpoint}")
+        if stage_identity is not None and saved.get("identity") is not None and saved["identity"] != stage_identity:
+            raise ValueError("Recovery checkpoint belongs to another run")
         model.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
         rng.bit_generator.state = saved["rng"]
@@ -174,8 +182,8 @@ def autoencoder_coordinates(dataset, args, stage):
         loss.backward()
         optimizer.step()
         if epoch == 1 or epoch == cfg.epochs or epoch % args.checkpoint_interval == 0:
-            atomic_save({"epoch": epoch, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                         "rng": rng.bit_generator.state}, checkpoint)
+            atomic_save({"identity": stage_identity, "epoch": epoch, "model": model.state_dict(),
+                         "optimizer": optimizer.state_dict(), "rng": rng.bit_generator.state}, checkpoint)
     with torch.no_grad():
         values = model(graph).numpy()
     details["epochs_completed"] = cfg.epochs

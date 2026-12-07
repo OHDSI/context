@@ -1,7 +1,9 @@
 import hashlib
 import json
+import math
 from numbers import Integral
 from pathlib import Path
+import tempfile
 
 import polars as pl
 import torch
@@ -64,11 +66,23 @@ def concept_labels(concept_ids, concept_map):
     if concept_map is None:
         return concept_ids
     wanted = [str(i) for i in concept_ids]
-    table = pl.scan_csv(concept_map, separator="\t", quote_char=None, infer_schema_length=0)
-    if "concept_name" not in table.collect_schema().names():
+    try:
+        table = pl.scan_csv(concept_map, separator="\t", quote_char=None, infer_schema_length=0)
+        cols = set(table.collect_schema().names())
+    except pl.exceptions.PolarsError as error:
+        raise ValueError(f"Could not read concept_map {concept_map}: {error}") from error
+    if "concept_name" not in cols or "concept_id" not in cols:
         return wanted
-    names = table.select("concept_id", "concept_name").filter(pl.col("concept_id").is_in(wanted)).collect()
-    lookup = dict(names.iter_rows())
+    try:
+        names = table.select("concept_id", "concept_name").filter(pl.col("concept_id").is_in(wanted)).collect()
+    except pl.exceptions.PolarsError as error:
+        raise ValueError(f"Could not read concept_map {concept_map}: {error}") from error
+    lookup = {}
+    for cid, cname in names.iter_rows():
+        if cname:
+            lookup[cid] = cname
+        elif cid not in lookup:
+            lookup[cid] = cname
     return [lookup.get(str(i)) or str(i) for i in concept_ids]
 
 
@@ -79,9 +93,30 @@ def file_sha(path):
 
 def atomic_save(payload, path):
     path = Path(path)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, temporary)
-    temporary.replace(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(tmp_name)
+    try:
+        import os
+        os.close(fd)
+        torch.save(payload, temporary)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path, content):
+    path = Path(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(tmp_name)
+    try:
+        import os
+        os.close(fd)
+        temporary.write_text(content, encoding="utf-8")
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _validate_export(ids, values, info):
@@ -101,7 +136,7 @@ def _validate_export(ids, values, info):
         raise ValueError("Curvature and embedding geometry disagree")
     for key in ("root_index", "graph_root_index"):
         row = info.get(key)
-        if row is not None and (not isinstance(row, int) or not 0 <= row < len(ids)):
+        if row is not None and (isinstance(row, bool) or not isinstance(row, int) or not 0 <= row < len(ids)):
             raise ValueError("Root row outside the embedding table")
     has_radius = info.get("representation_format") == "disk_center_plus_radius"
     if info.get("root_index") is not None:
@@ -117,7 +152,10 @@ def _validate_export(ids, values, info):
         if not slices or not (len(slices) == len(geoms) == len(curvs) == len(weights)):
             raise ValueError("Product embedding metadata requires equal-length non-empty block_slices, block_geoms, block_curvatures, and block_weights")
         for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
-            if not (isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= coord_width):
+            if (
+                isinstance(s, bool) or isinstance(e, bool)
+                or not (isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= coord_width)
+            ):
                 raise ValueError(f"Product block slice {(s, e)!r} is out of bounds for width {coord_width}")
             if not isinstance(bw, (int, float)) or isinstance(bw, bool) or not (bw == bw and bw > 0 and bw != float("inf")):
                 raise ValueError("Product block weights must be finite and positive")
@@ -140,7 +178,14 @@ def _validate_export(ids, values, info):
 def load_embedding(path, *, geometry=None, curvature=None):
     path = Path(path)
     sidecar = path.with_suffix(".json")
-    expected = json.loads(sidecar.read_text()) if sidecar.exists() else None
+    expected = None
+    if sidecar.exists():
+        try:
+            expected = json.loads(sidecar.read_text())
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Invalid embedding metadata sidecar: {error}") from error
+        if not isinstance(expected, dict) or "payload_sha256" not in expected:
+            raise ValueError("Invalid embedding metadata sidecar")
     with path.open("rb") as stream:
         if expected is not None:
             if hashlib.file_digest(stream, "sha256").hexdigest() != expected.pop("payload_sha256"):
@@ -153,6 +198,8 @@ def load_embedding(path, *, geometry=None, curvature=None):
         if req_geom not in ("euclidean", "hyperbolic", "lorentz") or (req_geom in ("hyperbolic", "lorentz")) != (curvature is not None):
             raise ValueError("Declare geometry and effective curvature for an unlabelled legacy embedding")
         ids, points = result["concept_ids"], result["embeddings"]
+        if not isinstance(points, torch.Tensor) or points.ndim != 2:
+            raise ValueError("Invalid legacy embedding coordinates")
         if isinstance(ids, torch.Tensor) and ids.ndim == 2 and ids.shape[1] == 1:
             result["concept_ids"] = ids[:, 0]
         info = {"geometry": req_geom, "effective_curvature_magnitude": curvature,
@@ -171,8 +218,19 @@ def load_embedding(path, *, geometry=None, curvature=None):
         raise ValueError("Missing or mismatched embedding metadata sidecar")
     if req_geom is not None and info["geometry"] != req_geom:
         raise ValueError("Embedding geometry differs from the requested geometry")
-    if curvature is not None and info["effective_curvature_magnitude"] != curvature:
-        raise ValueError("Embedding curvature differs from the requested curvature")
+    if curvature is not None:
+        if isinstance(curvature, bool) or not math.isfinite(float(curvature)):
+            raise ValueError("Requested curvature must be finite")
+        saved_c = info["effective_curvature_magnitude"]
+        if saved_c is None:
+            raise ValueError("Embedding curvature differs from the requested curvature")
+        req_f64 = float(curvature)
+        req_f32 = torch.tensor(req_f64, dtype=torch.float32).item()
+        if not (
+            math.isclose(float(saved_c), req_f64, rel_tol=1e-6, abs_tol=1e-12)
+            or math.isclose(float(saved_c), req_f32, rel_tol=1e-6, abs_tol=1e-12)
+        ):
+            raise ValueError("Embedding curvature differs from the requested curvature")
     _validate_export(result["concept_ids"], result["embeddings"], info)
     return result
 
@@ -186,7 +244,7 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
         root_row = values[root, :-1] if has_radius else values[root]
         if torch.count_nonzero(root_row):
             raise ValueError("The anchored root moved")
-    if all(isinstance(i, Integral) for i in concept_ids):
+    if all(isinstance(i, Integral) and not isinstance(i, bool) for i in concept_ids):
         ids = torch.tensor(concept_ids, dtype=torch.long)
     elif all(isinstance(i, str) for i in concept_ids):
         ids = list(concept_ids)
@@ -209,6 +267,8 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
         "graph_root_index": graph_root_index,
         "root_index": root,
     }
+    if has_radius:
+        manifest.setdefault("representation_format", "disk_center_plus_radius")
     if model.geometry == "product":
         manifest["block_slices"] = info["block_slices"]
         manifest["block_geoms"] = info["block_geoms"]
@@ -231,11 +291,34 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
     atomic_save({"format_version": 1, **info, "graph_root_index": graph_root_index, "epoch": epoch,
                  "concept_ids": ids, "embeddings": values, "metadata": manifest}, output)
     checksum = file_sha(output)
-    output.with_suffix(".json").write_text(json.dumps({**manifest, "payload_sha256": checksum}, indent=2, allow_nan=False) + "\n")
+    _atomic_write_text(
+        output.with_suffix(".json"),
+        json.dumps({**manifest, "payload_sha256": checksum}, indent=2, allow_nan=False) + "\n",
+    )
     if write_tsv:
-        pl.DataFrame(values.numpy(), orient="row").write_csv(folder / "vec.tsv", separator="\t", include_header=False)
+        import os
+        vec_path = folder / "vec.tsv"
+        fd_v, tmp_v = tempfile.mkstemp(prefix=f".{vec_path.name}.", suffix=".tmp", dir=folder)
+        tmp_vec = Path(tmp_v)
+        try:
+            os.close(fd_v)
+            vec_np = values.float().numpy() if values.dtype == torch.bfloat16 else values.numpy()
+            pl.DataFrame(vec_np, orient="row").write_csv(tmp_vec, separator="\t", include_header=False)
+            tmp_vec.replace(vec_path)
+        except BaseException:
+            tmp_vec.unlink(missing_ok=True)
+            raise
         clean_labels = [str(lbl).replace("\t", " ").replace("\r", " ").replace("\n", " ") for lbl in labels]
-        pl.DataFrame({"label": clean_labels}).write_csv(
-            folder / "labels.tsv", separator="\t", include_header=False, quote_style="never"
-        )
+        lbl_path = folder / "labels.tsv"
+        fd_l, tmp_l = tempfile.mkstemp(prefix=f".{lbl_path.name}.", suffix=".tmp", dir=folder)
+        tmp_lbl = Path(tmp_l)
+        try:
+            os.close(fd_l)
+            pl.DataFrame({"label": clean_labels}).write_csv(
+                tmp_lbl, separator="\t", include_header=False, quote_style="never"
+            )
+            tmp_lbl.replace(lbl_path)
+        except BaseException:
+            tmp_lbl.unlink(missing_ok=True)
+            raise
     return checksum

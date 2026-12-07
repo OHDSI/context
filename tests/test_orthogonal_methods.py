@@ -1291,5 +1291,327 @@ def test_audit5_readme_ranking_sync_and_large_graph_solvers(tmp_path):
         assert emb.shape == (270, 6) and torch.isfinite(emb).all()
 
 
+def test_audit6_wave1_lorentz_cones_boxes_disks_and_collisions():
+    """Wave 1 math/geometry regression: 3-regime Lorentz distance, cone energies, box small-temp, disk scale, signed-zero collisions."""
+    import numpy as np
+    from context.eval import collision_rate, to_linear_features
+    from context.model import lorentz_distance, lorentz_pairwise_distance, pairwise_distance
+    from context.optim import RowWiseSGD
+    from context.sota import _project_cones_, box_log_probability, cone_energy, disk_subsumption_margin, lorentz_cone_energy
+
+    # 1. Exact no_grad self-distance == 0, finite autograd at identical points, and zero collinear cancellation at ||x||=10,000
+    x = torch.tensor([[0.2, -0.1, 0.05, 0.1], [5000.0, 0.0, 0.0, 0.0]], dtype=torch.float32, requires_grad=True)
+    pairwise_distance(x, x, curvature=1.0, geometry="lorentz").sum().backward()
+    assert torch.isfinite(x.grad).all()
+    with torch.no_grad():
+        assert torch.all(lorentz_distance(x, x, curvature=1e-6) == 0.0)
+        assert torch.all(lorentz_pairwise_distance(x, x, curvature=1e-6).diag() == 0.0)
+        u = torch.tensor([[5000.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        v = torch.tensor([[10000.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        d_f32 = float(lorentz_distance(u, v, curvature=1.0).item())
+        assert abs(d_f32 - math.log(2.0)) < 1e-4
+        d_bf16 = float(lorentz_distance(torch.tensor([[20.0, 0.0, 0.0]], dtype=torch.bfloat16),
+                                        torch.tensor([[40.0, 0.0, 0.0]], dtype=torch.bfloat16), curvature=1.0).item())
+        assert abs(d_bf16 - 0.6927) < 0.02
+
+    # 2. Nearby outward cone children have zero false entailment penalty
+    p = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    ch = p * 1.0002
+    assert float(cone_energy(p, ch, curvature=0.05, aperture=0.1).item()) < 1e-4
+    assert float(lorentz_cone_energy(p, ch, curvature=0.05, aperture=0.1).item()) < 1e-4
+
+    # 3. _project_cones_ projects ALL zero-norm rows (including non-root) out of inner ball
+    w = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=torch.float32)
+    _project_cones_(w, 1.0, 0.12, 0.985, root_idx=0)
+    assert torch.all(torch.linalg.vector_norm(w, dim=-1) >= 0.12 - 1e-6)
+
+    # 4. Disjoint small-temp boxes never collapse to P=1.0
+    lp = float(box_log_probability(
+        torch.full((1, 4), 100.0), torch.full((1, 4), 101.0),
+        torch.zeros((1, 4)), torch.full((1, 4), 1e-4), beta=0.05, temp=0.002,
+    ).item())
+    assert lp < -10.0
+
+    # 5. disk_subsumption_margin respects Euclidean distance_scale
+    a_d = torch.tensor([[0.0, 0.0, 2.0]])
+    b_d = torch.tensor([[1.0, 0.0, 0.5]])
+    assert float(disk_subsumption_margin(a_d, b_d, geometry="euclidean", distance_scale=1.0).item()) == pytest.approx(0.5)
+    assert float(disk_subsumption_margin(a_d, b_d, geometry="euclidean", distance_scale=2.0).item()) == pytest.approx(-0.5)
+
+    # 6. Signed-zero (-0.0 vs +0.0) and bfloat16 collision_rate; to_linear_features rejects c=0.0
+    near_zero = torch.tensor([[1e-6, 0.0], [-1e-6, 0.0]], dtype=torch.float32)
+    assert collision_rate(near_zero, decimals=4) == pytest.approx(1.0)
+    assert collision_rate(near_zero.to(torch.bfloat16), decimals=4) == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="[Cc]urvature"):
+        to_linear_features(torch.zeros((3, 2)), geometry="poincare", metadata={"effective_curvature_magnitude": 0.0})
+
+    # 7. Root freeze on CPU when has_radius_column=True; ProductManifold default block_slices; RowWiseSGD grad=None
+    m_disk = create_embedding(3, 4, "euclidean", root_concept_index=0, has_radius_column=True)
+    opt = torch.optim.SGD(m_disk.parameters(), lr=0.1)
+    m_disk(torch.tensor([[0, 1]])).sum().backward()
+    opt.step()
+    assert float(m_disk.coordinates()[0, :-1].norm().item()) == 0.0
+    m_prod = create_embedding(3, 5, "product", has_radius_column=True)
+    assert m_prod.block_slices == [(0, 4)]
+    m_euc = create_embedding(3, 4, "euclidean")
+    RowWiseSGD(m_euc, lr=0.1).step()  # grad=None must not crash
+
+
+def test_audit6_wave1_exact_tc_hops_closure_siblings_and_unbiased_sampling():
+    """Wave 1 DAG sampling regression: exact min-hop tc_hop, closure-filtered build_sibling_table, unbiased sibling slots."""
+    import numpy as np
+    import rustworkx as rx
+    from context.dataset import GraphEdges, GraphEmbeddingDataset
+    from context.relations import build_sibling_table, compute_dag_depth_and_ic
+    from context.sota import _inject_masked_siblings, transitive_closure_pairs
+
+    # 1. Exact shortest-path tc_hop on shortcut DAG (pair 1->6 has 5 hops, NOT min_depth[6]-min_depth[1]=0)
+    g = rx.PyDiGraph(multigraph=False)
+    g.add_nodes_from(list(range(7)))
+    g.add_edges_from_no_data([(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (0, 6)])
+    dag = transitive_closure_pairs(GraphEdges(g, directed=False))
+    hop_map = {(int(a), int(d)): int(h) for a, d, h in zip(dag["tc_anc"], dag["tc_desc"], dag["tc_hop"])}
+    assert hop_map[(0, 6)] == 1 and hop_map[(1, 6)] == 5 and hop_map[(2, 6)] == 4
+
+    # 2. build_sibling_table excludes multi-hop descendants/ancestors in shortcut DAGs
+    g2 = rx.PyDiGraph(multigraph=False)
+    g2.add_nodes_from(list(range(5)))
+    g2.add_edges_from_no_data([(0, 1), (0, 2), (1, 3), (3, 2), (0, 4)])
+    ds2 = GraphEdges(g2, directed=False)
+    sib_t, sib_l = build_sibling_table(ds2, seed=1)
+    assert {int(sib_t[1, k]) for k in range(int(sib_l[1]))} == {4}
+    assert 2 not in {int(sib_t[1, k]) for k in range(int(sib_l[1]))}
+
+    # 3. 0-node compute_dag_depth_and_ic and GraphEmbeddingDataset.with_training_edges seed preservation
+    md0, ic0 = compute_dag_depth_and_ic(GraphEdges(rx.PyDiGraph()))
+    assert md0.shape == (0,) and ic0.shape == (0,)
+    ds_a = GraphEmbeddingDataset(g2, seed=42).with_training_edges(np.array([[0, 1], [0, 2], [0, 4]]))
+    ds_b = GraphEmbeddingDataset(g2, seed=42).with_training_edges(np.array([[0, 1], [0, 2], [0, 4]]))
+    assert torch.equal(ds_a.candidate_nodes([0, 1])[1], ds_b.candidate_nodes([0, 1])[1])
+
+    # 4. Unbiased sibling slot sampling (no 2x modulo skew for sib_len=10 < 16)
+    g_star = rx.PyDiGraph(multigraph=False)
+    g_star.add_nodes_from(list(range(12)))
+    g_star.add_edges_from_no_data([(0, i) for i in range(1, 12)])
+    ds_star = GraphEdges(g_star, directed=False)
+    dag_s = transitive_closure_pairs(ds_star)
+    st, sl = build_sibling_table(ds_star, seed=1, blocked_sorted=dag_s["blocked_sorted"])
+    assert int(sl[1]) == 10
+    rng = np.random.default_rng(7)
+    srcs = np.ones(20000, dtype=np.int64)
+    negs = np.zeros((20000, 1), dtype=np.int64)
+    drawn = _inject_masked_siblings(srcs, negs, 12, dag_s["blocked_sorted"], st, sl, 1.0, rng)[:, 0]
+    counts = np.array([(drawn == int(st[1, k])).sum() for k in range(10)], dtype=np.float64)
+    assert counts.max() / counts.min() < 1.25
+
+
+def test_audit6_wave1_cli_params_export_refit_and_controls(rich_dag, tmp_path, monkeypatch):
+    """Wave 1 CLI/export/refit/controls regression: hop_weighting=none, inout_q=0.5, curvature=0.05 roundtrip, relative refit, empty labels."""
+    from pathlib import Path
+    from context.controls import permute_embedding
+    from context.export import export_embedding
+    from context.methods import resolve_method_config, resolve_product_geometry
+    from context.refit import refit_selected
+    from context.train import _args_with_defaults, _validate
+
+    # 1. hop_weighting=none, walks inout_q=0.5, dash-normalized method_params, product conflict/float/empty checks
+    assert resolve_method_config(Args(training_method="contrastive", param=["pairs=transitive", "hop_weighting=none"])).hop_weighting == "none"
+    assert resolve_method_config(Args(training_method="walks", geometry="euclidean", inout_q=0.5)).inout_q == 0.5
+    assert resolve_method_config(Args(training_method="walks", geometry="euclidean", method_params='{"walk-length": 10}')).walk_length == 10
+    assert _args_with_defaults(Args(param="pairs=transitive")).param == ["pairs=transitive"]
+    with pytest.raises(ValueError):
+        resolve_product_geometry(Args(geometry="product", embedding_dim=8, method_params='{"block_geometries":"lorentz,euclidean","block_dims":[4.9,4.9]}'))
+    with pytest.raises(ValueError):
+        resolve_product_geometry(Args(geometry="product", embedding_dim=8, geometry_param=["blocks="]))
+    with pytest.raises(ValueError):
+        resolve_product_geometry(Args(geometry="product", embedding_dim=8, geometry_param=["blocks=lorentz:4,euclidean:4", "block_dims=2,6"]))
+    # --geometry_param overrides fallback --param blocks
+    sl_ovr, bg_ovr, _, _ = resolve_product_geometry(
+        Args(geometry="product", embedding_dim=8, param=["blocks=poincare:4,euclidean:4"], geometry_param=["block_geometries=lorentz,euclidean"])
+    )
+    assert sl_ovr == [(0, 4), (4, 8)] and bg_ovr == ["lorentz", "euclidean"]
+
+    # 2. _validate checks curvature & euclidean_distance_scale on sampled
+    with pytest.raises(ValueError, match="Curvature"):
+        _validate(Args(training_method="sampled", geometry="hyperbolic", curvature=-1.0))
+    with pytest.raises(ValueError, match="euclidean_distance_scale"):
+        _validate(Args(training_method="sampled", geometry="euclidean", euclidean_distance_scale=0.0))
+
+    # 3. load_embedding(..., curvature=0.05) roundtrip & auto representation_format for has_radius_column=True & bool rejection
+    for geom in ("poincare", "lorentz"):
+        d_out = tmp_path / f"curv_{geom}"
+        d_out.mkdir()
+        m = create_embedding(5, 4, geom, curvature=0.05)
+        export_embedding(d_out, m, [f"N{i}" for i in range(5)], ["a", "", "b", "", "c"], 1, write_tsv=True)
+        loaded = load_embedding(d_out / "embedding.pt", geometry=geom, curvature=0.05)
+        assert loaded["embeddings"].shape == (5, 4)
+        with pytest.raises(ValueError, match="curvature"):
+            load_embedding(d_out / "embedding.pt", geometry=geom, curvature=0.08)
+    # permute_embedding preserves empty labels in labels.tsv
+    permute_embedding(tmp_path / "curv_poincare" / "embedding.pt", tmp_path / "perm_empty", seed=1, write_tsv=True)
+    assert (tmp_path / "perm_empty" / "labels.tsv").read_text(encoding="utf-8").splitlines() == ["a", "", "b", "", "c"]
+
+    d_disk = tmp_path / "disk_auto"
+    d_disk.mkdir()
+    m_d = create_embedding(4, 4, "poincare", 1.0, root_concept_index=0, has_radius_column=True)
+    export_embedding(d_disk, m_d, [f"N{i}" for i in range(4)], [f"N{i}" for i in range(4)], 1, write_tsv=False)
+    assert load_embedding(d_disk / "embedding.pt")["metadata"]["representation_format"] == "disk_center_plus_radius"
+    with pytest.raises(ValueError):
+        export_embedding(d_disk, create_embedding(2, 4, "euclidean"), [True, False], ["a", "b"], 1, write_tsv=False)
+
+    # 4. refit_selected with relative path and geometry="both" rejection
+    graph_path, _, _ = rich_dag
+    sel_args = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path / "sel_out"),
+        experiment_id="sel_rel", training_method="dual_context", geometry="lorentz",
+        curvature=0.05, embedding_dim=4, epochs=2, learning_rate=0.02, batch_size=32,
+        negative_samples=3, validation_fraction=0.15, eval_interval=1, seed=1, write_tsv=False,
+        param=["landmarks=6"],
+    )
+    train(sel_args)
+    sel_dir = output_folder(sel_args, "lorentz")
+    with pytest.raises(ValueError, match="selected geometry"):
+        train(Args(refit_from=str(sel_dir), geometry="both", output_directory=str(tmp_path / "ref_bad"), experiment_id="r"))
+    monkeypatch.chdir(sel_dir.parent)
+    rec = refit_selected(Path("lorentz"), Args(output_directory=str(tmp_path / "ref_ok"), experiment_id="r_rel"))
+    assert rec["training_scope"] == "full_graph_refit"
+
+
+def test_audit6_wave1_taxonomy_sql_plp_relations_and_selection(tmp_path):
+    """Wave 1 Graph/I/O/SQL/PLP/Selection regression: NULL concept_id, VARCHAR SQL root, pyformat/numeric, Decimal/case-insensitive PLP, invalid_reason."""
+    from decimal import Decimal
+    import sqlite3
+    import sys
+    import types
+    import duckdb
+    import numpy as np
+    import polars as pl
+    from context.export import concept_labels
+    from context.graph import Graph
+    from context.hierarchy import integer_id, select_taxonomy, table_taxonomy
+    from context.plp import extract_plp_concepts
+    from context.relations import load_extra_relationships
+    from context.selection import split_edges
+    from context.taxonomy import omop_taxonomy, sql_omop_taxonomy
+
+    # 1. integer_id rejects bool; select_taxonomy never truncates string seeds; Graph deduplicates nodes & rejects scope=""
+    with pytest.raises(ValueError):
+        integer_id(True)
+    with pytest.raises(ValueError):
+        select_taxonomy(np.array(["a", "b"]), np.array(["a"]), np.array(["b"]), ["apple"], root=None, scope="seeds")
+    g_dup = Graph(pl.DataFrame({"parent": ["A"], "child": ["B"], "w": [1]}), nodes=["C", "C", "A"])
+    assert g_dup.full_graph.num_nodes() == 3
+    e_csv = tmp_path / "e.csv"
+    e_csv.write_text("parent,child\n 1 , 2 \n")
+    with pytest.raises(ValueError):
+        Graph.from_edge_table(e_csv, scope="")
+    tbl_pad, ids_pad, _, _ = table_taxonomy(e_csv, id_type="integer")
+    assert set(ids_pad.tolist()) == {1, 2} and len(tbl_pad) == 1
+    zero_f = tmp_path / "empty.csv"
+    zero_f.write_text("")
+    with pytest.raises(ValueError):
+        table_taxonomy(zero_f)
+    with pytest.raises(ValueError):
+        concept_labels([1], zero_f)
+
+    # 2. omop_taxonomy drops NULL concept_id & NULL vocabulary_id without float64 precision loss
+    c_tsv = tmp_path / "CONCEPT.csv"
+    r_tsv = tmp_path / "CONCEPT_RELATIONSHIP.csv"
+    big_id = 9007199254740993
+    c_tsv.write_text(
+        "concept_id\tvocabulary_id\tstandard_concept\tinvalid_reason\n"
+        "\tSNOMED\tS\t\n"
+        "99\t\tS\t\n"
+        "1\tSNOMED\tS\t\n"
+        "2\tSNOMED\tS\t\n"
+        f"{big_id}\tSNOMED\tS\t\n"
+    )
+    r_tsv.write_text(
+        "concept_id_1\tconcept_id_2\trelationship_id\tinvalid_reason\n"
+        "2\t1\tIs a\t\n"
+        f"{big_id}\t2\tIs a\t\n"
+    )
+    tbl_o, ids_o, _ = omop_taxonomy(c_tsv, r_tsv, None, 1, "subtree", vocabulary_id=None, concept_policy="standard")
+    assert ids_o.dtype == np.int64 and set(ids_o.tolist()) == {1, 2, big_id} and len(tbl_o) == 2
+
+    # 3. sql_omop_taxonomy handles DuckDB VARCHAR concept_id with >INT32_MAX & NULL concept_id, plus strict pyformat/numeric
+    dcon = duckdb.connect()
+    try:
+        dcon.execute("CREATE TABLE concept(concept_id VARCHAR, vocabulary_id VARCHAR, standard_concept VARCHAR, invalid_reason VARCHAR)")
+        dcon.execute("CREATE TABLE concept_relationship(concept_id_1 VARCHAR, concept_id_2 VARCHAR, relationship_id VARCHAR, invalid_reason VARCHAR)")
+        dcon.executemany("INSERT INTO concept VALUES (?,?,?,?)", [
+            (None, "SNOMED", "S", ""), ("441840", "SNOMED", "S", ""), ("441841", "SNOMED", "S", ""),
+            ("2200000000", "OTHER", "S", ""), ("NON_NUM", "OTHER", "S", ""),
+        ])
+        dcon.execute("INSERT INTO concept_relationship VALUES ('441841', '441840', 'Is a', '')")
+        tbl_d, ids_d, _ = sql_omop_taxonomy(dcon, None, 441840, "subtree", vocabulary_id=None)
+        assert set(ids_d.tolist()) == {441840, 441841} and len(tbl_d) == 1
+    finally:
+        dcon.close()
+
+    # Strict PEP-249 pyformat & numeric & submodule paramstyle
+    scon = sqlite3.connect(":memory:")
+    scon.execute("CREATE TABLE concept(concept_id INTEGER, vocabulary_id TEXT, standard_concept TEXT, invalid_reason TEXT)")
+    scon.execute("CREATE TABLE concept_relationship(concept_id_1 INTEGER, concept_id_2 INTEGER, relationship_id TEXT, invalid_reason TEXT)")
+    scon.executemany("INSERT INTO concept VALUES (?,?,?,?)", [(1, "V", "S", ""), (2, "V", "S", "")])
+    scon.execute("INSERT INTO concept_relationship VALUES (2, 1, 'Is a', '')")
+    try:
+        import re
+        for style, mod_name in (("pyformat", "_fake_pf.dbapi"), ("numeric", "_fake_num")):
+            m_root = types.ModuleType(mod_name.split(".")[0])
+            m_leaf = types.ModuleType(mod_name)
+            m_leaf.paramstyle = style
+            sys.modules[mod_name.split(".")[0]] = m_root
+            sys.modules[mod_name] = m_leaf
+
+            class _Cur:
+                def __init__(self, inner, st=style):
+                    self._inner, self._st = inner, st
+                def execute(self, sql, params=()):
+                    if self._st == "pyformat":
+                        assert isinstance(params, dict) or not params
+                        keys = re.findall(r"%\(([^)]+)\)s", sql)
+                        self._inner.execute(re.sub(r"%\([^)]+\)s", "?", sql), tuple(params[k] for k in keys))
+                    else:
+                        self._inner.execute(re.sub(r":\d+", "?", sql), params)
+                def fetchall(self): return self._inner.fetchall()
+                def fetchmany(self, n): return self._inner.fetchmany(n)
+                def close(self): self._inner.close()
+
+            class _Conn:
+                def cursor(self): return _Cur(scon.cursor())
+            _Conn.__module__ = mod_name
+            _, ids_s, _ = sql_omop_taxonomy(_Conn(), None, 1, "subtree", vocabulary_id="V")
+            assert set(ids_s.tolist()) == {1, 2}
+            sys.modules.pop(mod_name, None)
+            sys.modules.pop(mod_name.split(".")[0], None)
+    finally:
+        scon.close()
+
+    # 4. load_extra_relationships filters OMOP invalid_reason; PLP Decimal & case-insensitive columns; split_edges bounds
+    rel_tsv = tmp_path / "rel.tsv"
+    rel_tsv.write_text(
+        "concept_id_1\trelationship_id\tconcept_id_2\tinvalid_reason\n"
+        "10\tFinding site\t500\tD\n"
+        "20\tFinding site\t500\tU\n"
+        "10\tFinding site\t600\t\n"
+    )
+    bundle = load_extra_relationships(rel_tsv, ["10", "20"])
+    assert bundle is not None and len(bundle["triples"]) == 1
+
+    df_dec = pl.DataFrame({
+        "conceptid": pl.Series([Decimal("100"), Decimal("200")], dtype=pl.Decimal(18, 0)),
+        "analysisid": [5, 6],
+    })
+    assert extract_plp_concepts(df_dec, analysis_ids=[5]) == [100]
+
+    from context.dataset import GraphEdges
+    with pytest.raises(ValueError, match="validation_fraction"):
+        split_edges(GraphEdges(g_dup.full_graph), Args(validation_fraction=0.0))
+    with pytest.raises(ValueError, match="validation_fraction"):
+        split_edges(GraphEdges(g_dup.full_graph), Args(validation_fraction=0.5))
+
+
+
 
 

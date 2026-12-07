@@ -11,7 +11,7 @@ from scipy.sparse import bmat, csr_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
 
 from context.methods import normalize_geometry, resolve_method_config, resolve_product_geometry
-from context.model import create_embedding, lorentz_distance
+from context.model import create_embedding, lorentz_distance, scoped_torch_seed
 
 
 @dataclass
@@ -208,8 +208,7 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
         sc = float(getattr(model, "distance_scale", 1.0))
         return d_e if sc == 1.0 else d_e * sc
 
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(args.seed)
+    with scoped_torch_seed(args.seed, device):
         for _ in range(cfg.refine_epochs):
             perm = torch.randperm(len(src_t), device=device)
             for start in range(0, len(src_t), bs):
@@ -221,7 +220,9 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
                     lens = sib_len_t[u]
                     has = lens > 0
                     if has.any():
-                        slot = torch.randint(0, sib_table_t.shape[1], (len(u), n_hard), device=device) % lens.clamp(min=1).unsqueeze(1)
+                        lens_c = lens.clamp(min=1).unsqueeze(1)
+                        slot = (torch.rand((len(u), n_hard), device=device) * lens_c).long().clamp(max=sib_table_t.shape[1] - 1)
+                        slot = torch.minimum(slot, lens_c - 1)
                         hids = sib_table_t[u.unsqueeze(1), slot].long()
                         negs[:, :n_hard] = torch.where(has.unsqueeze(1), hids, negs[:, :n_hard])
                 bad_neg = (negs == v.unsqueeze(1)) | (negs == u.unsqueeze(1))
@@ -337,15 +338,17 @@ def fit_coordinates(basis, args, root, dataset=None):
             if geom == "product":
                 eff_dims = 0
                 representatives, group, counts = basis.distance_profiles
-                length = cfg.edge_length or 1.0
+                block_lengths = []
                 for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
-                    u_blk, r_blk, _, _, _, _ = _fit_single_block_landmark(
+                    u_blk, r_blk, blk_len, _, _, _ = _fit_single_block_landmark(
                         basis, e - s, bg, bc, anchor, cfg.edge_length, 1.0
                     )
+                    block_lengths.append(blk_len)
                     eff_dims += r_blk
                     for start in range(0, n, 32768):
                         block = slice(start, start + 32768)
                         model.coordinates()[block, s:s + r_blk].copy_(torch.from_numpy(u_blk[group[block]]))
+                length = cfg.edge_length if cfg.edge_length is not None else (block_lengths[0] if len(set(block_lengths)) == 1 else block_lengths)
                 unique_coordinates = model.coordinates().detach().cpu().numpy()[representatives]
                 eff_proj_cols = eff_dims
             else:
@@ -369,6 +372,7 @@ def fit_coordinates(basis, args, root, dataset=None):
         np.add.at(multiplicity, row_groups, counts)
     elif len(coords_np):
         rounded = np.round(coords_np, decimals=4)
+        rounded[rounded == 0] = 0.0
         row_type = np.dtype((np.void, rounded.itemsize * rounded.shape[1]))
         _, multiplicity = np.unique(np.ascontiguousarray(rounded).view(row_type).ravel(), return_counts=True)
     else:

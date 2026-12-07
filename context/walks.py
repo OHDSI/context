@@ -219,7 +219,10 @@ def walk_coordinates(dataset, args, stage):
         return result, settings
     checkpoint = stage / "walk.model"
     if checkpoint.is_file():
-        model = Word2Vec.load(str(checkpoint))
+        try:
+            model = Word2Vec.load(str(checkpoint))
+        except Exception as error:
+            raise ValueError(f"Corrupt walk recovery checkpoint: {checkpoint}") from error
     else:
         model = Word2Vec(
             vector_size=args.embedding_dim, window=cfg.window, min_count=1, sg=1,
@@ -239,8 +242,12 @@ def walk_coordinates(dataset, args, stage):
         model.context_walk_epoch = epoch
         if epoch == 1 or epoch == cfg.epochs or epoch % args.checkpoint_interval == 0:
             temporary = checkpoint.with_suffix(".pending")
-            model.save(str(temporary), separately=[])
-            temporary.replace(checkpoint)
+            try:
+                model.save(str(temporary), separately=[])
+                temporary.replace(checkpoint)
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
     if use_str:
         for i in range(dataset.num_nodes):
             key = f"N{i}"

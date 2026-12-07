@@ -120,21 +120,24 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
         if not slices or not (len(slices) == len(geoms) == len(curvs) == len(weights)):
             raise ValueError("Product block_spec entries (slices, geoms, curvs, weights) must be non-empty and of equal length")
         for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
-            if not (isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= points.shape[1]):
+            if (
+                isinstance(s, bool) or isinstance(e, bool)
+                or not (isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= points.shape[1])
+            ):
                 raise ValueError(f"Product block slice {(s, e)!r} is out of bounds for width {points.shape[1]}")
-            if not np.isfinite(bw) or float(bw) <= 0:
+            if isinstance(bw, bool) or not np.isfinite(bw) or float(bw) <= 0:
                 raise ValueError("Product block weights must be finite and positive")
             bg_n = normalize_geometry(bg)
             if bg_n not in ("euclidean", "hyperbolic", "lorentz"):
                 raise ValueError(f"Unsupported product block geometry {bg!r}")
             if bg_n == "hyperbolic":
-                if not np.isfinite(bc) or float(bc) <= 0:
+                if isinstance(bc, bool) or not np.isfinite(bc) or float(bc) <= 0:
                     raise ValueError("Poincaré product block curvature must be finite and positive")
                 blk = points[:, s:e]
                 if (1.0 - float(bc) * np.einsum("ij,ij->i", blk, blk) <= 0).any():
                     raise ValueError("Poincaré product block coordinates lie outside the open Poincaré ball")
             elif bg_n == "lorentz":
-                if not np.isfinite(bc) or float(bc) <= 0:
+                if isinstance(bc, bool) or not np.isfinite(bc) or float(bc) <= 0:
                     raise ValueError("Lorentz product block curvature must be finite and positive")
     edge_rank_sum = macro_rank_sum = ap_sum = 0.0
     positives_count = 0

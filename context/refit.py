@@ -30,7 +30,11 @@ def refit(args, learning_rates, selection_identity):
 
 
 def refit_selected(selection_folder, args):
-    selection_folder = Path(selection_folder)
+    from context.methods import normalize_geometry
+
+    if normalize_geometry(getattr(args, "geometry", "hyperbolic")) == "both":
+        raise ValueError("Choose the selected geometry for the full-graph refit")
+    selection_folder = Path(selection_folder).resolve()
     selection_path = selection_folder / "training.json"
     record = json.loads(selection_path.read_text())
     if record["training_scope"] != "held_out_edge_selection":

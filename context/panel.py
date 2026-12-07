@@ -70,8 +70,12 @@ def plan(template=None):
 
 def _write_text(path, value):
     temporary = path.with_name("." + path.name + ".tmp")
-    temporary.write_text(value, encoding="utf-8")
-    temporary.replace(path)
+    try:
+        temporary.write_text(value, encoding="utf-8")
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _permutation(source, output, graph, arm, geometry, source_sha, control, write_tsv):

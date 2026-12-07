@@ -32,26 +32,40 @@ def omop_taxonomy(concept_file, relationship_file, concept_ids, root, scope, voc
     if root is not None:
         root = integer_id(root)
     if not vocabulary_id:
-        candidates = concepts if root is None else concepts.filter(pl.col("concept_id") == str(root))
-        vocabularies = candidates.select("vocabulary_id").unique().collect()["vocabulary_id"].to_list()
+        candidates = concepts if root is None else concepts.filter(pl.col("concept_id").str.strip_chars() == str(root))
+        try:
+            vocabularies = candidates.select("vocabulary_id").drop_nulls().unique().collect()["vocabulary_id"].to_list()
+        except pl.exceptions.PolarsError as error:
+            raise ValueError(f"Could not read OMOP concepts from {concept_file}: {error}") from error
         if len(vocabularies) != 1:
             raise ValueError("Specify vocabulary_id to select one OMOP taxonomy")
         vocabulary_id = vocabularies[0]
     eligible = pl.col("vocabulary_id") == vocabulary_id
     if concept_policy == "standard":
         eligible &= pl.col("standard_concept") == "S"
-    valid = _collect_streaming(
-        concepts.filter(eligible).select(pl.col("concept_id").cast(pl.Int64)).unique().sort("concept_id")
-    )["concept_id"].to_numpy()
+    try:
+        valid = _collect_streaming(
+            concepts.filter(eligible)
+            .select(pl.col("concept_id").str.strip_chars().cast(pl.Int64))
+            .drop_nulls()
+            .unique()
+            .sort("concept_id")
+        )["concept_id"].to_numpy()
+    except pl.exceptions.PolarsError as error:
+        raise ValueError(f"Could not read OMOP concepts from {concept_file}: {error}") from error
     parent, child = ("concept_id_2", "concept_id_1") if relationship_direction == "child_to_parent" else ("concept_id_1", "concept_id_2")
-    pairs = _collect_streaming(
-        _scan(relationship_file).filter((pl.col("relationship_id") == relationship_id) & active)
-        .select(pl.col(parent).cast(pl.Int64).alias("parent"), pl.col(child).cast(pl.Int64).alias("child"))
-        .drop_nulls()
-    )
+    try:
+        pairs = _collect_streaming(
+            _scan(relationship_file).filter((pl.col("relationship_id") == relationship_id) & active)
+            .select(
+                pl.col(parent).str.strip_chars().cast(pl.Int64).alias("parent"),
+                pl.col(child).str.strip_chars().cast(pl.Int64).alias("child"),
+            )
+            .drop_nulls()
+        )
+    except pl.exceptions.PolarsError as error:
+        raise ValueError(f"Could not read OMOP relationships from {relationship_file}: {error}") from error
     seeds = None if concept_ids is None else np.fromiter(map(integer_id, concept_ids), dtype=np.int64)
-    if seeds is not None:
-        seeds = seeds[seeds > 0]
     table, ids, summary = select_taxonomy(valid, pairs["parent"].to_numpy(), pairs["child"].to_numpy(), seeds, root, scope)
     summary["excluded_by_concept_policy"] = summary.pop("excluded_unknown_ids")
     summary.update(vocabulary_id=vocabulary_id, relationship_id=relationship_id, relationship_direction=relationship_direction,
@@ -85,17 +99,19 @@ def _qualified_table(schema, table):
 
 
 def _sql_paramstyle(connection):
-    """Detect DB-API 2.0 paramstyle (`qmark`, `format`/`pyformat`, or SQLAlchemy `named`)."""
+    """Detect DB-API 2.0 paramstyle (`qmark`, `format`, `pyformat`, `numeric`, `named`, or `sqlalchemy`)."""
     mod = type(connection).__module__
     if mod.startswith("sqlalchemy"):
         return "sqlalchemy"
-    top = mod.split(".", 1)[0]
-    module = sys.modules.get(top)
-    style = getattr(module, "paramstyle", None)
-    if style in ("format", "pyformat"):
-        return "format"
-    if style in ("named",):
-        return "named"
+    parts = mod.split(".")
+    style = None
+    for depth in range(len(parts), 0, -1):
+        module = sys.modules.get(".".join(parts[:depth]))
+        style = getattr(module, "paramstyle", None)
+        if style is not None:
+            break
+    if style in ("format", "pyformat", "numeric", "named", "qmark"):
+        return style
     return "qmark"
 
 
@@ -109,11 +125,21 @@ def _sql_execute(connection, sql_qmark, params=()):
         bind = {f"p{i}": val for i, val in enumerate(params)}
         result = connection.execute(text(rebuilt), bind)
         return result, False
-    sql = sql_qmark.replace("?", "%s") if style == "format" else sql_qmark
-    if style == "named":
+    if style == "format":
+        sql = sql_qmark.replace("?", "%s")
+    elif style == "pyformat":
+        parts = sql_qmark.split("?")
+        sql = parts[0] + "".join(f"%(p{i})s{part}" for i, part in enumerate(parts[1:]))
+        params = {f"p{i}": val for i, val in enumerate(params)}
+    elif style == "numeric":
+        parts = sql_qmark.split("?")
+        sql = parts[0] + "".join(f":{i + 1}{part}" for i, part in enumerate(parts[1:]))
+    elif style == "named":
         parts = sql_qmark.split("?")
         sql = parts[0] + "".join(f":p{i}{part}" for i, part in enumerate(parts[1:]))
         params = {f"p{i}": val for i, val in enumerate(params)}
+    else:
+        sql = sql_qmark
     if hasattr(connection, "cursor"):
         cur = connection.cursor()
         cur.execute(sql, params)
@@ -127,7 +153,7 @@ def _fetch_column_int64(cursor):
         rows = cursor.fetchmany(65536)
         if not rows:
             break
-        chunks.append(np.fromiter((int(r[0]) for r in rows), dtype=np.int64, count=len(rows)))
+        chunks.append(np.fromiter((integer_id(r[0]) for r in rows), dtype=np.int64, count=len(rows)))
     return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.int64)
 
 
@@ -137,8 +163,8 @@ def _fetch_pairs_int64(cursor):
         rows = cursor.fetchmany(65536)
         if not rows:
             break
-        p_chunks.append(np.fromiter((int(r[0]) for r in rows), dtype=np.int64, count=len(rows)))
-        c_chunks.append(np.fromiter((int(r[1]) for r in rows), dtype=np.int64, count=len(rows)))
+        p_chunks.append(np.fromiter((integer_id(r[0]) for r in rows), dtype=np.int64, count=len(rows)))
+        c_chunks.append(np.fromiter((integer_id(r[1]) for r in rows), dtype=np.int64, count=len(rows)))
     if not p_chunks:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
     return np.concatenate(p_chunks), np.concatenate(c_chunks)
@@ -175,8 +201,8 @@ def sql_omop_taxonomy(
             sql = f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = ''"
             params = ()
         else:
-            sql = f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = '' AND concept_id = ?"
-            params = (root,)
+            sql = f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = '' AND CAST(concept_id AS VARCHAR) = ?"
+            params = (str(root),)
         cur, should_close = _sql_execute(connection, sql, params)
         try:
             vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None]
@@ -191,7 +217,7 @@ def sql_omop_taxonomy(
     cur, should_close = _sql_execute(
         connection,
         f"SELECT DISTINCT concept_id FROM {c_tbl} "
-        f"WHERE vocabulary_id = ? AND COALESCE(invalid_reason, '') = ''{std_clause} ORDER BY concept_id",
+        f"WHERE vocabulary_id = ? AND COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL{std_clause} ORDER BY concept_id",
         (vocabulary_id,),
     )
     try:
@@ -214,8 +240,6 @@ def sql_omop_taxonomy(
             cur.close()
 
     seeds = None if concept_ids is None else np.fromiter(map(integer_id, concept_ids), dtype=np.int64)
-    if seeds is not None:
-        seeds = seeds[seeds > 0]
     table, ids, summary = select_taxonomy(valid, parents, children, seeds, root, scope)
     summary["excluded_by_concept_policy"] = summary.pop("excluded_unknown_ids")
     summary.update(

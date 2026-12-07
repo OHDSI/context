@@ -21,6 +21,11 @@ import polars as pl
 
 
 def _integer_id(value, field):
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(f"Invalid {field}") from None
     if isinstance(value, str):
         try:
             value = Decimal(value)
@@ -58,17 +63,24 @@ def _query_concepts(connection, analysis_ids):
     query = "SELECT DISTINCT conceptId FROM covariateRef WHERE conceptId IS NOT NULL"
     concepts = set()
     with _cursor(connection) as cursor:
+        is_sqlite = isinstance(connection, sqlite3.Connection)
         if analysis_ids is not None and isinstance(connection, duckdb.DuckDBPyConnection):
             analysis_type = cursor.execute("SELECT analysisId FROM covariateRef LIMIT 0").description[0][1]
             if analysis_type.id in {"enum", "varchar"}:
                 analysis_ids = tuple(map(str, analysis_ids))
-        groups = [None] if analysis_ids is None else (tuple(batched(analysis_ids, 500)) or [()])
+        batch_size = 250 if is_sqlite else 500
+        groups = [None] if analysis_ids is None else (tuple(batched(analysis_ids, batch_size)) or [()])
         for group in groups:
             sql = query
+            params = ()
             if group is not None:
-                placeholders = ",".join("?" for _ in group) or "NULL"
+                if is_sqlite and group:
+                    params = tuple(group) + tuple(map(str, group))
+                else:
+                    params = group
+                placeholders = ",".join("?" for _ in params) or "NULL"
                 sql += f" AND analysisId IN ({placeholders})"
-            cursor.execute(sql, group or ())
+            cursor.execute(sql, params)
             while rows := cursor.fetchmany(4096):
                 concepts.update(_mapped_ids(row[0] for row in rows))
     return concepts
@@ -120,22 +132,38 @@ def _file_concepts(source, analysis_ids):
 
 
 def _table_concepts(table, analysis_ids):
-    if isinstance(table, Mapping) and "covariateData" in table:
-        table = table["covariateData"]["covariateRef"]
+    if isinstance(table, Mapping):
+        lower_keys = {str(k).casefold(): k for k in table}
+        if "covariatedata" in lower_keys:
+            cov_data = table[lower_keys["covariatedata"]]
+            if isinstance(cov_data, Mapping):
+                ref_keys = {str(k).casefold(): k for k in cov_data}
+                if "covariateref" in ref_keys:
+                    table = cov_data[ref_keys["covariateref"]]
+                else:
+                    raise ValueError("covariateData requires covariateRef")
+            else:
+                table = cov_data["covariateRef"]
     if not isinstance(table, pl.LazyFrame):
         table = pl.DataFrame(table).lazy()
     schema = table.collect_schema()
-    if "conceptId" not in schema:
+    col_map = {name.casefold(): name for name in schema}
+    if "conceptid" not in col_map:
         raise ValueError("covariateRef requires conceptId")
+    concept_col = col_map["conceptid"]
     if analysis_ids is not None:
-        if "analysisId" not in schema:
+        if "analysisid" not in col_map:
             raise ValueError("analysisId is required for filtering")
-        analysis = pl.col("analysisId")
-        if not schema["analysisId"].is_numeric():
+        analysis_col = col_map["analysisid"]
+        analysis = pl.col(analysis_col)
+        if not schema[analysis_col].is_numeric():
             analysis = analysis.cast(pl.String)
             analysis_ids = [str(i) for i in analysis_ids]
         table = table.filter(analysis.is_in(analysis_ids))
-    return _mapped_ids(table.select(pl.col("conceptId").drop_nulls().unique()).collect().to_series())
+    expr = pl.col(concept_col).drop_nulls()
+    if not isinstance(schema[concept_col], pl.Decimal):
+        expr = expr.unique()
+    return _mapped_ids(table.select(expr).collect().to_series())
 
 
 def _sources(data):

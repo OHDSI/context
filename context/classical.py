@@ -13,7 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from context.methods import normalize_geometry, resolve_method_config, resolve_method_spec
-from context.model import create_embedding
+from context.model import create_embedding, scoped_torch_seed
 from context.relations import build_sibling_table, compute_dag_depth_and_ic
 
 
@@ -170,12 +170,11 @@ def _vendrov_order_coordinates(dataset, args, cfg):
     if not len(anc_all):
         return np.zeros((n, d), dtype=np.float32), {"algorithm": "Vendrov Order Embeddings (ICLR 2016)", "method_params": asdict(cfg)}
 
-    sib_table, sib_len = build_sibling_table(dataset, seed=args.seed)
+    sib_table, sib_len = build_sibling_table(dataset, seed=args.seed, blocked_sorted=dag["blocked_sorted"])
     sib_table_t = torch.from_numpy(sib_table).to(device)
     sib_len_t = torch.from_numpy(sib_len).to(device)
 
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(args.seed)
+    with scoped_torch_seed(args.seed, device):
         rng = np.random.default_rng(args.seed)
         depth_t = torch.from_numpy(min_depth.astype(np.float32)).to(device)
         raw = nn.Parameter((0.05 * depth_t.unsqueeze(1) + 0.05 * torch.rand(n, d, device=device)).clone())
@@ -202,7 +201,9 @@ def _vendrov_order_coordinates(dataset, args, cfg):
                     lens = sib_len_t[p]
                     has = lens > 0
                     if has.any():
-                        slot = torch.randint(0, sib_table_t.shape[1], (len(p), n_hard), device=device) % lens.clamp(min=1).unsqueeze(1)
+                        lens_c = lens.clamp(min=1).unsqueeze(1)
+                        slot = (torch.rand((len(p), n_hard), device=device) * lens_c).long()
+                        slot = torch.minimum(slot, lens_c - 1)
                         hids = sib_table_t[p.unsqueeze(1), slot].long()
                         negs[:, :n_hard] = torch.where(has.unsqueeze(1), hids, negs[:, :n_hard])
                 ep_v, ec_v, en_v = F.softplus(raw[p]), F.softplus(raw[ch]), F.softplus(raw[negs])

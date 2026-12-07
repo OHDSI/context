@@ -35,7 +35,7 @@ class Graph:
                 target_index = existing_nodes[target]
             self.full_graph.add_edge(source_index, target_index, edge_data)
 
-        self.full_graph.add_nodes_from([node for node in nodes if node not in existing_nodes])
+        self.full_graph.add_nodes_from(list(dict.fromkeys(node for node in nodes if node not in existing_nodes)))
         delta = time.time() - start
         print(f"Processed edge list in {delta:.2f} seconds")
         print(repr(self))
@@ -168,7 +168,8 @@ class Graph:
 
     @classmethod
     def from_edge_table(cls, edges, nodes=None, *, id_type="string", seeds=None, root=None, scope=None, name="ancestral"):
-        scope = scope or ("seeds" if seeds is not None else "all")
+        if scope is None:
+            scope = "seeds" if seeds is not None else "all"
         table, retained, summary, labels = table_taxonomy(edges, nodes, id_type=id_type, seeds=seeds, root=root, scope=scope)
         graph = cls._from_taxonomy(table, retained, summary, name)
         graph.display_labels = labels
@@ -217,7 +218,7 @@ class Graph:
             if graph_name == "full"
             else self.subgraph.get(graph_name)
         )
-        if not graph:
+        if graph is None:
             print(f"No graph named '{graph_name}' found.")
             return
         node_list = [str(node) for node in graph.nodes()]

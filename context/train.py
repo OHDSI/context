@@ -107,6 +107,16 @@ def _validate(args):
         resolve_product_geometry(args)
     elif getattr(args, "geometry_param", None):
         raise ValueError(f"--geometry_param is only supported with --geometry product (got --geometry {args.geometry!r})")
+    if geom in ("hyperbolic", "lorentz", "both") and (
+        isinstance(args.curvature, bool) or not math.isfinite(args.curvature) or args.curvature <= 0
+    ):
+        raise ValueError("Curvature magnitude must be finite and positive")
+    if geom in ("euclidean", "both") and (
+        isinstance(args.euclidean_distance_scale, bool)
+        or not math.isfinite(args.euclidean_distance_scale)
+        or args.euclidean_distance_scale <= 0
+    ):
+        raise ValueError("euclidean_distance_scale must be finite and positive")
     if spec.name == "landmark":
         if (cfg.landmarks is not None and cfg.landmarks < 2) or args.embedding_dim < 1:
             raise ValueError("Landmark fitting requires at least two landmarks and a positive embedding dimension")
@@ -192,6 +202,8 @@ def _args_with_defaults(args):
             cleaned[k] = str(v)
         elif k in ("param", "geometry_param") and v is None:
             cleaned[k] = []
+        elif k in ("param", "geometry_param") and isinstance(v, str):
+            cleaned[k] = [v]
         elif k in ("param", "geometry_param") and not isinstance(v, list):
             cleaned[k] = list(v)
         else:
@@ -485,7 +497,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 has = lens > 0
                 if np.any(has):
                     h_rows = np.flatnonzero(has)
-                    slots = negatives.integers(0, sib_table_np.shape[1], size=(len(h_rows), n_hard)) % lens[h_rows, None]
+                    slots = negatives.integers(0, lens[h_rows, None], size=(len(h_rows), n_hard))
                     hard_ids = sib_table_np[src_ids[h_rows, None], slots]
                     # Only replace negative slots that differ from positive target
                     pos_ids = targets[h_rows, :1].numpy()
@@ -543,9 +555,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 path.unlink()
     losses, records = state["losses"], state["records"]
     kept = [(score, epoch, stage / "models" / name) for score, epoch, name in state["kept"]]
-    def checkpoint():
-        state["kept"] = [(score, epoch, path.name) for score, epoch, path in kept]
-        save_progress(stage, model, optimizer, order, negatives, scheduler, stopper, state)
+    def prune_checkpoints():
         keep_paths = {entry[2] for entry in kept}
         if not args.keep_eval_models:
             selected_epoch = state["best_epoch"]
@@ -555,6 +565,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
         for path in _checkpoints(stage / "models", args.model_file):
             if path not in keep_paths:
                 path.unlink()
+    def checkpoint():
+        state["kept"] = [(score, epoch, path.name) for score, epoch, path in kept]
+        save_progress(stage, model, optimizer, order, negatives, scheduler, stopper, state)
+        prune_checkpoints()
     for epoch in range(state["burn_completed"] + 1, burn_epochs + 1):
         print(f"{args.geometry} burn-in {epoch}: {run_epoch():.6f}", flush=True)
         state["burn_completed"] = epoch
@@ -601,6 +615,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
         if epoch == 1 or state["done"] or epoch % args.checkpoint_interval == 0:
             checkpoint()
 
+    prune_checkpoints()
     best_epoch = state["best_epoch"] if partition else (len(losses) if fixed_rates else kept[0][1])
     if partition:
         best_path = _checkpoint_path(stage / "eval_models", args, best_epoch, losses[best_epoch - 1])

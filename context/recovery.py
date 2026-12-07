@@ -84,7 +84,12 @@ def save_progress(stage, model, optimizer, order, negatives, scheduler, stopper,
 
 
 def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
-    saved = torch.load(stage / "progress.pt", map_location="cpu", weights_only=True)
+    try:
+        saved = torch.load(stage / "progress.pt", map_location="cpu", weights_only=True)
+    except Exception as error:
+        raise ValueError(f"Corrupt recovery checkpoint {stage / 'progress.pt'}: {error}") from error
+    if not isinstance(saved, dict) or "identity" not in saved:
+        raise ValueError("Corrupt recovery checkpoint payload")
     if saved["identity"] != (stage / "identity").read_text():
         raise ValueError("Recovery checkpoint belongs to another run")
     model.load_state_dict(saved["model"])
@@ -100,10 +105,14 @@ def publish_file(source, destination):
     temporary = destination.with_name("." + destination.name + ".pending")
     temporary.unlink(missing_ok=True)
     try:
-        os.link(source, temporary)
-    except OSError:
-        shutil.copyfile(source, temporary)
-    temporary.replace(destination)
+        try:
+            os.link(source, temporary)
+        except OSError:
+            shutil.copyfile(source, temporary)
+        temporary.replace(destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def completed_records(destination, identity):

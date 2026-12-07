@@ -60,7 +60,8 @@ class Args:
     relationship_direction: Literal["child_to_parent", "parent_to_child"] = field(default="child_to_parent", alias="--relationship-direction")
     concept_policy: str | None = field(default=None, alias="--concept-policy", choices=("standard", "active"))
     snomed_concepts: str | None = field(
-        default=None, metadata={"help": "Legacy shortcut for the SNOMED OMOP vocabulary and concept policy."})
+        default=None, alias="--snomed-concepts",
+        metadata={"help": "Legacy shortcut for the SNOMED OMOP vocabulary and concept policy."})
     eval_queries: int = field(default=256, metadata={"help": "Maximum fixed evaluation queries; zero ranks every eligible query."})
     query_seed: int = 2
     validation_fraction: float = field(default=0.0, metadata={"help": "Fraction each for validation and test edges; zero trains all edges."})
@@ -132,7 +133,7 @@ class Args:
     walk_fresh_epochs: bool = field(default=False, metadata={"help": "Reseed walk generation per epoch (checkpoint-safe) instead of repeating one fixed walk corpus."})
     walk_negatives: int = 5
     return_p: float = 1.0
-    inout_q: float = 0.5
+    inout_q: float | None = None
     gae_hidden: int = 32
     gae_epochs: int = 50
     gae_lr: float = 0.01
