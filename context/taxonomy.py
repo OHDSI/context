@@ -195,7 +195,7 @@ def sql_omop_taxonomy(
         (vocabulary_id,),
     )
     try:
-        valid = _fetch_column_int64(cur)
+        valid = np.unique(_fetch_column_int64(cur))
     finally:
         if should_close:
             cur.close()

@@ -288,13 +288,15 @@ class ProductGeometryConfig:
         if total_dim < 1:
             raise ValueError("embedding_dim must be positive")
         if self.blocks:
-            # Parse compact syntax: "geom[:dim][@curv][*weight],..."
+            # Parse compact syntax: "geom[:dim][@curv][*weight],..." (or JSON list of specs)
+            raw_blocks = (
+                [str(x).strip() for x in self.blocks if str(x).strip()]
+                if isinstance(self.blocks, (list, tuple))
+                else [raw_item.strip() for raw_item in str(self.blocks).split(",") if raw_item.strip()]
+            )
             geoms, dims, curvs, weights = [], [], [], []
             has_explicit_dim = False
-            for raw_item in self.blocks.split(","):
-                item = raw_item.strip()
-                if not item:
-                    continue
+            for item in raw_blocks:
                 w = 1.0
                 if "*" in item:
                     item, w_s = item.rsplit("*", 1)
@@ -311,6 +313,8 @@ class ProductGeometryConfig:
                 g = normalize_geometry(item)
                 if g not in ("euclidean", "hyperbolic", "lorentz"):
                     raise ValueError(f"Unsupported product block geometry {item!r}; choose euclidean, poincare, or lorentz")
+                if g == "euclidean" and c_val is not None and c_val != 0.0:
+                    raise ValueError(f"Euclidean product block must have zero curvature, got {c_val}")
                 geoms.append(g)
                 dims.append(d_val)
                 curvs.append(0.0 if g == "euclidean" else (0.05 if c_val is None else c_val))
@@ -337,7 +341,10 @@ class ProductGeometryConfig:
                 off += d
             return slices, geoms, curvs, weights
 
-        raw_geoms = [g.strip().lower() for g in self.block_geometries.split(",") if g.strip()]
+        if isinstance(self.block_geometries, (list, tuple)):
+            raw_geoms = [str(g).strip().lower() for g in self.block_geometries if str(g).strip()]
+        else:
+            raw_geoms = [g.strip().lower() for g in str(self.block_geometries).split(",") if g.strip()]
         if not raw_geoms:
             raise ValueError("product geometry 'block_geometries' must be nonempty")
         geoms = []
@@ -346,32 +353,58 @@ class ProductGeometryConfig:
             if ng not in ("hyperbolic", "lorentz", "euclidean"):
                 raise ValueError(f"Unsupported product block geometry {g!r}; choose euclidean, poincare (hyperbolic), or lorentz")
             geoms.append(ng)
-        if self.block_dims.strip().lower() == "auto":
+        if isinstance(self.block_dims, str) and self.block_dims.strip().lower() == "auto":
             base, rem = divmod(total_dim, len(geoms))
             dims_i = [base + (1 if i < rem else 0) for i in range(len(geoms))]
             if any(d < 1 for d in dims_i):
                 raise ValueError(f"embedding_dim ({total_dim}) must be >= number of product blocks ({len(geoms)})")
         else:
-            dims_i = [int(x.strip()) for x in self.block_dims.split(",") if x.strip()]
+            raw_dims = (
+                list(self.block_dims)
+                if isinstance(self.block_dims, (list, tuple))
+                else [x.strip() for x in str(self.block_dims).split(",") if x.strip()]
+            )
+            if any(isinstance(x, bool) for x in raw_dims):
+                raise ValueError("product 'block_dims' entries must be positive integers")
+            dims_i = [int(x) for x in raw_dims]
             if len(dims_i) != len(geoms) or sum(dims_i) != total_dim or any(d < 1 for d in dims_i):
                 raise ValueError(
                     f"product 'block_dims' ({dims_i}) must match block_geometries ({len(geoms)}) and sum to embedding_dim ({total_dim})"
                 )
-        if self.block_curvatures.strip().lower() == "auto":
+        if isinstance(self.block_curvatures, str) and self.block_curvatures.strip().lower() == "auto":
             curvs = [0.0 if g == "euclidean" else 0.05 for g in geoms]
         else:
-            curvs = [float(x.strip()) for x in self.block_curvatures.split(",") if x.strip()]
-            if len(curvs) == 1:
-                curvs = curvs * len(geoms)
+            raw_curvs = (
+                list(self.block_curvatures)
+                if isinstance(self.block_curvatures, (list, tuple))
+                else [x.strip() for x in str(self.block_curvatures).split(",") if x.strip()]
+            )
+            if any(isinstance(x, bool) for x in raw_curvs):
+                raise ValueError("product 'block_curvatures' entries must be floats")
+            parsed_curvs = [float(x) for x in raw_curvs]
+            if len(parsed_curvs) == 1 and len(geoms) > 1:
+                curvs = [0.0 if g == "euclidean" else parsed_curvs[0] for g in geoms]
+            else:
+                curvs = parsed_curvs
         if len(curvs) != len(geoms):
             raise ValueError("product 'block_curvatures' count must match block_geometries")
         for g, c in zip(geoms, curvs):
-            if g != "euclidean" and (not math.isfinite(c) or c <= 0):
+            if g == "euclidean":
+                if not math.isfinite(c) or c != 0.0:
+                    raise ValueError(f"Euclidean product block must have zero curvature, got {c}")
+            elif not math.isfinite(c) or c <= 0:
                 raise ValueError(f"Curved product block ({display_geometry(g)}) requires finite positive curvature, got {c}")
-        if self.block_weights.strip().lower() == "auto":
+        if isinstance(self.block_weights, str) and self.block_weights.strip().lower() == "auto":
             weights = [1.0] * len(geoms)
         else:
-            weights = [float(x.strip()) for x in self.block_weights.split(",") if x.strip()]
+            raw_weights = (
+                list(self.block_weights)
+                if isinstance(self.block_weights, (list, tuple))
+                else [x.strip() for x in str(self.block_weights).split(",") if x.strip()]
+            )
+            if any(isinstance(x, bool) for x in raw_weights):
+                raise ValueError("product 'block_weights' entries must be positive floats")
+            weights = [float(x) for x in raw_weights]
             if len(weights) == 1:
                 weights = weights * len(geoms)
         if len(weights) != len(geoms) or any((not math.isfinite(w) or w <= 0) for w in weights):
@@ -607,6 +640,8 @@ class OrderConfig:
             raise ValueError("order 'local_pull_weight' must be finite and nonnegative")
         if not (0.0 <= self.hard_negative_fraction <= 1.0):
             raise ValueError("order 'hard_negative_fraction' must lie in [0, 1]")
+        if self.samples_per_epoch is not None and self.samples_per_epoch < 0:
+            raise ValueError("order 'samples_per_epoch' must be nonnegative")
 
 
 @dataclass
@@ -667,8 +702,12 @@ class WalksConfig:
             raise ValueError("negatives must be nonnegative")
         if self.objective not in ("auto", "hs", "ns"):
             raise ValueError("walks 'objective' must be 'auto', 'hs', or 'ns'")
-        if self.objective == "ns" and self.negatives < 1:
-            raise ValueError("walks with negative sampling ('ns' / node2vec) requires positive walk_negatives")
+        uses_ns = self.objective == "ns" or (
+            self.objective == "auto"
+            and (self.return_p != 1.0 or self.inout_q != 1.0 or self.degree_penalty > 0.0 or self.subsample > 0.0)
+        )
+        if uses_ns and self.negatives < 1:
+            raise ValueError("walks with negative sampling ('ns' / node2vec / biased / degree-penalized) requires positive negatives")
         if not all(math.isfinite(x) and x > 0 and math.isfinite(1.0 / x) for x in (self.return_p, self.inout_q)):
             raise ValueError("return_p and inout_q must be finite and positive with finite reciprocals")
         if not math.isfinite(self.degree_penalty) or not (0.0 <= self.degree_penalty <= 2.0):
@@ -697,14 +736,15 @@ class SVDConfig:
     ppr_steps: int = 8
     mode: str | None = None  # optional legacy alias inside hope: "katz" | "strap_ppr"
 
+    def __post_init__(self) -> None:
+        if self.mode == "katz":
+            self.matrix = "katz"
+        elif self.mode == "strap_ppr":
+            self.matrix = "ppr"
+
     def validate(self) -> None:
-        if self.mode is not None:
-            if self.mode == "katz":
-                self.matrix = "katz"
-            elif self.mode == "strap_ppr":
-                self.matrix = "ppr"
-            else:
-                raise ValueError("hope 'mode' must be 'katz' or 'strap_ppr'")
+        if self.mode is not None and self.mode not in ("katz", "strap_ppr"):
+            raise ValueError("hope 'mode' must be 'katz' or 'strap_ppr'")
         if self.matrix not in ("adjacency", "ic_tc", "katz", "ppr"):
             raise ValueError("svd 'matrix' must be 'adjacency', 'ic_tc', 'katz', or 'ppr'")
         if self.svd_iterations < 0:
@@ -860,7 +900,7 @@ PARENT_METHODS: Dict[str, MethodSpec] = {
         ),
     ),
     "dual_context": MethodSpec(
-        "dual_context", "contrastive", ("euclidean", "hyperbolic", "lorentz", "product"), DualContextConfig,
+        "dual_context", "contrastive", ("euclidean", "hyperbolic", "lorentz", "product", "both"), DualContextConfig,
         {"transitive_samples_per_epoch": "samples_per_epoch", "landmarks": "landmarks"},
         "Decoupled Dual-Context Metric-Hierarchy (Anc2Vec + stress + radial IC/depth + optional EL++/lexical) across all 4 geometries.",
         references=(
@@ -882,7 +922,7 @@ PARENT_METHODS: Dict[str, MethodSpec] = {
         ),
     ),
     "disks": MethodSpec(
-        "disks", "region", ("euclidean", "hyperbolic", "lorentz"), DisksConfig,
+        "disks", "region", ("euclidean", "hyperbolic", "lorentz", "both"), DisksConfig,
         {"transitive_samples_per_epoch": "samples_per_epoch", "landmarks": "landmarks"},
         "Ball / Disk containment (center + radius) in Euclidean (ELEm), Poincaré, or Lorentz space (Suzuki et al. 2019).",
         references=(
@@ -1131,7 +1171,7 @@ def method_references(
         else:
             keys.extend(["desilva2004lmds", "kellerressel2022lhydra", "kellerressel2020hydra"])
     elif parent == "walks":
-        if has_extra_relations or has_lexical:
+        if (has_extra_relations and _param("include_relations", True)) or (has_lexical and _param("include_lexical", True)):
             keys.append("chen2021owl2vec")
         p_val = _param("return_p", 1.0)
         q_val = _param("inout_q", 1.0)
@@ -1234,30 +1274,64 @@ ALL_METHOD_NAMES: Tuple[str, ...] = (
 
 
 def _coerce_value(raw: Any, default_val: Any, field_name: str, field_type: Any) -> Any:
-    if not isinstance(raw, str):
-        return raw
-    txt = raw.strip()
-    if txt.lower() in ("none", "null"):
-        return None
-    if isinstance(default_val, bool):
-        low = txt.lower()
-        if low in ("true", "1", "yes", "on"):
-            return True
-        if low in ("false", "0", "no", "off"):
-            return False
-        raise ValueError(f"Expected boolean for parameter '{field_name}', got {raw!r}")
-    if isinstance(default_val, int) and not isinstance(default_val, bool):
-        return int(txt)
-    if isinstance(default_val, float):
-        return float(txt)
-    if default_val is None:
-        ann = str(field_type)
-        if "int" in ann and "float" not in ann:
+    ann = str(field_type)
+    allow_none = default_val is None or "None" in ann
+    if raw is None:
+        if allow_none:
+            return None
+        raise ValueError(f"Parameter '{field_name}' cannot be None")
+    if isinstance(raw, str):
+        txt = raw.strip()
+        if txt.lower() in ("none", "null"):
+            if allow_none:
+                return None
+            raise ValueError(f"Parameter '{field_name}' cannot be None")
+        if isinstance(default_val, bool):
+            low = txt.lower()
+            if low in ("true", "1", "yes", "on"):
+                return True
+            if low in ("false", "0", "no", "off"):
+                return False
+            raise ValueError(f"Expected boolean for parameter '{field_name}', got {raw!r}")
+        if isinstance(default_val, int):
             return int(txt)
-        if "float" in ann:
+        if isinstance(default_val, float):
             return float(txt)
+        if default_val is None:
+            if "int" in ann and "float" not in ann:
+                return int(txt)
+            if "float" in ann:
+                return float(txt)
+            return txt
         return txt
-    return txt
+    # Non-string values (e.g., decoded from --method_params JSON / dict)
+    if isinstance(default_val, bool):
+        if isinstance(raw, bool):
+            return raw
+        raise ValueError(f"Expected boolean for parameter '{field_name}', got {raw!r}")
+    if isinstance(default_val, int):
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"Expected integer for parameter '{field_name}', got {raw!r}")
+        return raw
+    if isinstance(default_val, float):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"Expected float for parameter '{field_name}', got {raw!r}")
+        return float(raw)
+    if default_val is None:
+        if "int" in ann and "float" not in ann:
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ValueError(f"Expected integer for parameter '{field_name}', got {raw!r}")
+            return raw
+        if "float" in ann:
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise ValueError(f"Expected float for parameter '{field_name}', got {raw!r}")
+            return float(raw)
+        if not isinstance(raw, str):
+            raise ValueError(f"Expected string for parameter '{field_name}', got {raw!r}")
+        return raw
+    if not isinstance(raw, str):
+        raise ValueError(f"Expected string for parameter '{field_name}', got {raw!r}")
+    return raw
 
 
 def _split_param_item(raw_item: str) -> list[str]:

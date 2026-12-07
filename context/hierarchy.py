@@ -73,8 +73,10 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
 
 
 def _table(path):
-    return pl.read_csv(path, separator="\t" if Path(path).suffix.lower() in (".tsv", ".tab") else ",",
-                       infer_schema_length=0)
+    is_tsv = Path(path).suffix.lower() in (".tsv", ".tab")
+    if is_tsv:
+        return pl.read_csv(path, separator="\t", quote_char=None, infer_schema_length=0)
+    return pl.read_csv(path, separator=",", infer_schema_length=0)
 
 
 def _ids(table, columns, id_type):

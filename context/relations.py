@@ -96,6 +96,10 @@ def build_sibling_table(dataset, max_sibs: int = 16, seed: int = 1) -> Tuple[np.
     sib_len = np.zeros(n, dtype=np.int32)
     for u in range(n):
         pars = adj_rev.indices[adj_rev.indptr[u]:adj_rev.indptr[u + 1]]
+        own_ch = adj_dir.indices[adj_dir.indptr[u]:adj_dir.indptr[u + 1]]
+        direct_nbrs = {u}
+        direct_nbrs.update(int(x) for x in pars)
+        direct_nbrs.update(int(x) for x in own_ch)
         sibs: List[int] = []
         for p in pars:
             ch = adj_dir.indices[adj_dir.indptr[p]:adj_dir.indptr[p + 1]]
@@ -103,13 +107,15 @@ def build_sibling_table(dataset, max_sibs: int = 16, seed: int = 1) -> Tuple[np.
                 continue
             if len(ch) <= 32:
                 for c in ch:
-                    if int(c) != u:
-                        sibs.append(int(c))
+                    ci = int(c)
+                    if ci not in direct_nbrs:
+                        sibs.append(ci)
             else:
                 picks = rng.choice(ch, size=min(16, len(ch)), replace=False)
                 for c in picks:
-                    if int(c) != u:
-                        sibs.append(int(c))
+                    ci = int(c)
+                    if ci not in direct_nbrs:
+                        sibs.append(ci)
             if len(sibs) >= max_sibs:
                 break
         if sibs:

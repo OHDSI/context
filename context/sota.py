@@ -114,9 +114,12 @@ def _geom_distance(u: torch.Tensor, v: torch.Tensor, geometry: str, curvature: f
                    distance_scale: float = 1.0, prod_spec=None) -> torch.Tensor:
     g = normalize_geometry(geometry)
     if g == "hyperbolic":
-        return _poincare_distance(u, v, float(curvature))
+        c = float(curvature)
+        if not math.isfinite(c) or c <= 0:
+            raise ValueError("Curvature magnitude must be finite and positive")
+        return _poincare_distance(u, v, c)
     if g == "lorentz":
-        return lorentz_distance(u, v, float(curvature))
+        return lorentz_distance(u, v, curvature)
     if g == "product":
         slices, bgeoms, bcurvs, bweights = prod_spec
         sq = torch.zeros(u.shape[:-1], dtype=u.dtype, device=u.device)
@@ -356,7 +359,7 @@ def transitive_closure_pairs(dataset):
 
     tc_anc, tc_desc = [], []
     for desc in range(n):
-        for anc in anc_sets[desc]:
+        for anc in sorted(anc_sets[desc]):
             tc_anc.append(anc)
             tc_desc.append(desc)
 

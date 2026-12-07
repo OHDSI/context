@@ -105,6 +105,8 @@ def _validate(args):
         )
     if geom == "product":
         resolve_product_geometry(args)
+    elif getattr(args, "geometry_param", None):
+        raise ValueError(f"--geometry_param is only supported with --geometry product (got --geometry {args.geometry!r})")
     if spec.name == "landmark":
         if (cfg.landmarks is not None and cfg.landmarks < 2) or args.embedding_dim < 1:
             raise ValueError("Landmark fitting requires at least two landmarks and a positive embedding dimension")

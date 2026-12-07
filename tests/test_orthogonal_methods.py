@@ -958,3 +958,175 @@ def test_audit3_per_method_config_field_wiring():
         assert not missing, f"Parent {name!r} has unwired config fields: {missing}"
 
 
+def test_audit4_create_embedding_radius_anchor_and_curvature_guards():
+    """Audit #4 regression: has_radius_column preserves positive radius when root-anchored; math APIs validate curvature > 0."""
+    from context.eval import _check_points
+    from context.model import lorentz_distance, lorentz_logmap0, pairwise_distance, poincare_logmap0
+    from context.sota import disk_subsumption_margin
+
+    for geom, curv in (("euclidean", 1.0), ("poincare", 0.05), ("lorentz", 0.05)):
+        m = create_embedding(8, 5, geom, curv, root_concept_index=0, has_radius_column=True)
+        w = m.coordinates().detach()
+        assert torch.count_nonzero(w[0, :-1]) == 0 and float(w[0, -1].item()) > 0
+        _check_points(w.double(), curv if geom != "euclidean" else None, geometry=geom, has_radius_column=True)
+        m.reset_parameters()
+        w2 = m.coordinates().detach()
+        assert torch.count_nonzero(w2[0, :-1]) == 0 and float(w2[0, -1].item()) > 0
+
+    mp = create_embedding(
+        8, 5, "product", None, root_concept_index=0,
+        block_slices=[(0, 2), (2, 4)], block_geoms=["lorentz", "euclidean"],
+        block_curvatures=[0.05, 0.0], block_weights=[1.0, 1.0], has_radius_column=True,
+    )
+    assert torch.count_nonzero(mp.coordinates()[0, :-1]) == 0 and float(mp.coordinates()[0, -1].item()) > 0
+    with pytest.raises(ValueError, match="embedding_dim >= 2"):
+        create_embedding(8, 1, "lorentz", 0.05, has_radius_column=True)
+
+    x = torch.randn(4, 3) * 0.1
+    packed = torch.cat([x, torch.ones(4, 1)], dim=-1)
+    for bad_c in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="Curvature"):
+            lorentz_distance(x, x, curvature=bad_c)
+        with pytest.raises(ValueError, match="Curvature"):
+            lorentz_logmap0(x, curvature=bad_c)
+        with pytest.raises(ValueError, match="Curvature"):
+            poincare_logmap0(x, curvature=bad_c)
+        with pytest.raises(ValueError, match="Curvature"):
+            pairwise_distance(x, x, curvature=bad_c, geometry="lorentz")
+        with pytest.raises(ValueError, match="Curvature"):
+            pairwise_distance(x, x, curvature=bad_c, geometry="poincare")
+        with pytest.raises(ValueError, match="Curvature"):
+            disk_subsumption_margin(packed, packed, curvature=bad_c, geometry="lorentz")
+
+
+def test_audit4_strict_param_coercion_and_product_geometry_validation():
+    """Audit #4 regression: strict _coerce_value types, --geometry_param rejection on non-product, JSON lists & broadcast curvature."""
+    from context.train import _validate
+
+    for bad_param in ("temperature=none", "temperature=null"):
+        with pytest.raises(ValueError, match="cannot be None"):
+            resolve_method_config(Args(training_method="contrastive", geometry="lorentz", param=[bad_param]))
+
+    for bad_json in ('{"max_hop": true}', '{"max_hop": 1.5}', '{"riemannian_grad": 123}', '{"temperature": false}'):
+        with pytest.raises(ValueError):
+            resolve_method_config(Args(training_method="contrastive", geometry="lorentz", method_params=bad_json))
+
+    for g in ("euclidean", "poincare", "lorentz"):
+        with pytest.raises(ValueError, match="--geometry_param is only supported with --geometry product"):
+            _validate(Args(training_method="contrastive", geometry=g, geometry_param=["blocks=lorentz@0.05,euclidean"]))
+
+    slices, geoms, curvs, weights = resolve_product_geometry(Args(
+        training_method="contrastive", geometry="product", embedding_dim=8,
+        method_params='{"block_geometries": ["lorentz", "euclidean"], "block_dims": [4, 4], "block_curvatures": [0.05, 0.0], "block_weights": [1.5, 0.5]}',
+    ))
+    assert slices == [(0, 4), (4, 8)] and geoms == ["lorentz", "euclidean"] and curvs == [0.05, 0.0] and weights == [1.5, 0.5]
+
+    _, geoms_b, curvs_b, _ = resolve_product_geometry(Args(
+        training_method="contrastive", geometry="product", embedding_dim=8,
+        geometry_param=["block_geometries=lorentz,euclidean", "block_curvatures=0.05"],
+    ))
+    assert geoms_b == ["lorentz", "euclidean"] and curvs_b == [0.05, 0.0]
+
+    with pytest.raises(ValueError, match="samples_per_epoch"):
+        resolve_method_config(Args(training_method="order", geometry="euclidean", param=["mode=vendrov", "samples_per_epoch=-1"]))
+    with pytest.raises(ValueError, match="negative sampling"):
+        resolve_method_config(Args(training_method="walks", geometry="euclidean", param=["return_p=2.0", "negatives=0"]))
+
+
+def test_audit4_svd_strap_ppr_citations_and_walks_owl2vec_gating(rich_dag, tmp_path):
+    """Audit #4 regression: hope mode=strap_ppr normalizes matrix in __post_init__ (correct export citations) and walks gates OWL2Vec*."""
+    from context.methods import method_references
+
+    graph_path, _, _ = rich_dag
+    cfg_noval = resolve_method_config(Args(training_method="hope", geometry="euclidean", param=["mode=strap_ppr"]), validate=False)
+    assert cfg_noval.matrix == "ppr"
+    assert "yin2019strap" in {r.key for r in method_references("hope", "euclidean", config=cfg_noval)}
+
+    a_hope = Args(
+        graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+        experiment_id="hope_ppr_ref", training_method="hope", geometry="euclidean",
+        param=["mode=strap_ppr"], embedding_dim=8, eval_interval=0, write_tsv=False, seed=3,
+    )
+    train(a_hope)
+    meta = json.loads((output_folder(a_hope, "euclidean") / "embedding.json").read_text())
+    assert "yin2019strap" in {r["key"] for r in meta["references"]}
+
+    cfg_w = resolve_method_config(Args(training_method="walks", geometry="euclidean", param=["include_relations=false"]))
+    assert "chen2021owl2vec" not in {r.key for r in method_references("walks", "euclidean", config=cfg_w, has_extra_relations=True)}
+
+
+def test_audit4_tsv_quotes_roundtrip_and_sql_omop_text_ids(tmp_path):
+    """Audit #4 regression: .tsv nodes with quotes, verbatim labels.tsv permutation roundtrip, and SQL TEXT concept_id sorting."""
+    import sqlite3
+    from context.controls import permute_embedding
+    from context.graph import Graph
+    from context.taxonomy import sql_omop_taxonomy
+
+    edges_p, nodes_p = tmp_path / "edges.tsv", tmp_path / "nodes.tsv"
+    edges_p.write_text("parent\tchild\nR\tA\nR\tB\nA\tC\nB\tC\n")
+    nodes_p.write_text('id\tlabel\nR\tRoot\nA\tNeedle 3" gauge\nB\t"Quoted" term\nC\tPlain, comma\n')
+    g = Graph.from_edge_table(edges_p, nodes_p)
+    assert g.display_labels["A"] == 'Needle 3" gauge' and g.display_labels["B"] == '"Quoted" term'
+
+    a = Args(
+        edges=str(edges_p), nodes=str(nodes_p), root_node_label="R",
+        output_directory=str(tmp_path), experiment_id="tsv_rt",
+        training_method="svd", geometry="euclidean", param=["matrix=ic_tc"],
+        embedding_dim=4, eval_interval=0, write_tsv=True, seed=1,
+    )
+    train(a)
+    src_dir = output_folder(a, "euclidean")
+    src_lines = (src_dir / "labels.tsv").read_text().splitlines()
+    assert set(src_lines) == {"Root", 'Needle 3" gauge', '"Quoted" term', "Plain, comma"}
+    permute_embedding(src_dir / "embedding.pt", tmp_path / "tsv_perm", seed=2, matching="none", write_tsv=True)
+    assert (tmp_path / "tsv_perm" / "labels.tsv").read_text().splitlines() == src_lines
+
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE concept (concept_id TEXT, concept_name TEXT, vocabulary_id TEXT, standard_concept TEXT, invalid_reason TEXT)")
+    con.execute("CREATE TABLE concept_relationship (concept_id_1 TEXT, concept_id_2 TEXT, relationship_id TEXT, invalid_reason TEXT)")
+    con.executemany("INSERT INTO concept VALUES (?,?,?,?,?)", [
+        ("100", "Root", "SNOMED", "S", None), ("20", "Child A", "SNOMED", "S", None),
+        ("3", "Child B", "SNOMED", "S", None), ("400", "Leaf", "SNOMED", "S", None),
+    ])
+    con.executemany("INSERT INTO concept_relationship VALUES (?,?,?,?)", [
+        ("20", "100", "Is a", None), ("3", "100", "Is a", None), ("400", "20", "Is a", None),
+    ])
+    table, ids, _ = sql_omop_taxonomy(con, vocabulary_id="SNOMED", scope="all")
+    assert set(ids.tolist()) == {3, 20, 100, 400} and len(table) == 3
+
+
+def test_audit4_sibling_table_excludes_triangle_direct_edges():
+    """Audit #4 regression: build_sibling_table never lists direct parents/children as hard negatives in shortcut triangles."""
+    import rustworkx as rx
+    from context.dataset import GraphEdges
+    from context.relations import build_sibling_table
+
+    g = rx.PyDiGraph(multigraph=False)
+    g.add_nodes_from(["R", "A", "B", "C"])
+    # Shortcut triangle: R->A, R->B, A->B, plus R->C (true non-adjacent sibling of A and B)
+    g.add_edges_from_no_data([(0, 1), (0, 2), (1, 2), (0, 3)])
+    ds = GraphEdges(g, directed=False)
+    sib_table, sib_len = build_sibling_table(ds, seed=1)
+    adj = ds.generate_adjacency_sets(False)
+    for u in range(ds.num_nodes):
+        sibs = {int(sib_table[u, k]) for k in range(int(sib_len[u]))}
+        assert sibs.isdisjoint(adj[u]) and u not in sibs
+    assert {int(sib_table[1, k]) for k in range(int(sib_len[1]))} == {3}
+
+
+def test_audit4_geometry_both_dual_context_and_disks(rich_dag, tmp_path):
+    """Audit #4 regression: --geometry both works consistently for dual_context and disks."""
+    graph_path, _, _ = rich_dag
+    for meth, prm in (("dual_context", ["landmarks=8"]), ("disks", ["init_mode=random", "landmarks=8"])):
+        a = Args(
+            graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+            experiment_id=f"both_{meth}", training_method=meth, geometry="both",
+            curvature=0.05, embedding_dim=6, epochs=2, learning_rate=0.02,
+            batch_size=32, negative_samples=4, eval_interval=0, write_tsv=False, seed=7, param=prm,
+        )
+        train(a)
+        assert load_embedding(output_folder(a, "hyperbolic") / "embedding.pt")["metadata"]["geometry"] == "hyperbolic"
+        assert load_embedding(output_folder(a, "euclidean") / "embedding.pt")["metadata"]["geometry"] == "euclidean"
+
+
+

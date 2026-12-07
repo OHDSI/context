@@ -281,8 +281,9 @@ def ic_tc_svd_coordinates(dataset, args, cfg=None):
         for p in parents_of[u]:
             aset.update(anc_sets[p])
         anc_sets[u] = aset
-        rows_l.extend([u] * len(aset))
-        cols_l.extend(aset)
+        ordered_anc = sorted(aset)
+        rows_l.extend([u] * len(ordered_anc))
+        cols_l.extend(ordered_anc)
 
     rows_arr = np.array(rows_l, dtype=np.int32)
     cols_arr = np.array(cols_l, dtype=np.int32)
