@@ -37,6 +37,8 @@ def validate_settings(args):
         raise ValueError("embedding_dim must be positive")
     if parent == "order" and cfg.mode == "vendrov" and (isinstance(args.batch_size, bool) or args.batch_size < 1):
         raise ValueError("order (mode=vendrov) requires a positive batch_size")
+    if parent == "autoencoder" and cfg.decoder == "cosine_infonce" and (isinstance(args.batch_size, bool) or args.batch_size < 1):
+        raise ValueError("autoencoder (decoder=cosine_infonce) requires a positive batch_size")
     if parent == "svd" and cfg.matrix in ("katz", "ppr") and args.embedding_dim < 2:
         raise ValueError("HOPE / STRAP-PPR requires at least two coordinates and a finite, positive katz_beta")
     if parent == "walks":
@@ -385,6 +387,15 @@ def laplacian_coordinates(adjacency, args):
     sub = adjacency[active][:, active]
     count, membership = csgraph.connected_components(sub, directed=False)
     rank = min(args.embedding_dim, len(active) - count)
+    if rank <= 0:
+        return points, {
+            "algorithm": "Laplacian Eigenmaps",
+            "effective_dimensions": 0,
+            "components_with_edges": int(count),
+            "eigenvalues": [],
+            "max_eigen_residual": 0.0,
+            "method_params": asdict(cfg),
+        }
     degrees = degree[active].astype(float)
     inv = sparse.diags(1 / np.sqrt(degrees))
     normalized = (inv @ sub @ inv).tocsr()

@@ -83,6 +83,8 @@ def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
         lin1 = nn.Linear(d, d).to(device)
         opt = torch.optim.Adam([base] + list(lin1.parameters()), lr=cfg.lr)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.epochs), eta_min=cfg.lr * 0.1)
+        if isinstance(args.batch_size, (bool, np.bool_)) or args.batch_size < 1:
+            raise ValueError("autoencoder (decoder=cosine_infonce) requires a positive batch_size")
         bs = min(max(64, args.batch_size), len(e_src))
         n_neg = max(4, cfg.negatives)
 

@@ -229,6 +229,8 @@ def walk_coordinates(dataset, args, stage):
         epoch_done = getattr(model, "context_walk_epoch", None)
         if isinstance(epoch_done, bool) or not isinstance(epoch_done, int) or epoch_done < 0:
             raise ValueError(f"Malformed walk recovery checkpoint: {checkpoint}")
+        if not hasattr(model, "wv") or len(model.wv) == 0 or getattr(model, "corpus_count", 0) <= 0:
+            raise ValueError(f"Uninitialized walk recovery checkpoint: {checkpoint}")
     else:
         model = Word2Vec(
             vector_size=args.embedding_dim, window=cfg.window, min_count=1, sg=1,

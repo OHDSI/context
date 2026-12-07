@@ -4,7 +4,15 @@ import numpy as np
 import torch
 
 from context.methods import normalize_geometry
-from context.model import SUPPORTED_GEOMETRIES, lorentz_logmap0, pairwise_distance, poincare_logmap0
+from context.model import (
+    SUPPORTED_GEOMETRIES,
+    _check_curvature,
+    _is_bool,
+    lorentz_logmap0,
+    pairwise_distance,
+    poincare_logmap0,
+    validate_product_spec,
+)
 from context.retrieval import query_rows, rank_neighbors
 
 
@@ -21,19 +29,19 @@ def _check_points(points, curvature, *, geometry=None, has_radius_column=False):
     else:
         coords = points
     if g == "hyperbolic" and curvature is not None:
-        if isinstance(curvature, bool) or not math.isfinite(curvature) or curvature <= 0:
-            raise ValueError("Curvature magnitude must be finite and positive")
-        if (curvature * coords.square().sum(-1) >= 1).any():
+        c = _check_curvature(curvature)
+        if (c * coords.square().sum(-1) >= 1).any():
             raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif g == "lorentz" and curvature is not None:
-        if isinstance(curvature, bool) or not math.isfinite(curvature) or curvature <= 0:
-            raise ValueError("Curvature magnitude must be finite and positive")
+        _check_curvature(curvature)
 
 
 def hyperbolic_distance(u, v, c=1.0, eps=1e-5, *, geometry="hyperbolic"):
     """Return pairwise hyperbolic distances (Poincaré ball or Lorentz hyperboloid) for curvature -c."""
     del eps
     g = normalize_geometry(geometry)
+    if g not in ("hyperbolic", "lorentz"):
+        raise ValueError(f"hyperbolic_distance supports poincare/hyperbolic or lorentz geometry, got {geometry!r}")
     _check_points(u, c, geometry=g)
     _check_points(v, c, geometry=g)
     return pairwise_distance(u, v, c, geometry=g)
@@ -54,10 +62,15 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
     else:
         meta = metadata or {}
     g = normalize_geometry(geometry or "euclidean")
-    if curvature is not None:
-        c = float(curvature)
-    elif "effective_curvature_magnitude" in meta and meta["effective_curvature_magnitude"] is not None:
-        c = float(meta["effective_curvature_magnitude"])
+    if g not in SUPPORTED_GEOMETRIES:
+        raise ValueError(f"Unsupported embedding geometry {geometry!r}")
+    raw_c = curvature
+    if raw_c is None and "effective_curvature_magnitude" in meta:
+        raw_c = meta["effective_curvature_magnitude"]
+    if g in ("hyperbolic", "lorentz"):
+        c = _check_curvature(1.0 if raw_c is None else raw_c)
+    elif raw_c is not None and _is_bool(raw_c):
+        raise ValueError("Curvature magnitude cannot be bool")
     else:
         c = 1.0
     has_radius = meta.get("representation_format") == "disk_center_plus_radius"
@@ -67,25 +80,27 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
     elif g == "lorentz":
         proj = lorentz_logmap0(centers, curvature=c)
     elif g == "product":
-        slices = meta.get("block_slices") or []
-        geoms = meta.get("block_geoms") or []
-        curvs = meta.get("block_curvatures") or []
-        weights = meta.get("block_weights") or [1.0] * len(slices)
-        if not (slices and len(slices) == len(geoms) == len(curvs) == len(weights)):
+        slices = meta.get("block_slices")
+        geoms = meta.get("block_geoms")
+        curvs = meta.get("block_curvatures")
+        if "block_weights" in meta and meta["block_weights"] is not None:
+            weights = meta["block_weights"]
+        elif isinstance(slices, (list, tuple)):
+            weights = [1.0] * len(slices)
+        else:
+            weights = None
+        if not (slices and geoms and curvs is not None and weights is not None):
             raise ValueError("Product geometry requires block_slices, block_geoms, and block_curvatures in metadata")
+        slices, geoms, curvs, weights = validate_product_spec(slices, geoms, curvs, weights, centers.shape[1])
         parts = []
-        for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
+        for (s, e), bg_n, bc, w_f in zip(slices, geoms, curvs, weights):
             blk = centers[:, s:e]
-            bg_n = normalize_geometry(bg)
             if bg_n == "hyperbolic":
-                part = poincare_logmap0(blk, curvature=float(bc))
+                part = poincare_logmap0(blk, curvature=bc)
             elif bg_n == "lorentz":
-                part = lorentz_logmap0(blk, curvature=float(bc))
+                part = lorentz_logmap0(blk, curvature=bc)
             else:
                 part = blk
-            w_f = float(bw)
-            if not math.isfinite(w_f) or w_f <= 0:
-                raise ValueError("Product block weights must be finite and positive")
             parts.append(part if w_f == 1.0 else part * math.sqrt(w_f))
         proj = torch.cat(parts, dim=-1)
     else:
@@ -98,6 +113,10 @@ def effective_rank(embeddings: torch.Tensor) -> tuple[float, float]:
     if embeddings.ndim != 2 or embeddings.shape[0] < 2 or embeddings.shape[1] == 0:
         return 0.0, 0.0
     x = embeddings.detach().to(dtype=torch.float64, device="cpu")
+    pre = float(x.abs().max().item())
+    if not math.isfinite(pre) or pre == 0.0:
+        return 0.0, 0.0
+    x = x / pre
     x = x - x.mean(dim=0, keepdim=True)
     scale = float(x.abs().max().item())
     if not math.isfinite(scale) or scale == 0.0:
@@ -116,9 +135,17 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
     t = embeddings.detach().cpu()
     if t.dtype in (torch.float16, torch.bfloat16):
         t = t.float()
-    arr = np.round(t.numpy(), decimals=decimals)
-    if len(arr) == 0:
+    raw = t.numpy()
+    if len(raw) == 0:
         return 0.0
+    if decimals > 0 and np.issubdtype(raw.dtype, np.floating):
+        exact_int_thresh = 2.0 ** (52 if raw.dtype == np.float64 else 23)
+        need_round = np.isfinite(raw) & (np.abs(raw) < exact_int_thresh)
+        arr = raw.copy()
+        if need_round.any():
+            arr[need_round] = np.round(raw[need_round], decimals=decimals)
+    else:
+        arr = np.round(raw, decimals=decimals)
     arr[arr == 0] = 0.0
     view = np.ascontiguousarray(arr).view(np.dtype((np.void, arr.dtype.itemsize * arr.shape[1]))).ravel()
     _, counts = np.unique(view, return_counts=True)
@@ -143,7 +170,10 @@ def evaluate_mean_rank_and_map(dataset, embeddings, num_nodes, batch_size=128, d
     g = normalize_geometry(geometry)
     if g not in SUPPORTED_GEOMETRIES:
         raise ValueError(f"Unknown embedding geometry {geometry!r}")
-    if num_nodes != len(embeddings) or num_nodes != dataset.num_nodes or batch_size < 1:
+    if (
+        _is_bool(num_nodes) or _is_bool(batch_size)
+        or num_nodes != len(embeddings) or num_nodes != dataset.num_nodes or batch_size < 1
+    ):
         raise ValueError("Graph and embedding sizes must match and batch size must be positive")
     adjacency = dataset.adjacency(directed)
     curv = curvature if g in ("hyperbolic", "lorentz") else None

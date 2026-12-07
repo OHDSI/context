@@ -32,6 +32,8 @@ def _read_template(template):
     comparison = None
     retrieval = None
     for arm in spec["arms"]:
+        if not isinstance(arm, dict) or "name" not in arm or "settings" not in arm:
+            raise ValueError("Each panel arm must be a dict with 'name' and 'settings'")
         name, settings = arm["name"], arm["settings"]
         if (not isinstance(name, str) or not name or name.startswith(".") or "/" in name or "\\" in name
                 or name.casefold() in used):
@@ -39,7 +41,10 @@ def _read_template(template):
         used.add(name.casefold())
         if not isinstance(settings, dict) or shared.keys() & settings.keys() or managed & (shared.keys() | settings.keys()):
             raise ValueError("Panel inputs, output paths and shared settings cannot be overridden by an arm")
-        args = Args(**shared, **settings)
+        try:
+            args = Args(**shared, **settings)
+        except TypeError as error:
+            raise ValueError(f"Invalid panel arm settings for {name!r}: {error}") from error
         _validate(args)
         graph_settings = (args.graph_id, args.directed, args.root_node_label, args.embedding_dim,
                           args.validation_fraction, args.split_seed, args.split_policy)
@@ -53,7 +58,12 @@ def _read_template(template):
             retrieval = query_settings
         options[name] = args
     permutations = set()
-    for control in spec.get("permutations", []):
+    raw_perms = spec.get("permutations", [])
+    if not isinstance(raw_perms, list):
+        raise ValueError("Panel 'permutations' must be a list")
+    for control in raw_perms:
+        if not isinstance(control, dict) or not all(k in control for k in ("arm", "matching", "seed")):
+            raise ValueError("Each panel permutation must be a dict with 'arm', 'matching', and 'seed'")
         arm, matching, seed = control["arm"], control["matching"], control["seed"]
         if arm not in options or matching not in ("degree", "none") or type(seed) is not int or seed < 0:
             raise ValueError("Invalid permutation source, matching scheme or seed")

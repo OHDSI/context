@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 import numpy as np
+import torch
 
 from context.retrieval import edge_index, query_rows, rank_neighbors
 
@@ -29,7 +30,10 @@ class GraphPartition:
         block_spec = None
         if model.geometry == "product":
             block_spec = (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
-        pts = model.coordinates().detach().cpu().numpy()
+        pts_t = model.coordinates().detach().cpu()
+        if pts_t.dtype == torch.bfloat16:
+            pts_t = pts_t.float()
+        pts = pts_t.numpy()
         if getattr(model, "has_radius_column", False):
             pts = pts[:, :-1]
         return rank_neighbors(
@@ -39,7 +43,11 @@ class GraphPartition:
 
 
 def split_edges(dataset, args):
-    if isinstance(args.validation_fraction, bool) or not (0.0 < float(args.validation_fraction) < 0.5):
+    raw_vf = args.validation_fraction
+    if isinstance(raw_vf, (bool, np.bool_)) or not isinstance(raw_vf, (int, float, np.number)):
+        raise ValueError("validation_fraction must lie strictly between 0 and 0.5")
+    vf = float(raw_vf)
+    if not (0.0 < vf < 0.5):
         raise ValueError("validation_fraction must lie strictly between 0 and 0.5")
     edges = dataset.edges_list.cpu().numpy()
     source, target = edges.T
@@ -51,7 +59,7 @@ def split_edges(dataset, args):
     else:
         keys = np.minimum(keys, reverse)
     groups, group_for_edge = np.unique(keys, return_inverse=True)
-    count = max(1, int(len(groups) * args.validation_fraction))
+    count = max(1, int(len(groups) * vf))
     if len(groups) <= 2 * count:
         raise ValueError("Insufficient independent edges for training, validation and test")
     assignments = np.zeros(len(groups), dtype=np.uint8)

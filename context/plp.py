@@ -13,10 +13,12 @@ from decimal import Decimal, InvalidOperation
 from itertools import batched
 from numbers import Real
 from os import PathLike, fsdecode
+import os
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile, is_zipfile
 
 import duckdb
+import numpy as np
 import polars as pl
 
 
@@ -176,6 +178,8 @@ def _sources(data):
 def extract_plp_concepts(data, analysis_ids=None, root_concept_id=None, *, allow_partial=False):
     """Return sorted mapped concepts from one or more covariate dictionaries."""
     if analysis_ids is not None:
+        if isinstance(analysis_ids, (bool, np.bool_)):
+            raise ValueError(f"Expected an integer analysisId, got {analysis_ids!r}")
         if isinstance(analysis_ids, (Real, Decimal, str, bytes, bytearray)):
             analysis_ids = [analysis_ids]
         analysis_ids = tuple(sorted({_integer_id(i, "analysisId") for i in analysis_ids}))
@@ -210,9 +214,19 @@ def _input_files(source, existing_output):
     if isinstance(source, (str, PathLike)):
         archive = _covariates_path(source)
         yield archive
-        candidates = [archive]
+        candidates = []
+        seen = set()
+        cur = archive
+        for _ in range(64):
+            if cur not in seen:
+                seen.add(cur)
+                candidates.append(cur)
+            if not cur.is_symlink():
+                break
+            target = os.readlink(cur)
+            cur = Path(target) if os.path.isabs(target) else (cur.parent / target)
         resolved = archive.resolve()
-        if resolved != archive:
+        if resolved not in seen:
             candidates.append(resolved)
         for cand in candidates:
             if cand.name.casefold() == "covariates":

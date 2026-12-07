@@ -1,3 +1,4 @@
+from decimal import Decimal
 from pathlib import Path
 import re
 import sys
@@ -207,57 +208,83 @@ def sql_omop_taxonomy(
             sql = f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = ''"
             cur, should_close = _sql_execute(connection, sql, ())
             try:
-                vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None]
+                vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None and str(r[0]).strip() != ""]
             finally:
                 if should_close:
                     cur.close()
         else:
-            vocabularies = []
-            # 1) Try native numeric comparison first (index-friendly; handles INTEGER/BIGINT/REAL/DOUBLE/DECIMAL)
+            vocab_set = set()
+            # Probe one active non-null concept_id to determine whether native numeric `concept_id = ?` is
+            # type-safe (avoids `VARCHAR = INTEGER` errors that abort PostgreSQL transactions).
+            cur_probe, close_probe = _sql_execute(
+                connection,
+                f"SELECT concept_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL LIMIT 1",
+                (),
+            )
             try:
-                cur, should_close = _sql_execute(
-                    connection,
-                    f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = '' AND concept_id = ?",
-                    (root,),
-                )
-                try:
-                    vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None]
-                finally:
-                    if should_close:
-                        cur.close()
-            except Exception:
-                vocabularies = []
-            # 2) Fallback for VARCHAR/TEXT concept_id (incl. leading zeros, padding, or unrelated non-numeric rows)
-            if not vocabularies:
-                root_s = str(root)
+                sample_rows = cur_probe.fetchall()
+            finally:
+                if close_probe:
+                    cur_probe.close()
+            sample = sample_rows[0][0] if sample_rows else None
+            if sample is not None:
+                is_numeric_col = isinstance(sample, (int, float, Decimal)) and not isinstance(sample, bool)
+                if is_numeric_col:
+                    try:
+                        cur, should_close = _sql_execute(
+                            connection,
+                            f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = '' AND concept_id = ?",
+                            (root,),
+                        )
+                        try:
+                            for r in cur.fetchall():
+                                if r[0] is not None and str(r[0]).strip() != "":
+                                    vocab_set.add(r[0])
+                        finally:
+                            if should_close:
+                                cur.close()
+                    except Exception:
+                        pass
+                # Always also run portable ANSI SQL canonicalized text match so VARCHAR/TEXT columns
+                # (leading zeros, +/- signs, tabs/whitespace, '-005'/'-0'/'+0') and mixed SQLite columns
+                # never silently miss ambiguous vocabularies.
+                norm_expr = "TRIM(REPLACE(REPLACE(REPLACE(CAST(concept_id AS VARCHAR), ?, ' '), ?, ' '), ?, ' '))"
+                ws_params = ("\t", "\n", "\r")
                 if root == 0:
-                    sql_fb = (
-                        f"SELECT DISTINCT vocabulary_id FROM {c_tbl} "
-                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL "
-                        f"AND TRIM(CAST(concept_id AS VARCHAR)) != '' "
-                        f"AND LTRIM(TRIM(CAST(concept_id AS VARCHAR)), '0') = ''"
+                    sql_txt = (
+                        f"WITH _ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
+                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL), "
+                        f"_ctx_u AS (SELECT vocabulary_id, "
+                        f"CASE WHEN SUBSTR(s, 1, 1) IN ('+', '-') THEN SUBSTR(s, 2) ELSE s END AS u FROM _ctx_c) "
+                        f"SELECT DISTINCT vocabulary_id FROM _ctx_u WHERE u != '' AND LTRIM(u, '0') = ''"
                     )
-                    fb_params = ()
+                    txt_params = ws_params
                 elif root > 0:
-                    sql_fb = (
-                        f"SELECT DISTINCT vocabulary_id FROM {c_tbl} "
-                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL "
-                        f"AND (TRIM(CAST(concept_id AS VARCHAR)) = ? OR LTRIM(TRIM(CAST(concept_id AS VARCHAR)), '0') = ?)"
+                    sql_txt = (
+                        f"WITH _ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
+                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL), "
+                        f"_ctx_u AS (SELECT vocabulary_id, "
+                        f"CASE WHEN SUBSTR(s, 1, 1) = '+' THEN SUBSTR(s, 2) ELSE s END AS u FROM _ctx_c) "
+                        f"SELECT DISTINCT vocabulary_id FROM _ctx_u WHERE LTRIM(u, '0') = ?"
                     )
-                    fb_params = (root_s, root_s)
+                    txt_params = ws_params + (str(root),)
                 else:
-                    sql_fb = (
-                        f"SELECT DISTINCT vocabulary_id FROM {c_tbl} "
-                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL "
-                        f"AND TRIM(CAST(concept_id AS VARCHAR)) = ?"
+                    sql_txt = (
+                        f"WITH _ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
+                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL) "
+                        f"SELECT DISTINCT vocabulary_id FROM _ctx_c "
+                        f"WHERE SUBSTR(s, 1, 1) = '-' AND LTRIM(SUBSTR(s, 2), '0') = ?"
                     )
-                    fb_params = (root_s,)
-                cur, should_close = _sql_execute(connection, sql_fb, fb_params)
+                    txt_params = ws_params + (str(-root),)
+                cur, should_close = _sql_execute(connection, sql_txt, txt_params)
                 try:
-                    vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None]
+                    for r in cur.fetchall():
+                        if r[0] is not None and str(r[0]).strip() != "":
+                            vocab_set.add(r[0])
                 finally:
                     if should_close:
                         cur.close()
+            vocabularies = list(vocab_set)
         if len(vocabularies) != 1:
             raise ValueError("Specify vocabulary_id to select one OMOP taxonomy")
         vocabulary_id = vocabularies[0]

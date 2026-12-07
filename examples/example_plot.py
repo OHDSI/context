@@ -7,11 +7,11 @@ import polars as pl
 def plot_geometry(data, geometry):
     dimensions = sorted(data["embedding_dim"].unique().to_list())
     negatives = sorted(data["negative_samples"].unique().to_list())
-    finite_loss = (
-        data.filter(pl.col("loss").is_not_null() & pl.col("loss").is_finite())["loss"]
-        if "loss" in data.columns
-        else pl.Series([], dtype=pl.Float64)
-    )
+    if "loss" in data.columns:
+        loss_num = data.select(pl.col("loss").cast(pl.Float64, strict=False)).to_series()
+        finite_loss = loss_num.filter(loss_num.is_not_null() & loss_num.is_finite())
+    else:
+        finite_loss = pl.Series([], dtype=pl.Float64)
     has_loss = finite_loss.len() > 0
     fig, axes = plt.subplots(len(negatives), 2 * len(dimensions), squeeze=False, sharex=True,
                              sharey=True, figsize=(5 * len(dimensions), 3 * len(negatives)))
@@ -32,13 +32,23 @@ def plot_geometry(data, geometry):
                     label = f"Burn-in {group['burn_in_epochs'][0]}"
                     line, = ax.plot(x_vals, group["mean_rank"], marker="o", label=label)
                     if loss_ax is not None:
-                        loss_ax.plot(x_vals, group["loss"], ls="--", color=line.get_color(), label=label + " loss")
+                        loss_ax.plot(x_vals, group["loss"].cast(pl.Float64, strict=False), ls="--", color=line.get_color(), label=label + " loss")
                 ax.set_title(f"{'Directed' if directed else 'Undirected'}, {dim}D, {count} negatives")
                 ax.set_xlabel("Epoch")
                 ax.set_ylabel("Mean rank")
                 if loss_ax is not None:
                     loss_ax.set_ylabel("Loss")
-                    loss_ax.set_ylim(0, max(float(finite_loss.max()), 1e-12))
+                    lo_val = float(finite_loss.min())
+                    hi_val = float(finite_loss.max())
+                    lo = min(0.0, lo_val)
+                    hi = max(hi_val, lo + 1e-12)
+                    if lo < 0.0 and hi <= 0.0:
+                        span = max(abs(lo), 1e-12)
+                        lo -= 0.05 * span
+                        hi = max(0.0, hi_val + 0.05 * span)
+                    elif lo < 0.0:
+                        lo -= 0.05 * (hi - lo)
+                    loss_ax.set_ylim(lo, hi)
                 if subset.height:
                     handles = ax.lines + (loss_ax.lines if loss_ax is not None else [])
                     ax.legend(handles=handles, fontsize="small")

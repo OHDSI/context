@@ -13,6 +13,8 @@ def edge_index(edges, num_nodes):
 
 
 def query_rows(adjacency, limit, seed):
+    if isinstance(limit, (bool, np.bool_)) or isinstance(seed, (bool, np.bool_)):
+        raise ValueError("Query limit and seed must be non-bool integers")
     eligible = np.flatnonzero(np.diff(adjacency.indptr))
     if limit < 0:
         raise ValueError("Query limit must be nonnegative")
@@ -132,7 +134,10 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
         raise ValueError("Expected a finite matrix of coordinates")
     if not len(queries) or queries.min() < 0 or queries.max() >= len(points):
         raise ValueError("Eligible query rows are required")
-    if batch_size < 1 or candidate_block < 1:
+    if (
+        isinstance(batch_size, (bool, np.bool_)) or isinstance(candidate_block, (bool, np.bool_))
+        or batch_size < 1 or candidate_block < 1
+    ):
         raise ValueError("Ranking block sizes must be positive")
     if geometry is None:
         geometry = "hyperbolic" if curvature is not None else "euclidean"
@@ -140,15 +145,19 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
         geometry = normalize_geometry(geometry)
     aux = None
     if geometry == "hyperbolic":
-        if curvature is None or isinstance(curvature, bool) or not np.isfinite(curvature) or curvature <= 0:
+        if curvature is None or isinstance(curvature, (bool, np.bool_)) or not np.isfinite(curvature) or curvature <= 0:
             raise ValueError("Curvature must be finite and positive")
-        aux = 1.0 - curvature * np.einsum("ij,ij->i", points, points)
-        if (aux <= 0).any():
+        with np.errstate(over="ignore", invalid="ignore"):
+            aux = 1.0 - curvature * np.einsum("ij,ij->i", points, points)
+        if not np.isfinite(aux).all() or (aux <= 0).any():
             raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif geometry == "lorentz":
-        if curvature is None or isinstance(curvature, bool) or not np.isfinite(curvature) or curvature <= 0:
+        if curvature is None or isinstance(curvature, (bool, np.bool_)) or not np.isfinite(curvature) or curvature <= 0:
             raise ValueError("Curvature must be finite and positive")
-        aux = np.sqrt((1.0 / float(curvature)) + np.einsum("ij,ij->i", points, points))
+        with np.errstate(over="ignore", invalid="ignore"):
+            aux = np.sqrt((1.0 / float(curvature)) + np.einsum("ij,ij->i", points, points))
+        if not np.isfinite(aux).all():
+            raise ValueError("Lorentz coordinates overflow finite float64 hyperboloid time coordinate")
     elif geometry == "product":
         if block_spec is None or len(block_spec) != 4:
             raise ValueError("Product geometry retrieval requires block_spec=(slices, geoms, curvs, weights)")
@@ -157,24 +166,33 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
             raise ValueError("Product block_spec entries (slices, geoms, curvs, weights) must be non-empty and of equal length")
         for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
             if (
-                isinstance(s, bool) or isinstance(e, bool)
+                isinstance(s, (bool, np.bool_)) or isinstance(e, (bool, np.bool_))
                 or not (isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= points.shape[1])
             ):
                 raise ValueError(f"Product block slice {(s, e)!r} is out of bounds for width {points.shape[1]}")
-            if isinstance(bw, bool) or not np.isfinite(bw) or float(bw) <= 0:
+            if isinstance(bw, (bool, np.bool_)) or not np.isfinite(bw) or float(bw) <= 0:
                 raise ValueError("Product block weights must be finite and positive")
             bg_n = normalize_geometry(bg)
             if bg_n not in ("euclidean", "hyperbolic", "lorentz"):
                 raise ValueError(f"Unsupported product block geometry {bg!r}")
             if bg_n == "hyperbolic":
-                if isinstance(bc, bool) or not np.isfinite(bc) or float(bc) <= 0:
+                if isinstance(bc, (bool, np.bool_)) or not np.isfinite(bc) or float(bc) <= 0:
                     raise ValueError("Poincaré product block curvature must be finite and positive")
                 blk = points[:, s:e]
-                if (1.0 - float(bc) * np.einsum("ij,ij->i", blk, blk) <= 0).any():
+                with np.errstate(over="ignore", invalid="ignore"):
+                    m_blk = 1.0 - float(bc) * np.einsum("ij,ij->i", blk, blk)
+                if not np.isfinite(m_blk).all() or (m_blk <= 0).any():
                     raise ValueError("Poincaré product block coordinates lie outside the open Poincaré ball")
             elif bg_n == "lorentz":
-                if isinstance(bc, bool) or not np.isfinite(bc) or float(bc) <= 0:
+                if isinstance(bc, (bool, np.bool_)) or not np.isfinite(bc) or float(bc) <= 0:
                     raise ValueError("Lorentz product block curvature must be finite and positive")
+                blk = points[:, s:e]
+                with np.errstate(over="ignore", invalid="ignore"):
+                    t_blk = np.sqrt((1.0 / float(bc)) + np.einsum("ij,ij->i", blk, blk))
+                if not np.isfinite(t_blk).all():
+                    raise ValueError("Lorentz product block coordinates overflow finite float64 hyperboloid time coordinate")
+    elif geometry != "euclidean":
+        raise ValueError(f"Unsupported embedding geometry {geometry!r}")
     edge_rank_sum = macro_rank_sum = ap_sum = 0.0
     positives_count = 0
     for first in range(0, len(queries), batch_size):
@@ -189,6 +207,8 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
             l_meta = aux[source:source + 1] if aux is not None else None
             r_meta = aux[relevant] if aux is not None else None
             scores = _block_scores(points[source:source + 1], points[relevant], geometry, curvature, l_meta, r_meta, block_spec)[0]
+            if not np.isfinite(scores).all():
+                raise ValueError("Non-finite retrieval distances")
             thresholds, counts = np.unique(scores, return_counts=True)
             groups.append((thresholds, counts, excluded, np.zeros_like(counts), np.zeros_like(counts)))
         for start in range(0, len(points), candidate_block):
@@ -196,6 +216,8 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
             l_meta = aux[sources] if aux is not None else None
             r_meta = aux[start:stop] if aux is not None else None
             scores = _block_scores(points[sources], points[start:stop], geometry, curvature, l_meta, r_meta, block_spec)
+            if not np.isfinite(scores).all():
+                raise ValueError("Non-finite retrieval distances")
             for row, (thresholds, _, excluded, less, through) in zip(scores, groups):
                 left, right = excluded.searchsorted([start, stop])
                 row[excluded[left:right] - start] = np.inf
@@ -221,7 +243,7 @@ def evaluate(points, geometry, targets, known, queries, curvature=1.0, distance_
     g = normalize_geometry(geometry)
     if (
         g not in ("euclidean", "hyperbolic", "lorentz", "product")
-        or isinstance(distance_scale, bool) or distance_scale is None
+        or isinstance(distance_scale, (bool, np.bool_)) or distance_scale is None
         or not np.isfinite(distance_scale) or distance_scale <= 0
     ):
         raise ValueError("Expected a supported geometry and a positive distance scale")

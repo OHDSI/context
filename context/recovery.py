@@ -96,6 +96,8 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
     try:
         model.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
+        if not isinstance(saved["scheduler"], dict):
+            raise TypeError("scheduler state must be a dict")
         scheduler.load_state_dict(saved["scheduler"])
         if not isinstance(saved["stopper"], dict):
             raise TypeError("stopper state must be a dict")
@@ -104,7 +106,8 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         negatives.bit_generator.state = saved["negatives"]
     except Exception as error:
         raise ValueError(f"Corrupt recovery checkpoint state in {stage / 'progress.pt'}: {error}") from error
-    if not isinstance(saved["state"], dict):
+    required_state = ("burn_completed", "losses", "rates", "records", "kept", "best_validation", "best_epoch", "done")
+    if not isinstance(saved["state"], dict) or any(k not in saved["state"] for k in required_state):
         raise ValueError("Corrupt recovery checkpoint state")
     return saved["state"]
 
@@ -135,7 +138,7 @@ def completed_records(destination, identity):
         raise ValueError(f"Malformed training summary {summary}: expected JSON object")
     if record.get("fit_identity") != identity:
         return None
-    if not isinstance(record.get("output_sha256"), dict) or "evaluation_records" not in record:
+    if not isinstance(record.get("output_sha256"), dict) or not isinstance(record.get("evaluation_records"), list):
         raise ValueError(f"Malformed training summary {summary}: missing output_sha256 or evaluation_records")
     for name, expected in record["output_sha256"].items():
         if not (destination / name).is_file() or file_sha(destination / name) != expected:

@@ -7,6 +7,8 @@ from scipy.sparse.csgraph import breadth_first_order, connected_components
 
 
 def integer_id(value):
+    if getattr(value, "ndim", 0) != 0:
+        raise ValueError(f"Expected a scalar integer concept ID, got {value!r}")
     dtype_name = str(getattr(value, "dtype", ""))
     if isinstance(value, (bool, np.bool_)) or dtype_name in ("bool", "torch.bool"):
         raise ValueError(f"Expected an integer concept ID, got {value!r}")
@@ -41,9 +43,34 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         raise ValueError("The taxonomy contains no eligible nodes")
     if len(valid_ids) > 1 and np.any(valid_ids[:-1] >= valid_ids[1:]):
         valid_ids = np.unique(valid_ids)
-    root_row = int(valid_ids.searchsorted(root)) if root is not None else None
-    if root is not None and (root_row == len(valid_ids) or valid_ids[root_row] != root):
-        raise ValueError(f"Root {root!r} is absent from the taxonomy")
+    if root is not None:
+        if valid_ids.dtype.kind in ("i", "u"):
+            root = integer_id(root)
+            if valid_ids.dtype == np.uint64:
+                valid_cmp_r = valid_ids.astype(object)
+                root_row = int(valid_cmp_r.searchsorted(root))
+                if root_row == len(valid_ids) or valid_cmp_r[root_row] != root:
+                    raise ValueError(f"Root {root!r} is absent from the taxonomy")
+            else:
+                if root < int(np.iinfo(valid_ids.dtype).min) or root > int(np.iinfo(valid_ids.dtype).max):
+                    raise ValueError(f"Root {root!r} is absent from the taxonomy")
+                root_row = int(valid_ids.searchsorted(root))
+                if root_row == len(valid_ids) or valid_ids[root_row] != root:
+                    raise ValueError(f"Root {root!r} is absent from the taxonomy")
+        elif valid_ids.dtype.kind in ("U", "S", "O"):
+            expected_cls = bytes if valid_ids.dtype.kind == "S" else (str if valid_ids.dtype.kind == "U" else type(valid_ids[0]))
+            if not isinstance(root, expected_cls):
+                raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+            valid_cmp_r = valid_ids.astype(object) if valid_ids.dtype.kind != "O" else valid_ids
+            root_row = int(valid_cmp_r.searchsorted(root))
+            if root_row == len(valid_ids) or valid_cmp_r[root_row] != root:
+                raise ValueError(f"Root {root!r} is absent from the taxonomy")
+        else:
+            root_row = int(valid_ids.searchsorted(root))
+            if root_row == len(valid_ids) or valid_ids[root_row] != root:
+                raise ValueError(f"Root {root!r} is absent from the taxonomy")
+    else:
+        root_row = None
     parent_rows = valid_ids.searchsorted(parent_ids).clip(max=len(valid_ids) - 1)
     child_rows = valid_ids.searchsorted(child_ids).clip(max=len(valid_ids) - 1)
     eligible_edge = (valid_ids[parent_rows] == parent_ids) & (valid_ids[child_rows] == child_ids)
@@ -58,10 +85,17 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         outside_root = ineligible = 0
     else:
         if valid_ids.dtype.kind in ("i", "u"):
-            raw_list = list(concept_ids)
-            requested = np.unique(np.fromiter((integer_id(x) for x in raw_list), dtype=valid_ids.dtype, count=len(raw_list)))
-            eligible_ids = np.intersect1d(valid_ids, requested, assume_unique=True)
-            covered = np.intersect1d(below_root, valid_ids.searchsorted(eligible_ids), assume_unique=True)
+            raw_list = [integer_id(x) for x in concept_ids]
+            if valid_ids.dtype == np.uint64:
+                requested = np.unique(np.asarray(raw_list, dtype=object))
+                valid_cmp = valid_ids.astype(object)
+                eligible_ids = np.intersect1d(valid_cmp, requested, assume_unique=True)
+                covered = np.intersect1d(below_root, valid_cmp.searchsorted(eligible_ids), assume_unique=True)
+            else:
+                requested = np.unique(np.asarray(raw_list, dtype=np.int64))
+                valid_i64 = valid_ids.astype(np.int64, copy=False)
+                eligible_ids = np.intersect1d(valid_i64, requested, assume_unique=True)
+                covered = np.intersect1d(below_root, valid_i64.searchsorted(eligible_ids), assume_unique=True)
             requested_count = len(requested)
         elif valid_ids.dtype.kind in ("U", "S", "O"):
             expected_cls = bytes if valid_ids.dtype.kind == "S" else (str if valid_ids.dtype.kind == "U" else None)

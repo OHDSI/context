@@ -1396,10 +1396,14 @@ def parse_param_overrides(method_params: Any = None, param_list: Iterable[str] |
                 merged[str(k).strip().replace("-", "_")] = v
         else:
             raise ValueError("method_params must be a dict or JSON object string")
-    if param_list:
+    if param_list is not None:
         if isinstance(param_list, str):
             param_list = [param_list]
+        elif not isinstance(param_list, (list, tuple)):
+            raise ValueError(f"param must be a string or list of key=value strings, got {type(param_list).__name__}")
         for raw_item in param_list:
+            if not isinstance(raw_item, str):
+                raise ValueError(f"Expected key=value string in --param, got {raw_item!r}")
             for item in _split_param_item(raw_item):
                 if "=" not in item:
                     raise ValueError(f"Expected key=value in --param, got {raw_item!r}")
@@ -1441,8 +1445,11 @@ def resolve_method_config(args: Any, method: str | None = None, *, validate: boo
         if hasattr(args, legacy_attr):
             cur_v = getattr(args, legacy_attr)
             def_v = getattr(default_args, legacy_attr, None)
-            if cur_v is not None and (cur_v != def_v or values.get(cfg_field) is None):
-                values[cfg_field] = cur_v
+            is_bool_cur = isinstance(cur_v, bool) or type(cur_v).__name__ == "bool_"
+            bool_mismatch = is_bool_cur and not isinstance(def_v, bool)
+            if cur_v is not None and (bool_mismatch or cur_v != def_v or values.get(cfg_field) is None):
+                f = valid_fields[cfg_field]
+                values[cfg_field] = _coerce_value(cur_v, getattr(base_cfg, cfg_field), cfg_field, f.type)
 
     # Layer 4: unified `--method_params` and `--param key=value` overrides
     overrides = parse_param_overrides(getattr(args, "method_params", None), getattr(args, "param", None))

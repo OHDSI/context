@@ -1,6 +1,10 @@
+import math
+
 import torch
 from hypll.manifolds.poincare_ball.math.diffgeom import euc_to_tangent, expmap
 from hypll.optim import RiemannianAdam, RiemannianSGD
+
+from context.model import safe_clamp_max, safe_clamp_min
 
 
 class RowWiseSGD(torch.optim.Optimizer):
@@ -49,6 +53,36 @@ class RowWiseSGD(torch.optim.Optimizer):
                     weights.copy_(expmap(weights, -lr * tangent, self.curvature))
 
 
+class _PoincareDiskAdam(torch.optim.Adam):
+    """Conformal-scaled projected Adam for Poincaré disk [center, radius] tables."""
+
+    def __init__(self, model, lr):
+        self._curvature = model.curvature
+        self._root_idx = model.root_concept_index
+        super().__init__(model.parameters(), lr=lr)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        c = float(self._curvature.item())
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is not None and p.ndim == 2 and p.shape[1] >= 2:
+                    centers = p.data[:, :-1]
+                    sq = safe_clamp_max((centers * centers).sum(dim=-1, keepdim=True), (1.0 - 1e-4) / c)
+                    p.grad[:, :-1].mul_(((1.0 - c * sq) ** 2) * 0.25)
+        loss = super().step(closure)
+        max_n = 0.985 / math.sqrt(c)
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.ndim == 2 and p.shape[1] >= 2:
+                    centers = p.data[:, :-1]
+                    nrm = safe_clamp_min(torch.linalg.vector_norm(centers, dim=-1, keepdim=True), 1e-12)
+                    centers.mul_(safe_clamp_max(max_n / nrm, 1.0))
+                    if self._root_idx is not None:
+                        centers[self._root_idx].zero_()
+        return loss
+
+
 def make_optimizer(model, args, rate):
     device = model.coordinates().device.type
     sparse_capable = device in ("cpu", "cuda") and args.optimizer == "sgd" and model.geometry in ("hyperbolic", "euclidean")
@@ -61,7 +95,7 @@ def make_optimizer(model, args, rate):
     if sparse:
         return RowWiseSGD(model, rate)
     if model.geometry == "hyperbolic" and getattr(model, "has_radius_column", False):
-        return RowWiseSGD(model, rate) if args.optimizer == "sgd" else torch.optim.Adam(model.parameters(), lr=rate)
+        return RowWiseSGD(model, rate) if args.optimizer == "sgd" else _PoincareDiskAdam(model, rate)
     if model.geometry == "hyperbolic":
         optimizer = RiemannianAdam if args.optimizer == "adam" else RiemannianSGD
     else:

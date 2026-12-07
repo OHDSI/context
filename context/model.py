@@ -40,16 +40,20 @@ def scoped_torch_seed(seed: int, device: torch.device | str | None = None):
             torch.cuda.set_rng_state(cuda_state, cuda_idx)
 
 
+def _is_bool(value) -> bool:
+    return isinstance(value, bool) or type(value).__name__ == "bool_" or str(getattr(value, "dtype", "")) in ("bool", "torch.bool")
+
+
 def safe_clamp_min(x: torch.Tensor, min_val: float) -> torch.Tensor:
     """MPS-safe lower clamp avoiding PyTorch 2.5 MPSGraph 6-decimal scalar-key cache collisions."""
-    if x.device.type == "mps" and 0.0 < abs(min_val) < 1e-5:
+    if x.device.type == "mps":
         return torch.maximum(x, x.new_tensor(min_val))
     return torch.clamp(x, min=min_val)
 
 
 def safe_clamp_max(x: torch.Tensor, max_val: float) -> torch.Tensor:
     """MPS-safe upper clamp avoiding PyTorch 2.5 MPSGraph 6-decimal scalar-key cache collisions."""
-    if x.device.type == "mps" and 0.0 < abs(max_val) < 1e-5:
+    if x.device.type == "mps":
         return torch.minimum(x, x.new_tensor(max_val))
     return torch.clamp(x, max=max_val)
 
@@ -62,12 +66,67 @@ def safe_clamp(x: torch.Tensor, min_val: float, max_val: float) -> torch.Tensor:
 
 
 def _check_curvature(curvature) -> float:
-    if curvature is None or isinstance(curvature, bool):
+    if curvature is None or _is_bool(curvature) or getattr(curvature, "ndim", 0) != 0:
         raise ValueError("Curvature magnitude must be finite and positive")
-    c = float(curvature)
+    try:
+        c = float(curvature)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Curvature magnitude must be finite and positive") from error
     if not math.isfinite(c) or c <= 0:
         raise ValueError("Curvature magnitude must be finite and positive")
     return c
+
+
+def validate_product_spec(block_slices, block_geoms, block_curvatures, block_weights, coord_width: int):
+    """Validate and normalize product-manifold block_spec=(slices, geoms, curvs, weights)."""
+    if (
+        not isinstance(block_slices, (list, tuple))
+        or not isinstance(block_geoms, (list, tuple))
+        or not isinstance(block_curvatures, (list, tuple))
+        or not isinstance(block_weights, (list, tuple))
+        or not block_slices
+        or not (len(block_slices) == len(block_geoms) == len(block_curvatures) == len(block_weights))
+    ):
+        raise ValueError(
+            "Product manifold requires non-empty equal-length block_slices, block_geoms, block_curvatures, and block_weights"
+        )
+    norm_slices = []
+    norm_geoms = []
+    norm_curvs = []
+    norm_weights = []
+    for sl, bg, bc, bw in zip(block_slices, block_geoms, block_curvatures, block_weights):
+        if not isinstance(sl, (list, tuple)) or len(sl) != 2:
+            raise ValueError(f"Invalid product block slice {sl!r}")
+        s, e = sl
+        if _is_bool(s) or _is_bool(e) or not (isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= coord_width):
+            raise ValueError(f"Product block slice {(s, e)!r} is out of bounds for width {coord_width}")
+        bg_n = normalize_geometry(bg)
+        if bg_n not in ("euclidean", "hyperbolic", "lorentz"):
+            raise ValueError(f"Unsupported product block geometry {bg!r}")
+        if bg_n in ("hyperbolic", "lorentz"):
+            bc_f = _check_curvature(bc)
+        else:
+            if bc is None or _is_bool(bc) or getattr(bc, "ndim", 0) != 0:
+                raise ValueError("Euclidean product block curvature must be 0.0")
+            try:
+                bc_f = float(bc)
+            except (TypeError, ValueError) as error:
+                raise ValueError("Euclidean product block curvature must be 0.0") from error
+            if not math.isfinite(bc_f) or bc_f != 0.0:
+                raise ValueError(f"Euclidean product block curvature must be 0.0, got {bc!r}")
+        if bw is None or _is_bool(bw) or getattr(bw, "ndim", 0) != 0:
+            raise ValueError("Product block weights must be finite and positive")
+        try:
+            bw_f = float(bw)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Product block weights must be finite and positive") from error
+        if not math.isfinite(bw_f) or bw_f <= 0:
+            raise ValueError("Product block weights must be finite and positive")
+        norm_slices.append((s, e))
+        norm_geoms.append(bg_n)
+        norm_curvs.append(bc_f)
+        norm_weights.append(bw_f)
+    return norm_slices, norm_geoms, norm_curvs, norm_weights
 
 
 def _ball_distance(chord, left_margin, right_margin, curvature):
@@ -124,15 +183,28 @@ def lorentz_distance(left: torch.Tensor, right: torch.Tensor, curvature: float =
     b_rad = tr + rv_safe
     u_hat = left / ru_safe.unsqueeze(-1)
     v_hat = right / rv_safe.unsqueeze(-1)
-    delta_polar = ((a_rad - b_rad).square() / (2.0 * a_rad * b_rad)) + (
-        0.5 * c * ru_safe * rv_safe * (u_hat - v_hat).square().sum(dim=-1)
-    )
-    sq_diff = (left - right).square().sum(dim=-1)
-    delta_cart = (0.5 * c * (sq_diff - (tl - tr).square())).clamp(min=0.0)
-    delta_direct = (c * (tl * tr - (left * right).sum(dim=-1)) - 1.0).clamp(min=0.0)
+    rad_term = (a_rad - b_rad) / (torch.sqrt(2.0 * a_rad) * torch.sqrt(b_rad))
+    ang_scale = math.sqrt(0.5 * c) * torch.sqrt(ru_safe) * torch.sqrt(rv_safe)
+    ang_vec = ang_scale.unsqueeze(-1) * (u_hat - v_hat)
+    delta_polar = rad_term.square() + ang_vec.square().sum(dim=-1)
     far_u = u_sq > thresh
     far_v = v_sq > thresh
-    delta = torch.where(far_u & far_v, delta_polar, torch.where(~far_u & ~far_v, delta_cart, delta_direct))
+    use_polar = far_u & far_v
+    both_near = (~far_u) & (~far_v)
+    mixed = (~use_polar) & (~both_near)
+    zero_l = torch.zeros_like(left)
+    zero_r = torch.zeros_like(right)
+    lc = torch.where(both_near.unsqueeze(-1), left, zero_l)
+    rc = torch.where(both_near.unsqueeze(-1), right, zero_r)
+    tlc = torch.sqrt(inv_c + lc.square().sum(dim=-1))
+    trc = torch.sqrt(inv_c + rc.square().sum(dim=-1))
+    delta_cart = safe_clamp_min(0.5 * c * ((lc - rc).square().sum(dim=-1) - (tlc - trc).square()), 0.0)
+    ld = torch.where(mixed.unsqueeze(-1), left, zero_l)
+    rd = torch.where(mixed.unsqueeze(-1), right, zero_r)
+    tld = torch.sqrt(inv_c + ld.square().sum(dim=-1))
+    trd = torch.sqrt(inv_c + rd.square().sum(dim=-1))
+    delta_direct = safe_clamp_min(c * (tld * trd - (ld * rd).sum(dim=-1)) - 1.0, 0.0)
+    delta = torch.where(use_polar, delta_polar, torch.where(both_near, delta_cart, delta_direct))
     out = _acosh_1p(delta) / sqrt_c
     return out.to(orig_dtype) if out.dtype != orig_dtype else out
 
@@ -151,6 +223,32 @@ def _pairwise_sq_l2(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         for start in range(0, a.shape[0], chunk)
     ]
     return torch.cat(parts, dim=0)
+
+
+def _scaled_pairwise_sq_l2(a: torch.Tensor, b: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Compute (scale[..., None] * (a[:, None, :] - b[None, :, :])).square().sum(-1) with bounded peak memory."""
+    b_n = b.shape[0]
+    d = a.shape[1]
+    if a.shape[0] * b_n * d <= 16_000_000:
+        return (scale.unsqueeze(-1) * (a.unsqueeze(1) - b.unsqueeze(0))).square().sum(dim=-1)
+    chunk = max(1, 16_000_000 // max(1, b_n * d))
+    parts = [
+        (scale[start:start + chunk].unsqueeze(-1) * (a[start:start + chunk].unsqueeze(1) - b.unsqueeze(0))).square().sum(dim=-1)
+        for start in range(0, a.shape[0], chunk)
+    ]
+    return torch.cat(parts, dim=0)
+
+
+def _pairwise_l2(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    if torch.is_grad_enabled() and left.device.type == "mps":
+        orig_dtype = torch.result_type(left, right)
+        comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+        l_c = left.to(comp_dtype) if left.dtype != comp_dtype else left
+        r_c = right.to(comp_dtype) if right.dtype != comp_dtype else right
+        eps = 1e-24 if comp_dtype == torch.float64 else 1e-12
+        out = torch.sqrt(safe_clamp_min(_pairwise_sq_l2(l_c, r_c), 0.0) + eps)
+        return out.to(orig_dtype) if out.dtype != orig_dtype else out
+    return torch.cdist(left, right, compute_mode="donot_use_mm_for_euclid_dist")
 
 
 def lorentz_pairwise_distance(left: torch.Tensor, right: torch.Tensor, curvature: float = 1.0) -> torch.Tensor:
@@ -175,15 +273,35 @@ def lorentz_pairwise_distance(left: torch.Tensor, right: torch.Tensor, curvature
     b_rad = tr + rv_safe
     u_hat = left / ru_safe
     v_hat = right / rv_safe.transpose(0, 1)
-    delta_polar = ((a_rad - b_rad).square() / (2.0 * a_rad * b_rad)) + (
-        0.5 * c * ru_safe * rv_safe * _pairwise_sq_l2(u_hat, v_hat)
-    )
-    sq_diff = _pairwise_sq_l2(left, right)
-    delta_cart = (0.5 * c * (sq_diff - (tl - tr).square())).clamp(min=0.0)
-    delta_direct = (c * (tl * tr - (left @ right.T)) - 1.0).clamp(min=0.0)
+    rad_term = (a_rad - b_rad) / (torch.sqrt(2.0 * a_rad) * torch.sqrt(b_rad))
+    if torch.is_grad_enabled():
+        ang_scale = math.sqrt(0.5 * c) * torch.sqrt(ru_safe) * torch.sqrt(rv_safe)
+        delta_polar = rad_term.square() + _scaled_pairwise_sq_l2(u_hat, v_hat, ang_scale)
+    else:
+        delta_polar = rad_term.square() + (0.5 * c * ru_safe * rv_safe * _pairwise_sq_l2(u_hat, v_hat))
     far_u = u_sq > thresh
     far_v = v_sq > thresh
-    delta = torch.where(far_u & far_v, delta_polar, torch.where(~far_u & ~far_v, delta_cart, delta_direct))
+    use_polar = far_u & far_v
+    both_near = (~far_u) & (~far_v)
+    zero_l = torch.zeros_like(left)
+    zero_r = torch.zeros_like(right)
+    near_u = ~far_u
+    near_v_col = ~far_v.transpose(0, 1)
+    lc = torch.where(near_u, left, zero_l)
+    rc = torch.where(near_v_col, right, zero_r)
+    tlc = torch.sqrt(inv_c + lc.square().sum(dim=-1, keepdim=True))
+    trc = torch.sqrt(inv_c + rc.square().sum(dim=-1).unsqueeze(0))
+    delta_cart = safe_clamp_min(0.5 * c * (_pairwise_sq_l2(lc, rc) - (tlc - trc).square()), 0.0)
+    lf = torch.where(far_u, left, zero_l)
+    rf = torch.where(far_v.transpose(0, 1), right, zero_r)
+    tlf = torch.where(far_u, tl, torch.zeros_like(tl))
+    trf = torch.where(far_v, tr, torch.zeros_like(tr))
+    tln = torch.where(near_u, tl, torch.zeros_like(tl))
+    trn = torch.where(near_v_col.transpose(0, 1), tr, torch.zeros_like(tr))
+    dot_mixed = (lf @ rc.T) + (lc @ rf.T)
+    prod_t_mixed = (tlf * trn) + (tln * trf)
+    delta_direct = safe_clamp_min(c * (prod_t_mixed - dot_mixed) - 1.0, 0.0)
+    delta = torch.where(use_polar, delta_polar, torch.where(both_near, delta_cart, delta_direct))
     out = _acosh_1p(delta) / sqrt_c
     return out.to(orig_dtype) if out.dtype != orig_dtype else out
 
@@ -194,12 +312,12 @@ def poincare_to_lorentz(points: torch.Tensor, curvature: float = 1.0, eps: float
     orig_dtype = points.dtype
     if orig_dtype in (torch.float16, torch.bfloat16):
         points = points.float()
-    sq = points.square().sum(dim=-1, keepdim=True).clamp(max=(1.0 - eps) / c)
+    sq = safe_clamp_max(points.square().sum(dim=-1, keepdim=True), (1.0 - eps) / c)
     out = (2.0 * points) / safe_clamp_min(1.0 - c * sq, eps)
     if out.dtype != orig_dtype:
         if orig_dtype == torch.float16:
             fmax = float(torch.finfo(orig_dtype).max)
-            out = out.clamp(min=-fmax, max=fmax)
+            out = safe_clamp(out, -fmax, fmax)
         out = out.to(orig_dtype)
     return out
 
@@ -244,26 +362,28 @@ def pairwise_distance(left, right, curvature=None, *, geometry=None, block_spec=
     """Pairwise geodesic distance matrix supporting Euclidean, Poincaré, Lorentz, and Product manifolds."""
     g = normalize_geometry(geometry) if geometry is not None else ("hyperbolic" if curvature is not None else "euclidean")
     if g == "euclidean":
-        return torch.cdist(left, right, compute_mode="donot_use_mm_for_euclid_dist")
+        return _pairwise_l2(left, right)
     if g == "hyperbolic":
         c = _check_curvature(curvature)
-        chord = torch.cdist(left, right, compute_mode="donot_use_mm_for_euclid_dist")
+        chord = _pairwise_l2(left, right)
         return _ball_distance(chord, _margin(left, c)[:, None],
                               _margin(right, c)[None, :], c)
     if g == "lorentz":
         return lorentz_pairwise_distance(left, right, curvature=_check_curvature(curvature))
     if g == "product":
-        if not block_spec:
-            return torch.cdist(left, right, compute_mode="donot_use_mm_for_euclid_dist")
-        slices, geoms, curvs, weights = block_spec
+        if block_spec is None or not isinstance(block_spec, (list, tuple)) or len(block_spec) != 4:
+            raise ValueError("Product geometry pairwise_distance requires block_spec=(slices, geoms, curvs, weights)")
+        if left.ndim != 2 or right.ndim != 2 or left.shape[1] != right.shape[1]:
+            raise ValueError("Expected 2-D coordinate matrices with matching widths")
+        slices, geoms, curvs, weights = validate_product_spec(*block_spec, left.shape[1])
         sq_total = torch.zeros((left.shape[0], right.shape[0]), dtype=left.dtype, device=left.device)
         for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
             dk = pairwise_distance(left[:, s:e], right[:, s:e], curvature=bc if bg != "euclidean" else None, geometry=bg)
             sq_total = sq_total + float(bw) * (dk * dk)
         if torch.is_grad_enabled():
             eps = 1e-24 if sq_total.dtype == torch.float64 else 1e-14
-            return torch.sqrt(sq_total.clamp(min=0.0) + eps)
-        return torch.sqrt(sq_total.clamp(min=0.0))
+            return torch.sqrt(safe_clamp_min(sq_total, 0.0) + eps)
+        return torch.sqrt(safe_clamp_min(sq_total, 0.0))
     raise ValueError(f"Unknown embedding geometry {g!r}")
 
 
@@ -303,8 +423,8 @@ class _EdgeDistances:
                 sq = sq + float(bw) * (dk * dk)
             if torch.is_grad_enabled():
                 eps = 1e-24 if sq.dtype == torch.float64 else 1e-14
-                return torch.sqrt(sq.clamp(min=0.0) + eps)
-            return torch.sqrt(sq.clamp(min=0.0))
+                return torch.sqrt(safe_clamp_min(sq, 0.0) + eps)
+            return torch.sqrt(safe_clamp_min(sq, 0.0))
         chord = _safe_l2(left, right)
         c = self.curvature
         if c is None:
@@ -418,16 +538,30 @@ class ProductManifoldEmbedding(_EdgeDistances, torch.nn.Embedding):
         self.distance_scale = 1.0
         self.has_radius_column = bool(has_radius_column)
         coord_width = embedding_dim - (1 if self.has_radius_column else 0)
-        self.block_slices = list(block_slices) if block_slices is not None else [(0, coord_width)]
-        self.block_geoms = [normalize_geometry(g) for g in (block_geoms if block_geoms is not None else ["euclidean"] * len(self.block_slices))]
-        self.block_curvatures = [float(x) for x in (block_curvatures if block_curvatures is not None else [0.0] * len(self.block_slices))]
-        self.block_weights = [float(x) for x in (block_weights if block_weights is not None else [1.0] * len(self.block_slices))]
+        if coord_width < 1:
+            raise ValueError("Product manifold requires positive coordinate width")
+        raw_slices = list(block_slices) if block_slices is not None else [(0, coord_width)]
+        raw_geoms = list(block_geoms) if block_geoms is not None else ["euclidean"] * len(raw_slices)
+        raw_curvs = list(block_curvatures) if block_curvatures is not None else [0.0] * len(raw_slices)
+        raw_weights = list(block_weights) if block_weights is not None else [1.0] * len(raw_slices)
+        self.block_slices, self.block_geoms, self.block_curvatures, self.block_weights = validate_product_spec(
+            raw_slices, raw_geoms, raw_curvs, raw_weights, coord_width
+        )
         super().__init__(num_embeddings, embedding_dim)
         self._anchor(root_concept_index)
 
     def reset_parameters(self):
         with torch.no_grad():
             self.weight.uniform_(-0.005, 0.005)
+            for (s, e), bg, bc in zip(self.block_slices, self.block_geoms, self.block_curvatures):
+                if bg == "hyperbolic":
+                    blk = self.weight[:, s:e]
+                    width = max(1, e - s)
+                    scale = min(0.005, 0.005 / math.sqrt(bc * width))
+                    blk.uniform_(-scale, scale)
+                    max_n = 0.985 / math.sqrt(bc)
+                    nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
+                    blk.mul_(safe_clamp_max(max_n / nrm, 1.0))
             if getattr(self, "has_radius_column", False):
                 self.weight[:, -1].fill_(1.0)
             self._anchor(getattr(self, "root_concept_index", None))
@@ -441,9 +575,15 @@ class EuclideanEmbedding(_EdgeDistances, torch.nn.Embedding):
     curvature = None
 
     def __init__(self, num_embeddings, embedding_dim, root_concept_index=None, distance_scale=1.0, *, has_radius_column=False):
-        if isinstance(distance_scale, bool) or distance_scale is None or not math.isfinite(float(distance_scale)) or float(distance_scale) <= 0:
+        if _is_bool(distance_scale) or distance_scale is None or getattr(distance_scale, "ndim", 0) != 0:
             raise ValueError("Euclidean distance scale must be finite and positive")
-        self.distance_scale = float(distance_scale)
+        try:
+            ds_f = float(distance_scale)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Euclidean distance scale must be finite and positive") from error
+        if not math.isfinite(ds_f) or ds_f <= 0:
+            raise ValueError("Euclidean distance scale must be finite and positive")
+        self.distance_scale = ds_f
         self.has_radius_column = bool(has_radius_column)
         super().__init__(num_embeddings, embedding_dim)
         self._anchor(root_concept_index)
@@ -473,8 +613,12 @@ def create_embedding(
     block_weights=None,
     has_radius_column=False,
 ):
-    if num_embeddings < 1 or embedding_dim < 1:
-        raise ValueError("Embedding table dimensions must be positive")
+    if (
+        _is_bool(num_embeddings) or _is_bool(embedding_dim)
+        or not isinstance(num_embeddings, int) or not isinstance(embedding_dim, int)
+        or num_embeddings < 1 or embedding_dim < 1
+    ):
+        raise ValueError("Embedding table dimensions must be positive integers")
     if has_radius_column and embedding_dim < 2:
         raise ValueError("Disk representation requires embedding_dim >= 2 (center + radius)")
     g = normalize_geometry(geometry)

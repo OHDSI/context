@@ -14,7 +14,13 @@ def refit(args, learning_rates, selection_identity):
     settings = replace(_args_with_defaults(args), validation_fraction=0, eval_interval=0, retrieval_direction="observed")
     if normalize_geometry(settings.geometry) == "both":
         raise ValueError("Choose the selected geometry for the full-graph refit")
-    rates = [float(rate) for rate in learning_rates]
+    if learning_rates is None or isinstance(learning_rates, (str, bytes)) or not hasattr(learning_rates, "__iter__"):
+        raise ValueError("learning_rates must be an iterable of positive finite floats")
+    rates = []
+    for rate in learning_rates:
+        if isinstance(rate, bool) or type(rate).__name__ == "bool_" or not isinstance(rate, (int, float)):
+            raise ValueError(f"Expected numeric learning rate, got {rate!r}")
+        rates.append(float(rate))
     spec, _ = resolve_method_spec(settings.training_method)
     cfg = resolve_method_config(settings)
     is_direct_contrastive = spec.name == "contrastive" and cfg.pairs == "direct"
@@ -58,6 +64,8 @@ def refit_selected(selection_folder, args):
                        graph_file=args.graph_file or saved.graph_file, edges=None, nodes=None, device=args.device, resume=args.resume,
                        concept_map=args.concept_map or saved.concept_map, refit_from=None)
     if args.graph_file is None and (not selected.graph_file or not Path(selected.graph_file).is_file()):
+        if not isinstance(saved.output_directory, str) or not isinstance(saved.experiment_id, str):
+            raise ValueError("Malformed selection settings: output_directory and experiment_id must be strings")
         relative = output_folder(saved, saved.geometry).relative_to(Path(saved.output_directory) / saved.experiment_id)
         local_base = selection_folder.parents[len(relative.parts) - 1] if relative.parts else selection_folder
         candidate = local_base / "graph.pkl"

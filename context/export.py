@@ -8,6 +8,7 @@ import re
 import tempfile
 
 from filelock import FileLock
+import numpy as np
 import polars as pl
 import torch
 
@@ -131,21 +132,29 @@ def _atomic_write_text(path, content):
 
 
 def _validate_export(ids, values, info):
+    if not isinstance(info, dict):
+        raise ValueError("Malformed embedding metadata: expected dict")
+    for req_k in ("geometry", "effective_curvature_magnitude", "nodes", "dimensions"):
+        if req_k not in info:
+            raise ValueError(f"Malformed embedding metadata: missing {req_k!r}")
     geom = info["geometry"]
-    if geom not in SUPPORTED_GEOMETRIES or values.ndim != 2 or not values.is_floating_point():
+    if not isinstance(values, torch.Tensor) or geom not in SUPPORTED_GEOMETRIES or values.ndim != 2 or not values.is_floating_point():
         raise ValueError("Invalid embedding geometry or coordinates")
     if isinstance(ids, torch.Tensor):
         if ids.ndim != 1 or ids.dtype != torch.int64 or len(ids.unique()) != len(ids):
             raise ValueError("Expected unique integer concept IDs")
     elif not isinstance(ids, list) or not all(isinstance(label, str) for label in ids) or len(set(ids)) != len(ids):
         raise ValueError("Expected unique string labels")
-    if tuple(values.shape) != (len(ids), info["dimensions"]) or info["nodes"] != len(ids):
+    if (
+        isinstance(info["nodes"], (bool, np.bool_)) or isinstance(info["dimensions"], (bool, np.bool_))
+        or tuple(values.shape) != (len(ids), info["dimensions"]) or info["nodes"] != len(ids)
+    ):
         raise ValueError("Embedding dimensions and concept IDs disagree")
     curvature = info["effective_curvature_magnitude"]
     expects_curvature = geom in ("hyperbolic", "lorentz")
     if (curvature is not None) != expects_curvature:
         raise ValueError("Curvature and embedding geometry disagree")
-    if expects_curvature and (isinstance(curvature, bool) or not isinstance(curvature, (int, float)) or not math.isfinite(curvature) or curvature <= 0):
+    if expects_curvature and (isinstance(curvature, (bool, np.bool_)) or not isinstance(curvature, (int, float, np.number)) or not math.isfinite(float(curvature)) or float(curvature) <= 0):
         raise ValueError("Curvature magnitude must be finite and positive")
     for key in ("root_index", "graph_root_index"):
         row = info.get(key)
@@ -236,23 +245,29 @@ def load_embedding(path, *, geometry=None, curvature=None):
             if req_k not in result:
                 raise ValueError(f"Malformed legacy v1 embedding: missing {req_k!r}")
         ids_v1 = result["concept_ids"]
-        if isinstance(ids_v1, torch.Tensor) and ids_v1.ndim == 0:
-            raise ValueError("Invalid concept_ids tensor")
+        if isinstance(ids_v1, torch.Tensor):
+            if ids_v1.ndim != 1:
+                raise ValueError("Invalid concept_ids tensor")
+        elif not isinstance(ids_v1, list):
+            raise ValueError("Invalid concept_ids in legacy v1 embedding")
         info = {"geometry": result["geometry"], "effective_curvature_magnitude": result["curvature"],
                 "root_index": result.get("root_index"), "graph_root_index": result.get("graph_root_index"),
                 "distance_scale": result.get("distance_scale", 1.0),
                 "dimensions": result["embedding_dim"], "nodes": len(ids_v1),
                 "selected_epoch": result["epoch"]}
         result["metadata"] = info
-    elif info != expected:
+    elif not isinstance(info, dict) or info != expected:
         raise ValueError("Missing or mismatched embedding metadata sidecar")
+    for req_k in ("geometry", "effective_curvature_magnitude", "nodes", "dimensions"):
+        if req_k not in info:
+            raise ValueError(f"Malformed embedding metadata: missing {req_k!r}")
     if req_geom is not None and info["geometry"] != req_geom:
         raise ValueError("Embedding geometry differs from the requested geometry")
     if curvature is not None:
-        if isinstance(curvature, bool) or not math.isfinite(float(curvature)):
+        if isinstance(curvature, (bool, np.bool_)) or not isinstance(curvature, (int, float, np.number)) or not math.isfinite(float(curvature)):
             raise ValueError("Requested curvature must be finite")
         saved_c = info["effective_curvature_magnitude"]
-        if saved_c is None or isinstance(saved_c, bool):
+        if saved_c is None or isinstance(saved_c, (bool, np.bool_)) or not isinstance(saved_c, (int, float, np.number)):
             raise ValueError("Embedding curvature differs from the requested curvature")
         req_f64 = float(curvature)
         req_f32 = torch.tensor(req_f64, dtype=torch.float32).item()
@@ -267,6 +282,13 @@ def load_embedding(path, *, geometry=None, curvature=None):
 
 def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_index=None, provenance=None, write_tsv=True):
     folder = Path(folder)
+    if provenance is not None:
+        if not isinstance(provenance, dict):
+            raise ValueError("provenance must be a dict")
+        if "payload_sha256" in provenance:
+            raise ValueError("provenance cannot override reserved key 'payload_sha256'")
+    concept_ids = list(concept_ids)
+    labels = list(labels)
     values = model.coordinates().detach().cpu().contiguous()
     info = metadata(model)
     root = model.root_concept_index
@@ -321,6 +343,10 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
         manifest["effective_rank"] = round(erank, 3)
         manifest["effective_rank_ratio"] = round(erank_ratio, 4)
         manifest["exact_collision_frac"] = round(collision_rate(values), 5)
+    try:
+        manifest = json.loads(json.dumps(manifest, allow_nan=False))
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Embedding metadata is not JSON-serializable: {error}") from error
     _validate_export(ids, values, manifest)
     output = folder / "embedding.pt"
     payload = {"format_version": 1, **info, "graph_root_index": graph_root_index, "epoch": epoch,

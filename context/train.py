@@ -30,7 +30,7 @@ from context.export import concept_labels, export_embedding, file_sha, load_mode
 from context.graph import Graph
 from context.hierarchy import integer_id
 from context.loss import candidate_loss
-from context.model import create_embedding, safe_clamp_min
+from context.model import create_embedding, safe_clamp_max, safe_clamp_min
 from context.stopper import EarlyStopper
 from context.optim import make_optimizer
 from context.recovery import completed_records, fit_identity, matching_stage, new_stage, publish_file, recover, save_progress
@@ -111,17 +111,32 @@ def _validate(args):
         "epochs", "save_top", "batch_size", "embedding_dim", "negative_samples",
         "eval_interval", "eval_queries", "checkpoint_interval", "threads",
         "learning_rate", "curvature", "euclidean_distance_scale", "validation_fraction",
+        "seed", "query_seed", "split_seed", "burn_in_epochs", "burn_in_lr_divisor",
+        "lr_reduce_patience", "early_stop_patience", "lr_reduce_factor",
     ):
         val = getattr(args, num_field, None)
-        if isinstance(val, bool):
+        if isinstance(val, (bool, np.bool_)):
             raise ValueError(f"{num_field} must be numeric, not bool")
+    for int_field in (
+        "epochs", "save_top", "batch_size", "embedding_dim", "negative_samples",
+        "eval_interval", "eval_queries", "checkpoint_interval",
+        "seed", "query_seed", "split_seed", "burn_in_epochs",
+        "lr_reduce_patience", "early_stop_patience",
+    ):
+        val = getattr(args, int_field, None)
+        if not isinstance(val, (int, np.integer)):
+            raise ValueError(f"{int_field} must be an integer, got {val!r}")
+    if args.threads is not None and not isinstance(args.threads, (int, np.integer)):
+        raise ValueError(f"threads must be a positive integer, got {args.threads!r}")
+    if not isinstance(args.validation_fraction, (int, float, np.number)) or not math.isfinite(float(args.validation_fraction)):
+        raise ValueError(f"validation_fraction must be a finite number in [0, 0.5), got {args.validation_fraction!r}")
     if geom in ("hyperbolic", "lorentz", "both") and (
-        args.curvature is None or not isinstance(args.curvature, (int, float))
+        args.curvature is None or not isinstance(args.curvature, (int, float, np.number))
         or not math.isfinite(args.curvature) or args.curvature <= 0
     ):
         raise ValueError("Curvature magnitude must be finite and positive")
     if geom in ("euclidean", "both") and (
-        args.euclidean_distance_scale is None or not isinstance(args.euclidean_distance_scale, (int, float))
+        args.euclidean_distance_scale is None or not isinstance(args.euclidean_distance_scale, (int, float, np.number))
         or not math.isfinite(args.euclidean_distance_scale)
         or args.euclidean_distance_scale <= 0
     ):
@@ -183,7 +198,12 @@ def _validate(args):
         raise ValueError("Unknown SGD update policy")
     if args.retrieval_direction != "observed" and not args.validation_fraction:
         raise ValueError("Explicit parent/child retrieval requires a held-out edge split")
-    if not args.model_file or args.model_file in (".", "..") or Path(args.model_file).name != args.model_file:
+    if (
+        not isinstance(args.model_file, str) or not args.model_file
+        or args.model_file in (".", "..")
+        or "/" in args.model_file or "\\" in args.model_file
+        or Path(args.model_file).name != args.model_file
+    ):
         raise ValueError("model_file must be a filename")
 
 
@@ -192,14 +212,28 @@ def _validate_sampled(args):
         raise ValueError(f"Unknown optimizer {args.optimizer!r}")
     if min(args.epochs, args.save_top, args.batch_size, args.embedding_dim, args.negative_samples) < 1:
         raise ValueError("epochs, save_top, batch_size, embedding_dim and negative_samples must be positive")
-    if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+    if (
+        not isinstance(args.learning_rate, (int, float, np.number))
+        or isinstance(args.learning_rate, (bool, np.bool_))
+        or not math.isfinite(args.learning_rate) or args.learning_rate <= 0
+    ):
         raise ValueError("learning_rate must be finite and positive")
-    if args.burn_in and (args.burn_in_epochs < 0 or not math.isfinite(args.burn_in_lr_divisor)
-                         or args.burn_in_lr_divisor <= 0):
+    if args.burn_in and (
+        args.burn_in_epochs < 0
+        or not isinstance(args.burn_in_lr_divisor, (int, float, np.number))
+        or isinstance(args.burn_in_lr_divisor, (bool, np.bool_))
+        or not math.isfinite(args.burn_in_lr_divisor)
+        or args.burn_in_lr_divisor <= 0
+    ):
         raise ValueError("Invalid burn-in schedule")
     if args.lr_reduce_patience < 0 or args.early_stop_patience < 1:
         raise ValueError("Invalid evaluation interval or patience")
-    if not 0 < args.lr_reduce_factor < 1:
+    if (
+        not isinstance(args.lr_reduce_factor, (int, float, np.number))
+        or isinstance(args.lr_reduce_factor, (bool, np.bool_))
+        or not math.isfinite(args.lr_reduce_factor)
+        or not 0 < args.lr_reduce_factor < 1
+    ):
         raise ValueError("lr_reduce_factor must lie between zero and one")
 
 
@@ -525,14 +559,14 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                     for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
                         if bg == "hyperbolic":
                             blk = w.data[:, s:e]
-                            sq = (blk * blk).sum(dim=-1, keepdim=True).clamp(max=(1.0 - 1e-4) / bc)
+                            sq = safe_clamp_max((blk * blk).sum(dim=-1, keepdim=True), (1.0 - 1e-4) / bc)
                             g[:, s:e].mul_(((1.0 - bc * sq) ** 2) * 0.25)
             optimizer.step()
             if model.geometry == "lorentz":
                 with torch.no_grad():
                     w = model.coordinates()
                     nrm = safe_clamp_min(torch.linalg.vector_norm(w, dim=-1, keepdim=True), 1e-12)
-                    w.mul_(torch.clamp(40.0 / nrm, max=1.0))
+                    w.mul_(safe_clamp_max(40.0 / nrm, 1.0))
             elif model.geometry == "product":
                 with torch.no_grad():
                     w = model.coordinates()
@@ -541,10 +575,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                         if bg == "hyperbolic":
                             max_n = 0.985 / math.sqrt(bc)
                             nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
-                            blk.mul_(torch.clamp(max_n / nrm, max=1.0))
+                            blk.mul_(safe_clamp_max(max_n / nrm, 1.0))
                         elif bg == "lorentz":
                             nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
-                            blk.mul_(torch.clamp(40.0 / nrm, max=1.0))
+                            blk.mul_(safe_clamp_max(40.0 / nrm, 1.0))
                     if model.root_concept_index is not None:
                         w[model.root_concept_index].zero_()
             total += loss.detach() * len(indices)
