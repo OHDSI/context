@@ -11,7 +11,7 @@ from scipy.sparse import bmat, csr_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
 
 from context.methods import normalize_geometry, resolve_method_config, resolve_product_geometry
-from context.model import create_embedding, lorentz_distance, scoped_torch_seed
+from context.model import create_embedding, lorentz_distance, safe_clamp_min, scoped_torch_seed
 
 
 @dataclass
@@ -148,20 +148,20 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
             w_init[root].zero_()
         if geom == "hyperbolic":
             max_n = 0.985 / math.sqrt(c)
-            nrm = torch.linalg.vector_norm(w_init, dim=-1, keepdim=True).clamp(min=1e-12)
+            nrm = safe_clamp_min(torch.linalg.vector_norm(w_init, dim=-1, keepdim=True), 1e-12)
             w_init = w_init * torch.clamp(max_n / nrm, max=1.0)
         elif geom == "lorentz":
-            nrm = torch.linalg.vector_norm(w_init, dim=-1, keepdim=True).clamp(min=1e-12)
+            nrm = safe_clamp_min(torch.linalg.vector_norm(w_init, dim=-1, keepdim=True), 1e-12)
             w_init = w_init * torch.clamp(40.0 / nrm, max=1.0)
         elif geom == "product":
             for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
                 blk = w_init[:, s:e]
                 if bg == "hyperbolic":
                     max_n = 0.985 / math.sqrt(bc)
-                    nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                    nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
                     blk.mul_(torch.clamp(max_n / nrm, max=1.0))
                 elif bg == "lorentz":
-                    nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                    nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
                     blk.mul_(torch.clamp(40.0 / nrm, max=1.0))
 
     sib_table_t = sib_len_t = None
@@ -175,6 +175,8 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
     opt = torch.optim.Adam([emb, dist_scale], lr=cfg.refine_lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.refine_epochs), eta_min=cfg.refine_lr * 0.1)
+    if isinstance(args.batch_size, bool) or args.batch_size < 1:
+        raise ValueError("batch_size must be a positive integer for landmark Hydra+ refinement")
     n_neg = min(max(4, args.negative_samples), max(4, n - 1))
     bs = min(args.batch_size, len(src_np))
     anchor = model.root_concept_index
@@ -203,7 +205,10 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
                 else:
                     dk = torch.sqrt(torch.sum((ub - vb) ** 2, dim=-1) + 1e-12)
                 sq = sq + float(bw) * (dk * dk)
-            return torch.sqrt(sq.clamp(min=1e-12))
+            if torch.is_grad_enabled():
+                eps = 1e-24 if sq.dtype == torch.float64 else 1e-14
+                return torch.sqrt(sq.clamp(min=0.0) + eps)
+            return torch.sqrt(sq.clamp(min=0.0))
         d_e = torch.sqrt(torch.sum((u_v - v_v) ** 2, dim=-1) + 1e-12)
         sc = float(getattr(model, "distance_scale", 1.0))
         return d_e if sc == 1.0 else d_e * sc
@@ -259,20 +264,20 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
                         emb.data[anchor].zero_()
                     if geom == "hyperbolic":
                         max_n = 0.985 / math.sqrt(c)
-                        nrm = torch.linalg.vector_norm(emb.data, dim=-1, keepdim=True).clamp(min=1e-12)
+                        nrm = safe_clamp_min(torch.linalg.vector_norm(emb.data, dim=-1, keepdim=True), 1e-12)
                         emb.data.mul_(torch.clamp(max_n / nrm, max=1.0))
                     elif geom == "lorentz":
-                        nrm = torch.linalg.vector_norm(emb.data, dim=-1, keepdim=True).clamp(min=1e-12)
+                        nrm = safe_clamp_min(torch.linalg.vector_norm(emb.data, dim=-1, keepdim=True), 1e-12)
                         emb.data.mul_(torch.clamp(40.0 / nrm, max=1.0))
                     elif geom == "product":
                         for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
                             blk = emb.data[:, s:e]
                             if bg == "hyperbolic":
                                 max_n = 0.985 / math.sqrt(bc)
-                                nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                                nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
                                 blk.mul_(torch.clamp(max_n / nrm, max=1.0))
                             elif bg == "lorentz":
-                                nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                                nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
                                 blk.mul_(torch.clamp(40.0 / nrm, max=1.0))
             sched.step()
 

@@ -40,6 +40,9 @@ def _build_alias_table(indptr, indices, degree, gamma):
 
 class WalkCorpus:
     def __init__(self, adjacency, args, cfg=None, *, n_primary=None, lexical_sentences=None, str_tokens=False):
+        if not adjacency.has_sorted_indices:
+            adjacency = adjacency.copy()
+            adjacency.sort_indices()
         self.adjacency = adjacency
         self.degree = np.diff(adjacency.indptr)
         self.n_primary = adjacency.shape[0] if n_primary is None else int(n_primary)
@@ -223,6 +226,9 @@ def walk_coordinates(dataset, args, stage):
             model = Word2Vec.load(str(checkpoint))
         except Exception as error:
             raise ValueError(f"Corrupt walk recovery checkpoint: {checkpoint}") from error
+        epoch_done = getattr(model, "context_walk_epoch", None)
+        if isinstance(epoch_done, bool) or not isinstance(epoch_done, int) or epoch_done < 0:
+            raise ValueError(f"Malformed walk recovery checkpoint: {checkpoint}")
     else:
         model = Word2Vec(
             vector_size=args.embedding_dim, window=cfg.window, min_count=1, sg=1,
@@ -248,14 +254,9 @@ def walk_coordinates(dataset, args, stage):
             except BaseException:
                 temporary.unlink(missing_ok=True)
                 raise
-    if use_str:
-        for i in range(dataset.num_nodes):
-            key = f"N{i}"
-            if key in model.wv:
-                result[i] = model.wv[key]
-    else:
-        keys = np.asarray(model.wv.index_to_key, dtype=np.intp)
-        mask = keys < dataset.num_nodes
-        result[keys[mask]] = model.wv.vectors[mask]
+    for i in range(dataset.num_nodes):
+        key = f"N{i}"
+        if key in model.wv:
+            result[i] = model.wv[key]
     settings["walk_epochs_completed"] = model.context_walk_epoch
     return result, settings

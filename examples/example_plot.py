@@ -7,7 +7,12 @@ import polars as pl
 def plot_geometry(data, geometry):
     dimensions = sorted(data["embedding_dim"].unique().to_list())
     negatives = sorted(data["negative_samples"].unique().to_list())
-    has_loss = "loss" in data.columns and data["loss"].drop_nulls().len() > 0
+    finite_loss = (
+        data.filter(pl.col("loss").is_not_null() & pl.col("loss").is_finite())["loss"]
+        if "loss" in data.columns
+        else pl.Series([], dtype=pl.Float64)
+    )
+    has_loss = finite_loss.len() > 0
     fig, axes = plt.subplots(len(negatives), 2 * len(dimensions), squeeze=False, sharex=True,
                              sharey=True, figsize=(5 * len(dimensions), 3 * len(negatives)))
     for row, count in enumerate(negatives):
@@ -19,16 +24,21 @@ def plot_geometry(data, geometry):
                                      (pl.col("negative_samples") == count))
                 for group in subset.partition_by("experiment_id"):
                     group = group.sort("epoch")
+                    x_vals = (
+                        list(range(group.height))
+                        if group["epoch"].null_count() == group.height
+                        else group["epoch"]
+                    )
                     label = f"Burn-in {group['burn_in_epochs'][0]}"
-                    line, = ax.plot(group["epoch"], group["mean_rank"], marker="o", label=label)
+                    line, = ax.plot(x_vals, group["mean_rank"], marker="o", label=label)
                     if loss_ax is not None:
-                        loss_ax.plot(group["epoch"], group["loss"], ls="--", color=line.get_color(), label=label + " loss")
+                        loss_ax.plot(x_vals, group["loss"], ls="--", color=line.get_color(), label=label + " loss")
                 ax.set_title(f"{'Directed' if directed else 'Undirected'}, {dim}D, {count} negatives")
                 ax.set_xlabel("Epoch")
                 ax.set_ylabel("Mean rank")
                 if loss_ax is not None:
                     loss_ax.set_ylabel("Loss")
-                    loss_ax.set_ylim(0, max(float(data["loss"].max()), 1e-12))
+                    loss_ax.set_ylim(0, max(float(finite_loss.max()), 1e-12))
                 if subset.height:
                     handles = ax.lines + (loss_ax.lines if loss_ax is not None else [])
                     ax.legend(handles=handles, fontsize="small")

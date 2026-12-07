@@ -163,10 +163,16 @@ def autoencoder_coordinates(dataset, args, stage):
             raise ValueError(f"Malformed autoencoder recovery checkpoint: {checkpoint}")
         if stage_identity is not None and saved.get("identity") is not None and saved["identity"] != stage_identity:
             raise ValueError("Recovery checkpoint belongs to another run")
-        model.load_state_dict(saved["model"])
-        optimizer.load_state_dict(saved["optimizer"])
-        rng.bit_generator.state = saved["rng"]
-        completed = saved["epoch"]
+        ep_val = saved["epoch"]
+        if isinstance(ep_val, bool) or not isinstance(ep_val, int) or ep_val < 0:
+            raise ValueError(f"Malformed autoencoder recovery checkpoint: {checkpoint}")
+        try:
+            model.load_state_dict(saved["model"])
+            optimizer.load_state_dict(saved["optimizer"])
+            rng.bit_generator.state = saved["rng"]
+        except Exception as error:
+            raise ValueError(f"Corrupt autoencoder recovery checkpoint: {checkpoint}") from error
+        completed = ep_val
     for epoch in range(completed + 1, cfg.epochs + 1):
         positives, negatives = pairs.draw(rng, cfg.edge_budget, cfg.negatives)
         optimizer.zero_grad(set_to_none=True)

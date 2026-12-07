@@ -21,12 +21,12 @@ def _check_points(points, curvature, *, geometry=None, has_radius_column=False):
     else:
         coords = points
     if g == "hyperbolic" and curvature is not None:
-        if not math.isfinite(curvature) or curvature <= 0:
+        if isinstance(curvature, bool) or not math.isfinite(curvature) or curvature <= 0:
             raise ValueError("Curvature magnitude must be finite and positive")
         if (curvature * coords.square().sum(-1) >= 1).any():
             raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif g == "lorentz" and curvature is not None:
-        if not math.isfinite(curvature) or curvature <= 0:
+        if isinstance(curvature, bool) or not math.isfinite(curvature) or curvature <= 0:
             raise ValueError("Curvature magnitude must be finite and positive")
 
 
@@ -70,18 +70,23 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
         slices = meta.get("block_slices") or []
         geoms = meta.get("block_geoms") or []
         curvs = meta.get("block_curvatures") or []
-        if not (slices and len(slices) == len(geoms) == len(curvs)):
+        weights = meta.get("block_weights") or [1.0] * len(slices)
+        if not (slices and len(slices) == len(geoms) == len(curvs) == len(weights)):
             raise ValueError("Product geometry requires block_slices, block_geoms, and block_curvatures in metadata")
         parts = []
-        for (s, e), bg, bc in zip(slices, geoms, curvs):
+        for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
             blk = centers[:, s:e]
             bg_n = normalize_geometry(bg)
             if bg_n == "hyperbolic":
-                parts.append(poincare_logmap0(blk, curvature=float(bc)))
+                part = poincare_logmap0(blk, curvature=float(bc))
             elif bg_n == "lorentz":
-                parts.append(lorentz_logmap0(blk, curvature=float(bc)))
+                part = lorentz_logmap0(blk, curvature=float(bc))
             else:
-                parts.append(blk)
+                part = blk
+            w_f = float(bw)
+            if not math.isfinite(w_f) or w_f <= 0:
+                raise ValueError("Product block weights must be finite and positive")
+            parts.append(part if w_f == 1.0 else part * math.sqrt(w_f))
         proj = torch.cat(parts, dim=-1)
     else:
         proj = centers
@@ -90,12 +95,16 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
 
 def effective_rank(embeddings: torch.Tensor) -> tuple[float, float]:
     """Return Roy & Vetterli (2007) effective rank and normalized ratio (erank / dim) in [0, 1]."""
+    if embeddings.ndim != 2 or embeddings.shape[0] < 2 or embeddings.shape[1] == 0:
+        return 0.0, 0.0
     x = embeddings.detach().to(dtype=torch.float64, device="cpu")
     x = x - x.mean(dim=0, keepdim=True)
-    gram = (x.T @ x) / max(1, x.shape[0] - 1)
-    sv = torch.sqrt(torch.linalg.eigvalsh(gram).clamp(min=0.0))
+    scale = float(x.abs().max().item())
+    if not math.isfinite(scale) or scale == 0.0:
+        return 0.0, 0.0
+    sv = torch.linalg.svdvals(x / scale)
     total = float(sv.sum().item())
-    if total <= 1e-12:
+    if not math.isfinite(total) or total <= 1e-15:
         return 0.0, 0.0
     p = (sv / total).clamp(min=1e-15)
     erank = math.exp(float(-(p * torch.log(p)).sum().item()))
@@ -104,7 +113,10 @@ def effective_rank(embeddings: torch.Tensor) -> tuple[float, float]:
 
 def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
     """Return fraction of nodes sharing an identical rounded coordinate vector."""
-    arr = np.round(embeddings.detach().to(device="cpu", dtype=torch.float32).numpy(), decimals=decimals)
+    t = embeddings.detach().cpu()
+    if t.dtype in (torch.float16, torch.bfloat16):
+        t = t.float()
+    arr = np.round(t.numpy(), decimals=decimals)
     if len(arr) == 0:
         return 0.0
     arr[arr == 0] = 0.0

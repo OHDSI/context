@@ -30,16 +30,30 @@ def refit(args, learning_rates, selection_identity):
 
 
 def refit_selected(selection_folder, args):
-    from context.methods import normalize_geometry
+    from context.methods import normalize_geometry, resolve_method_config, resolve_method_spec
 
     if normalize_geometry(getattr(args, "geometry", "hyperbolic")) == "both":
         raise ValueError("Choose the selected geometry for the full-graph refit")
     selection_folder = Path(selection_folder).resolve()
     selection_path = selection_folder / "training.json"
-    record = json.loads(selection_path.read_text())
+    try:
+        record = json.loads(selection_path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Could not read selection summary {selection_path}: {error}") from error
+    if not isinstance(record, dict):
+        raise ValueError("Malformed selection training.json: expected a JSON object")
+    required = ("training_scope", "settings", "graph_sha256", "selected_epoch", "learning_rates")
+    missing = [k for k in required if k not in record]
+    if missing:
+        raise ValueError(f"Malformed selection training.json: missing keys {', '.join(missing)}")
     if record["training_scope"] != "held_out_edge_selection":
         raise ValueError("Refit requires a validation-selected run")
-    saved = Args(**record["settings"])
+    if not isinstance(record["settings"], dict):
+        raise ValueError("Malformed selection training.json: settings must be an object")
+    try:
+        saved = Args(**record["settings"])
+    except TypeError as error:
+        raise ValueError(f"Malformed selection settings in {selection_path}: {error}") from error
     selected = replace(saved, output_directory=args.output_directory, experiment_id=args.experiment_id,
                        graph_file=args.graph_file or saved.graph_file, edges=None, nodes=None, device=args.device, resume=args.resume,
                        concept_map=args.concept_map or saved.concept_map, refit_from=None)
@@ -53,6 +67,24 @@ def refit_selected(selection_folder, args):
     if output_folder(selected, saved.geometry).resolve() == selection_folder.resolve():
         raise ValueError("Use a separate experiment for the full-graph refit")
     epoch = record["selected_epoch"]
+    rates = record["learning_rates"]
+    if not isinstance(rates, list):
+        raise ValueError("Malformed selection training.json: learning_rates must be a list")
+    spec, _ = resolve_method_spec(saved.training_method)
+    cfg = resolve_method_config(saved)
+    is_direct_contrastive = spec.name == "contrastive" and cfg.pairs == "direct"
+    if is_direct_contrastive:
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or not (1 <= epoch <= len(rates)):
+            raise ValueError(
+                f"Invalid selected_epoch {epoch!r} for learning_rates trace of length {len(rates)}"
+            )
+        selected_rates = rates[:epoch]
+    else:
+        if epoch is not None:
+            raise ValueError(f"Expected selected_epoch=None for {saved.training_method}, got {epoch!r}")
+        if rates:
+            raise ValueError(f"Expected empty learning_rates for {saved.training_method}, got {len(rates)} entries")
+        selected_rates = []
     identity = {"selection_sha256": file_sha(selection_path), "graph_sha256": record["graph_sha256"],
                 "geometry": saved.geometry, "selected_epoch": epoch}
-    return refit(selected, record["learning_rates"][:epoch], identity)
+    return refit(selected, selected_rates, identity)

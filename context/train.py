@@ -30,7 +30,7 @@ from context.export import concept_labels, export_embedding, file_sha, load_mode
 from context.graph import Graph
 from context.hierarchy import integer_id
 from context.loss import candidate_loss
-from context.model import create_embedding
+from context.model import create_embedding, safe_clamp_min
 from context.stopper import EarlyStopper
 from context.optim import make_optimizer
 from context.recovery import completed_records, fit_identity, matching_stage, new_stage, publish_file, recover, save_progress
@@ -107,12 +107,21 @@ def _validate(args):
         resolve_product_geometry(args)
     elif getattr(args, "geometry_param", None):
         raise ValueError(f"--geometry_param is only supported with --geometry product (got --geometry {args.geometry!r})")
+    for num_field in (
+        "epochs", "save_top", "batch_size", "embedding_dim", "negative_samples",
+        "eval_interval", "eval_queries", "checkpoint_interval", "threads",
+        "learning_rate", "curvature", "euclidean_distance_scale", "validation_fraction",
+    ):
+        val = getattr(args, num_field, None)
+        if isinstance(val, bool):
+            raise ValueError(f"{num_field} must be numeric, not bool")
     if geom in ("hyperbolic", "lorentz", "both") and (
-        isinstance(args.curvature, bool) or not math.isfinite(args.curvature) or args.curvature <= 0
+        args.curvature is None or not isinstance(args.curvature, (int, float))
+        or not math.isfinite(args.curvature) or args.curvature <= 0
     ):
         raise ValueError("Curvature magnitude must be finite and positive")
     if geom in ("euclidean", "both") and (
-        isinstance(args.euclidean_distance_scale, bool)
+        args.euclidean_distance_scale is None or not isinstance(args.euclidean_distance_scale, (int, float))
         or not math.isfinite(args.euclidean_distance_scale)
         or args.euclidean_distance_scale <= 0
     ):
@@ -122,6 +131,8 @@ def _validate(args):
             raise ValueError("Landmark fitting requires at least two landmarks and a positive embedding dimension")
         if cfg.edge_length is not None and (not math.isfinite(cfg.edge_length) or cfg.edge_length <= 0):
             raise ValueError("landmark_edge_length must be finite and positive")
+        if cfg.refine_epochs > 0 and args.batch_size < 1:
+            raise ValueError("Landmark Hydra+ refinement requires a positive batch_size")
         if cfg.refine_epochs == 0 and str(args.device) != "cpu":
             raise ValueError("Landmark shortest paths and spectral fitting run on CPU. Use --device cpu (or set --param refine_epochs>0).")
     elif spec.name == "contrastive" and cfg.pairs == "direct":
@@ -172,7 +183,7 @@ def _validate(args):
         raise ValueError("Unknown SGD update policy")
     if args.retrieval_direction != "observed" and not args.validation_fraction:
         raise ValueError("Explicit parent/child retrieval requires a held-out edge split")
-    if not args.model_file or Path(args.model_file).name != args.model_file:
+    if not args.model_file or args.model_file in (".", "..") or Path(args.model_file).name != args.model_file:
         raise ValueError("model_file must be a filename")
 
 
@@ -520,7 +531,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
             if model.geometry == "lorentz":
                 with torch.no_grad():
                     w = model.coordinates()
-                    nrm = torch.linalg.vector_norm(w, dim=-1, keepdim=True).clamp(min=1e-12)
+                    nrm = safe_clamp_min(torch.linalg.vector_norm(w, dim=-1, keepdim=True), 1e-12)
                     w.mul_(torch.clamp(40.0 / nrm, max=1.0))
             elif model.geometry == "product":
                 with torch.no_grad():
@@ -529,10 +540,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                         blk = w[:, s:e]
                         if bg == "hyperbolic":
                             max_n = 0.985 / math.sqrt(bc)
-                            nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                            nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
                             blk.mul_(torch.clamp(max_n / nrm, max=1.0))
                         elif bg == "lorentz":
-                            nrm = torch.linalg.vector_norm(blk, dim=-1, keepdim=True).clamp(min=1e-12)
+                            nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
                             blk.mul_(torch.clamp(40.0 / nrm, max=1.0))
                     if model.root_concept_index is not None:
                         w[model.root_concept_index].zero_()

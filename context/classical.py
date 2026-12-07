@@ -35,6 +35,8 @@ def validate_settings(args):
         raise ValueError(f"{args.training_method} produces native Euclidean vectors on CPU. Use --geometry euclidean --device cpu.")
     if args.embedding_dim < 1:
         raise ValueError("embedding_dim must be positive")
+    if parent == "order" and cfg.mode == "vendrov" and (isinstance(args.batch_size, bool) or args.batch_size < 1):
+        raise ValueError("order (mode=vendrov) requires a positive batch_size")
     if parent == "svd" and cfg.matrix in ("katz", "ppr") and args.embedding_dim < 2:
         raise ValueError("HOPE / STRAP-PPR requires at least two coordinates and a finite, positive katz_beta")
     if parent == "walks":
@@ -181,6 +183,8 @@ def _vendrov_order_coordinates(dataset, args, cfg):
         opt = torch.optim.Adam([raw], lr=cfg.lr)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.epochs), eta_min=cfg.lr * 0.1)
         cap = 900_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
+        if isinstance(args.batch_size, bool) or args.batch_size < 1:
+            raise ValueError("order (mode=vendrov) requires a positive batch_size")
         bs = min(args.batch_size, max(1, min(len(anc_all), cap) if cap > 0 else len(anc_all)))
 
         for _ in range(cfg.epochs):
@@ -405,7 +409,7 @@ def laplacian_coordinates(adjacency, args):
     signs = np.sign(vectors[np.argmax(np.abs(vectors), axis=0), np.arange(rank)])
     points[active, :rank] = vectors * signs / np.sqrt(degrees[:, None])
     return points, {"algorithm": "Laplacian Eigenmaps", "effective_dimensions": rank, "components_with_edges": int(count),
-                    "eigenvalues": (1 - values).tolist(), "max_eigen_residual": float(residual.max()),
+                    "eigenvalues": (1 - values).tolist(), "max_eigen_residual": float(residual.max()) if residual.size else 0.0,
                     "method_params": asdict(cfg)}
 
 

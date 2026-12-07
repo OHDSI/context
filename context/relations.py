@@ -97,13 +97,13 @@ def build_sibling_table(
     transitive-closure positives are never injected as false hard negatives.
     """
     n = dataset.num_nodes
+    if n == 0 or max_sibs <= 0:
+        return np.full((n, max(0, max_sibs)), -1, dtype=np.int32), np.zeros(n, dtype=np.int32)
     adj_dir = dataset.adjacency(True)
     adj_rev = adj_dir.T.tocsr()
     rng = np.random.default_rng(seed)
     sib_table = np.full((n, max_sibs), -1, dtype=np.int32)
     sib_len = np.zeros(n, dtype=np.int32)
-    if n == 0 or max_sibs <= 0:
-        return sib_table, sib_len
 
     anc_sets: Optional[List[set]] = None
     if blocked_sorted is None and n <= 250_000:
@@ -142,6 +142,7 @@ def build_sibling_table(
                 direct_nbrs.update((blocked_sorted[lo:hi] - u * n).tolist())
         u_anc = anc_sets[u] if anc_sets is not None else None
         sibs: List[int] = []
+        seen_sibs: set = set()
         for p in pars:
             ch = adj_dir.indices[adj_dir.indptr[p]:adj_dir.indptr[p + 1]]
             if len(ch) <= 1:
@@ -149,17 +150,19 @@ def build_sibling_table(
             cand_iter = ch if len(ch) <= 32 else rng.choice(ch, size=min(16, len(ch)), replace=False)
             for c in cand_iter:
                 ci = int(c)
-                if ci in direct_nbrs:
+                if ci in direct_nbrs or ci in seen_sibs:
                     continue
                 if u_anc is not None and (ci in u_anc or u in anc_sets[ci]):  # type: ignore[index]
                     continue
+                seen_sibs.add(ci)
                 sibs.append(ci)
+                if len(sibs) >= max_sibs:
+                    break
             if len(sibs) >= max_sibs:
                 break
         if sibs:
-            uniq = list(dict.fromkeys(sibs))[:max_sibs]
-            sib_table[u, : len(uniq)] = uniq
-            sib_len[u] = len(uniq)
+            sib_table[u, : len(sibs)] = sibs
+            sib_len[u] = len(sibs)
     return sib_table, sib_len
 
 

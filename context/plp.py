@@ -176,7 +176,7 @@ def _sources(data):
 def extract_plp_concepts(data, analysis_ids=None, root_concept_id=None, *, allow_partial=False):
     """Return sorted mapped concepts from one or more covariate dictionaries."""
     if analysis_ids is not None:
-        if isinstance(analysis_ids, (Real, Decimal, str)):
+        if isinstance(analysis_ids, (Real, Decimal, str, bytes, bytearray)):
             analysis_ids = [analysis_ids]
         analysis_ids = tuple(sorted({_integer_id(i, "analysisId") for i in analysis_ids}))
     if root_concept_id is not None:
@@ -210,9 +210,14 @@ def _input_files(source, existing_output):
     if isinstance(source, (str, PathLike)):
         archive = _covariates_path(source)
         yield archive
-        if archive.name.casefold() == "covariates":
-            for component in ("cohorts", "outcomes", "timeRef", "metaData", "simulationSettings", "simulationTruth"):
-                yield archive.parent / (component + ".rds")
+        candidates = [archive]
+        resolved = archive.resolve()
+        if resolved != archive:
+            candidates.append(resolved)
+        for cand in candidates:
+            if cand.name.casefold() == "covariates":
+                for component in ("cohorts", "outcomes", "timeRef", "metaData", "simulationSettings", "simulationTruth"):
+                    yield cand.parent / (component + ".rds")
     elif existing_output and isinstance(source, (sqlite3.Connection, duckdb.DuckDBPyConnection)):
         with _cursor(source) as cursor:
             databases = cursor.execute("PRAGMA database_list").fetchall()

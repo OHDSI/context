@@ -88,16 +88,24 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         saved = torch.load(stage / "progress.pt", map_location="cpu", weights_only=True)
     except Exception as error:
         raise ValueError(f"Corrupt recovery checkpoint {stage / 'progress.pt'}: {error}") from error
-    if not isinstance(saved, dict) or "identity" not in saved:
+    required = ("identity", "model", "optimizer", "scheduler", "stopper", "order", "negatives", "state")
+    if not isinstance(saved, dict) or any(k not in saved for k in required):
         raise ValueError("Corrupt recovery checkpoint payload")
     if saved["identity"] != (stage / "identity").read_text():
         raise ValueError("Recovery checkpoint belongs to another run")
-    model.load_state_dict(saved["model"])
-    optimizer.load_state_dict(saved["optimizer"])
-    scheduler.load_state_dict(saved["scheduler"])
-    vars(stopper).update(saved["stopper"])
-    order.set_state(saved["order"])
-    negatives.bit_generator.state = saved["negatives"]
+    try:
+        model.load_state_dict(saved["model"])
+        optimizer.load_state_dict(saved["optimizer"])
+        scheduler.load_state_dict(saved["scheduler"])
+        if not isinstance(saved["stopper"], dict):
+            raise TypeError("stopper state must be a dict")
+        vars(stopper).update(saved["stopper"])
+        order.set_state(saved["order"])
+        negatives.bit_generator.state = saved["negatives"]
+    except Exception as error:
+        raise ValueError(f"Corrupt recovery checkpoint state in {stage / 'progress.pt'}: {error}") from error
+    if not isinstance(saved["state"], dict):
+        raise ValueError("Corrupt recovery checkpoint state")
     return saved["state"]
 
 
@@ -119,9 +127,16 @@ def completed_records(destination, identity):
     summary = destination / "training.json"
     if not summary.is_file():
         return None
-    record = json.loads(summary.read_text())
+    try:
+        record = json.loads(summary.read_text())
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Corrupt training summary {summary}: {error}") from error
+    if not isinstance(record, dict):
+        raise ValueError(f"Malformed training summary {summary}: expected JSON object")
     if record.get("fit_identity") != identity:
         return None
+    if not isinstance(record.get("output_sha256"), dict) or "evaluation_records" not in record:
+        raise ValueError(f"Malformed training summary {summary}: missing output_sha256 or evaluation_records")
     for name, expected in record["output_sha256"].items():
         if not (destination / name).is_file() or file_sha(destination / name) != expected:
             raise ValueError(f"Completed artifact has changed: {name}")

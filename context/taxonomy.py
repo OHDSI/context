@@ -32,7 +32,9 @@ def omop_taxonomy(concept_file, relationship_file, concept_ids, root, scope, voc
     if root is not None:
         root = integer_id(root)
     if not vocabulary_id:
-        candidates = concepts if root is None else concepts.filter(pl.col("concept_id").str.strip_chars() == str(root))
+        candidates = concepts if root is None else concepts.filter(
+            pl.col("concept_id").str.strip_chars().cast(pl.Int64, strict=False) == root
+        )
         try:
             vocabularies = candidates.select("vocabulary_id").drop_nulls().unique().collect()["vocabulary_id"].to_list()
         except pl.exceptions.PolarsError as error:
@@ -142,7 +144,11 @@ def _sql_execute(connection, sql_qmark, params=()):
         sql = sql_qmark
     if hasattr(connection, "cursor"):
         cur = connection.cursor()
-        cur.execute(sql, params)
+        try:
+            cur.execute(sql, params)
+        except BaseException:
+            cur.close()
+            raise
         return cur, True
     return connection.execute(sql, params), False
 
@@ -199,16 +205,59 @@ def sql_omop_taxonomy(
     if not vocabulary_id:
         if root is None:
             sql = f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = ''"
-            params = ()
+            cur, should_close = _sql_execute(connection, sql, ())
+            try:
+                vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None]
+            finally:
+                if should_close:
+                    cur.close()
         else:
-            sql = f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = '' AND CAST(concept_id AS VARCHAR) = ?"
-            params = (str(root),)
-        cur, should_close = _sql_execute(connection, sql, params)
-        try:
-            vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None]
-        finally:
-            if should_close:
-                cur.close()
+            vocabularies = []
+            # 1) Try native numeric comparison first (index-friendly; handles INTEGER/BIGINT/REAL/DOUBLE/DECIMAL)
+            try:
+                cur, should_close = _sql_execute(
+                    connection,
+                    f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = '' AND concept_id = ?",
+                    (root,),
+                )
+                try:
+                    vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None]
+                finally:
+                    if should_close:
+                        cur.close()
+            except Exception:
+                vocabularies = []
+            # 2) Fallback for VARCHAR/TEXT concept_id (incl. leading zeros, padding, or unrelated non-numeric rows)
+            if not vocabularies:
+                root_s = str(root)
+                if root == 0:
+                    sql_fb = (
+                        f"SELECT DISTINCT vocabulary_id FROM {c_tbl} "
+                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL "
+                        f"AND TRIM(CAST(concept_id AS VARCHAR)) != '' "
+                        f"AND LTRIM(TRIM(CAST(concept_id AS VARCHAR)), '0') = ''"
+                    )
+                    fb_params = ()
+                elif root > 0:
+                    sql_fb = (
+                        f"SELECT DISTINCT vocabulary_id FROM {c_tbl} "
+                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL "
+                        f"AND (TRIM(CAST(concept_id AS VARCHAR)) = ? OR LTRIM(TRIM(CAST(concept_id AS VARCHAR)), '0') = ?)"
+                    )
+                    fb_params = (root_s, root_s)
+                else:
+                    sql_fb = (
+                        f"SELECT DISTINCT vocabulary_id FROM {c_tbl} "
+                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL "
+                        f"AND TRIM(CAST(concept_id AS VARCHAR)) = ?"
+                    )
+                    fb_params = (root_s,)
+                cur, should_close = _sql_execute(connection, sql_fb, fb_params)
+                try:
+                    vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None]
+                finally:
+                    if should_close:
+                        cur.close()
         if len(vocabularies) != 1:
             raise ValueError("Specify vocabulary_id to select one OMOP taxonomy")
         vocabulary_id = vocabularies[0]

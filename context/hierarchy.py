@@ -7,11 +7,17 @@ from scipy.sparse.csgraph import breadth_first_order, connected_components
 
 
 def integer_id(value):
-    if isinstance(value, bool):
+    dtype_name = str(getattr(value, "dtype", ""))
+    if isinstance(value, (bool, np.bool_)) or dtype_name in ("bool", "torch.bool"):
         raise ValueError(f"Expected an integer concept ID, got {value!r}")
-    number = int(value)
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"Expected an integer concept ID, got {value!r}") from error
     if not isinstance(value, str) and number != value:
         raise ValueError(f"Expected an integer concept ID, got {value!r}")
+    if not (-(1 << 63) <= number <= (1 << 63) - 1):
+        raise ValueError(f"Concept ID outside signed 64-bit integer range: {value!r}")
     return number
 
 
@@ -30,9 +36,12 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         raise ValueError("The seeds scope requires a seed table. Subtree and all take no seeds.")
     if scope == "subtree" and root is None:
         raise ValueError("A root is required to extract a subtree")
-    root_row = int(valid_ids.searchsorted(root)) if root is not None else None
+    valid_ids = np.asarray(valid_ids)
     if not len(valid_ids):
         raise ValueError("The taxonomy contains no eligible nodes")
+    if len(valid_ids) > 1 and np.any(valid_ids[:-1] >= valid_ids[1:]):
+        valid_ids = np.unique(valid_ids)
+    root_row = int(valid_ids.searchsorted(root)) if root is not None else None
     if root is not None and (root_row == len(valid_ids) or valid_ids[root_row] != root):
         raise ValueError(f"Root {root!r} is absent from the taxonomy")
     parent_rows = valid_ids.searchsorted(parent_ids).clip(max=len(valid_ids) - 1)
@@ -48,20 +57,36 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         requested_count = len(covered)
         outside_root = ineligible = 0
     else:
-        if valid_ids.dtype.kind in ("U", "S"):
-            requested = np.unique(np.asarray(concept_ids, dtype=object))
-            valid_cmp = valid_ids.astype(object)
-            eligible_ids = np.intersect1d(valid_cmp, requested, assume_unique=True)
+        if valid_ids.dtype.kind in ("i", "u"):
+            raw_list = list(concept_ids)
+            requested = np.unique(np.fromiter((integer_id(x) for x in raw_list), dtype=valid_ids.dtype, count=len(raw_list)))
+            eligible_ids = np.intersect1d(valid_ids, requested, assume_unique=True)
+            covered = np.intersect1d(below_root, valid_ids.searchsorted(eligible_ids), assume_unique=True)
+            requested_count = len(requested)
+        elif valid_ids.dtype.kind in ("U", "S", "O"):
+            expected_cls = bytes if valid_ids.dtype.kind == "S" else (str if valid_ids.dtype.kind == "U" else None)
+            dedup_raw = list(dict.fromkeys(concept_ids))
+            requested_count = len(dedup_raw)
+            if expected_cls is not None:
+                same_type = [x for x in dedup_raw if isinstance(x, expected_cls)]
+                requested_arr = np.unique(np.asarray(same_type, dtype=object))
+            else:
+                # Object array (e.g. from Polars): filter to elements matching valid_ids element type
+                elem_cls = type(valid_ids[0])
+                same_type = [x for x in dedup_raw if isinstance(x, elem_cls)]
+                requested_arr = np.unique(np.asarray(same_type, dtype=object))
+            valid_cmp = valid_ids.astype(object) if valid_ids.dtype.kind != "O" else valid_ids
+            eligible_ids = np.intersect1d(valid_cmp, requested_arr, assume_unique=True)
             covered = np.intersect1d(below_root, valid_cmp.searchsorted(eligible_ids), assume_unique=True)
         else:
             requested = np.unique(np.asarray(concept_ids, dtype=valid_ids.dtype))
             eligible_ids = np.intersect1d(valid_ids, requested, assume_unique=True)
             covered = np.intersect1d(below_root, valid_ids.searchsorted(eligible_ids), assume_unique=True)
+            requested_count = len(requested)
         if not len(covered):
             raise ValueError("None of the requested concepts is in the specified rooted taxonomy")
         retained = below_root if len(covered) == len(below_root) else np.intersect1d(
             below_root, _ancestor_rows(adjacency, covered), assume_unique=True)
-        requested_count = len(requested)
         outside_root = len(eligible_ids) - len(covered)
         ineligible = requested_count - len(eligible_ids)
     subtree = adjacency if len(retained) == len(valid_ids) else adjacency[retained][:, retained]

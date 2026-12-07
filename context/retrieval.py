@@ -43,6 +43,48 @@ def _score_counts(scores, thresholds):
 from context.methods import normalize_geometry
 
 
+def _lorentz_delta_np(left, right, c, tl=None, tr=None):
+    """3-regime cancellation-free float64 delta = -c * <x, y>_L - 1 >= 0."""
+    inv_c = 1.0 / c
+    u_sq = np.einsum("ij,ij->i", left, left)
+    v_sq = np.einsum("ij,ij->i", right, right)
+    if tl is None:
+        tl = np.sqrt(inv_c + u_sq)
+    if tr is None:
+        tr = np.sqrt(inv_c + v_sq)
+    thresh = 1e-2 * inv_c
+    far_u = u_sq > thresh
+    far_v = v_sq > thresh
+    if np.any(far_u) and np.any(far_v):
+        ru = np.sqrt(np.maximum(u_sq, thresh))
+        rv = np.sqrt(np.maximum(v_sq, thresh))
+        a_rad = tl + ru
+        b_rad = tr + rv
+        u_hat = left / ru[:, None]
+        v_hat = right / rv[:, None]
+        delta_polar = (
+            np.square(a_rad[:, None] - b_rad[None, :]) / (2.0 * a_rad[:, None] * b_rad[None, :])
+            + 0.5 * c * (ru[:, None] * rv[None, :]) * cdist(u_hat, v_hat, metric="sqeuclidean")
+        )
+        if np.all(far_u) and np.all(far_v):
+            return delta_polar
+    else:
+        delta_polar = None
+    delta_cart = np.maximum(
+        0.5 * c * (cdist(left, right, metric="sqeuclidean") - np.square(tl[:, None] - tr[None, :])),
+        0.0,
+    )
+    if delta_polar is None and not np.any(far_u) and not np.any(far_v):
+        return delta_cart
+    delta_direct = np.maximum(c * (tl[:, None] * tr[None, :] - np.einsum("ik,jk->ij", left, right)) - 1.0, 0.0)
+    both_far = far_u[:, None] & far_v[None, :]
+    both_near = (~far_u[:, None]) & (~far_v[None, :])
+    out = np.where(both_near, delta_cart, delta_direct)
+    if delta_polar is not None:
+        out = np.where(both_far, delta_polar, out)
+    return out
+
+
 def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block_spec=None):
     if geometry == "euclidean":
         return cdist(left, right, metric="sqeuclidean")
@@ -50,12 +92,7 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
         scores = cdist(left, right, metric="sqeuclidean")
         return scores / right_meta[None, :]
     if geometry == "lorentz":
-        # Exact cancellation-free identity: 2*(-<x, y>_L - 1/c) = ||x - y||^2 - (t_x - t_y)^2 >= 0.
-        # Using cdist ensures bit-exact equality between 1-row thresholds and B-row candidate blocks.
-        return np.maximum(
-            cdist(left, right, metric="sqeuclidean") - np.square(left_meta[:, None] - right_meta[None, :]),
-            0.0,
-        )
+        return _lorentz_delta_np(left, right, float(curvature), left_meta, right_meta)
     if geometry == "product":
         slices, geoms, curvs, weights = block_spec
         sq_tot = np.zeros((len(left), len(right)), dtype=np.float64)
@@ -75,13 +112,12 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
             else:  # lorentz
                 c = float(bc)
                 sc = np.sqrt(c)
-                tl = np.sqrt(1.0 / c + np.einsum("ij,ij->i", lb, lb))
-                tr = np.sqrt(1.0 / c + np.einsum("ij,ij->i", rb, rb))
-                delta = np.maximum(
-                    0.5 * c * (cdist(lb, rb, metric="sqeuclidean") - np.square(tl[:, None] - tr[None, :])),
-                    0.0,
-                )
-                dk = np.log1p(delta + np.sqrt(np.maximum(delta * (delta + 2.0), 0.0))) / sc
+                delta = _lorentz_delta_np(lb, rb, c)
+                big = delta > 1e14
+                d_s = np.where(big, 0.0, delta)
+                d_b = np.where(big, delta, 1.0)
+                ac = np.where(big, np.log(d_b) + np.log(2.0) + np.log1p(1.0 / d_b), np.log1p(d_s + np.sqrt(d_s * (d_s + 2.0))))
+                dk = ac / sc
                 dk2 = dk * dk
             sq_tot += float(bw) * dk2
         return sq_tot
@@ -104,13 +140,13 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
         geometry = normalize_geometry(geometry)
     aux = None
     if geometry == "hyperbolic":
-        if curvature is None or not np.isfinite(curvature) or curvature <= 0:
+        if curvature is None or isinstance(curvature, bool) or not np.isfinite(curvature) or curvature <= 0:
             raise ValueError("Curvature must be finite and positive")
         aux = 1.0 - curvature * np.einsum("ij,ij->i", points, points)
         if (aux <= 0).any():
             raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif geometry == "lorentz":
-        if curvature is None or not np.isfinite(curvature) or curvature <= 0:
+        if curvature is None or isinstance(curvature, bool) or not np.isfinite(curvature) or curvature <= 0:
             raise ValueError("Curvature must be finite and positive")
         aux = np.sqrt((1.0 / float(curvature)) + np.einsum("ij,ij->i", points, points))
     elif geometry == "product":
@@ -183,7 +219,11 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
 
 def evaluate(points, geometry, targets, known, queries, curvature=1.0, distance_scale=1.0, *, block_spec=None):
     g = normalize_geometry(geometry)
-    if g not in ("euclidean", "hyperbolic", "lorentz", "product") or not np.isfinite(distance_scale) or distance_scale <= 0:
+    if (
+        g not in ("euclidean", "hyperbolic", "lorentz", "product")
+        or isinstance(distance_scale, bool) or distance_scale is None
+        or not np.isfinite(distance_scale) or distance_scale <= 0
+    ):
         raise ValueError("Expected a supported geometry and a positive distance scale")
     curv = curvature if g in ("hyperbolic", "lorentz") else None
     return rank_neighbors(points, edge_index(targets, len(points)), queries,

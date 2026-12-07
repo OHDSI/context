@@ -5,7 +5,9 @@ from hypll.optim import RiemannianAdam, RiemannianSGD
 
 class RowWiseSGD(torch.optim.Optimizer):
     def __init__(self, model, lr):
-        self.curvature = model.curvature
+        self.geometry = getattr(model, "geometry", "hyperbolic" if model.curvature is not None else "euclidean")
+        self.curvature = model.curvature if self.geometry == "hyperbolic" else None
+        self.has_radius_column = bool(getattr(model, "has_radius_column", False))
         super().__init__([model.coordinates()], {"lr": lr})
 
     @torch.no_grad()
@@ -14,15 +16,37 @@ class RowWiseSGD(torch.optim.Optimizer):
             weights, = group["params"]
             if weights.grad is None:
                 continue
-            gradient = weights.grad.coalesce()
-            rows = gradient.indices()[0]
-            values = gradient.values()
-            if self.curvature is None:
-                weights.index_add_(0, rows, values, alpha=-group["lr"])
+            lr = group["lr"]
+            if weights.grad.is_sparse:
+                gradient = weights.grad.coalesce()
+                rows = gradient.indices()[0]
+                values = gradient.values()
+                if self.curvature is None:
+                    weights.index_add_(0, rows, values, alpha=-lr)
+                elif self.has_radius_column:
+                    points = weights.index_select(0, rows)
+                    c_pts, r_pts = points[:, :-1], points[:, -1:]
+                    c_val, r_val = values[:, :-1], values[:, -1:]
+                    tangent = euc_to_tangent(c_pts, c_val, self.curvature)
+                    updated = torch.cat([expmap(c_pts, -lr * tangent, self.curvature), r_pts - lr * r_val], dim=-1)
+                    weights.index_copy_(0, rows, updated)
+                else:
+                    points = weights.index_select(0, rows)
+                    tangent = euc_to_tangent(points, values, self.curvature)
+                    weights.index_copy_(0, rows, expmap(points, -lr * tangent, self.curvature))
             else:
-                points = weights.index_select(0, rows)
-                tangent = euc_to_tangent(points, values, self.curvature)
-                weights.index_copy_(0, rows, expmap(points, -group["lr"] * tangent, self.curvature))
+                values = weights.grad
+                if self.curvature is None:
+                    weights.add_(values, alpha=-lr)
+                elif self.has_radius_column:
+                    c_pts, r_pts = weights[:, :-1], weights[:, -1:]
+                    c_val, r_val = values[:, :-1], values[:, -1:]
+                    tangent = euc_to_tangent(c_pts, c_val, self.curvature)
+                    weights[:, :-1].copy_(expmap(c_pts, -lr * tangent, self.curvature))
+                    weights[:, -1:].copy_(r_pts - lr * r_val)
+                else:
+                    tangent = euc_to_tangent(weights, values, self.curvature)
+                    weights.copy_(expmap(weights, -lr * tangent, self.curvature))
 
 
 def make_optimizer(model, args, rate):
@@ -36,6 +60,8 @@ def make_optimizer(model, args, rate):
     model.sparse_gradients = sparse
     if sparse:
         return RowWiseSGD(model, rate)
+    if model.geometry == "hyperbolic" and getattr(model, "has_radius_column", False):
+        return RowWiseSGD(model, rate) if args.optimizer == "sgd" else torch.optim.Adam(model.parameters(), lr=rate)
     if model.geometry == "hyperbolic":
         optimizer = RiemannianAdam if args.optimizer == "adam" else RiemannianSGD
     else:

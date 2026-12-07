@@ -374,7 +374,7 @@ class ProductGeometryConfig:
                 if isinstance(self.block_dims, (list, tuple))
                 else [x.strip() for x in str(self.block_dims).split(",") if x.strip()]
             )
-            if any(isinstance(x, (bool, float)) for x in raw_dims):
+            if any(isinstance(x, (bool, float)) or not isinstance(x, (int, str)) for x in raw_dims):
                 raise ValueError("product 'block_dims' entries must be positive integers")
             dims_i = [int(x) for x in raw_dims]
             if len(dims_i) != len(geoms) or sum(dims_i) != total_dim or any(d < 1 for d in dims_i):
@@ -389,11 +389,21 @@ class ProductGeometryConfig:
                 if isinstance(self.block_curvatures, (list, tuple))
                 else [x.strip() for x in str(self.block_curvatures).split(",") if x.strip()]
             )
-            if any(isinstance(x, bool) for x in raw_curvs):
+            if any(isinstance(x, bool) or not isinstance(x, (int, float, str)) for x in raw_curvs):
                 raise ValueError("product 'block_curvatures' entries must be floats")
             parsed_curvs = [float(x) for x in raw_curvs]
             if len(parsed_curvs) == 1 and len(geoms) > 1:
-                curvs = [0.0 if g == "euclidean" else parsed_curvs[0] for g in geoms]
+                c0 = parsed_curvs[0]
+                if not math.isfinite(c0):
+                    raise ValueError(f"product 'block_curvatures' must be finite, got {c0}")
+                if all(g == "euclidean" for g in geoms):
+                    if c0 != 0.0:
+                        raise ValueError(f"Euclidean product blocks must have zero curvature, got {c0}")
+                    curvs = [0.0] * len(geoms)
+                else:
+                    if c0 <= 0.0:
+                        raise ValueError(f"Curved product blocks require finite positive curvature, got {c0}")
+                    curvs = [0.0 if g == "euclidean" else c0 for g in geoms]
             else:
                 curvs = parsed_curvs
         if len(curvs) != len(geoms):
@@ -412,7 +422,7 @@ class ProductGeometryConfig:
                 if isinstance(self.block_weights, (list, tuple))
                 else [x.strip() for x in str(self.block_weights).split(",") if x.strip()]
             )
-            if any(isinstance(x, bool) for x in raw_weights):
+            if any(isinstance(x, bool) or not isinstance(x, (int, float, str)) for x in raw_weights):
                 raise ValueError("product 'block_weights' entries must be positive floats")
             weights = [float(x) for x in raw_weights]
             if len(weights) == 1:
@@ -1387,6 +1397,8 @@ def parse_param_overrides(method_params: Any = None, param_list: Iterable[str] |
         else:
             raise ValueError("method_params must be a dict or JSON object string")
     if param_list:
+        if isinstance(param_list, str):
+            param_list = [param_list]
         for raw_item in param_list:
             for item in _split_param_item(raw_item):
                 if "=" not in item:
