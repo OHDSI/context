@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 import numpy as np
+import torch
 
 from context.retrieval import edge_index, query_rows, rank_neighbors
 
@@ -26,10 +27,34 @@ class GraphPartition:
         else:
             raise ValueError("Expected validation or test edges")
         curvature = model.curvature.item() if model.curvature is not None else None
-        return rank_neighbors(model.coordinates().detach().cpu().numpy(), targets, queries, curvature, known)
+        block_spec = None
+        if model.geometry == "product":
+            block_spec = (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
+        pts_t = model.coordinates().detach().cpu()
+        if pts_t.dtype == torch.bfloat16:
+            pts_t = pts_t.float()
+        pts = pts_t.numpy()
+        if getattr(model, "has_radius_column", False):
+            pts = pts[:, :-1]
+        return rank_neighbors(
+            pts, targets, queries, curvature, known,
+            geometry=model.geometry, block_spec=block_spec,
+        )
 
 
 def split_edges(dataset, args):
+    raw_vf = args.validation_fraction
+    if (
+        isinstance(raw_vf, (bool, np.bool_, np.timedelta64, np.datetime64))
+        or not isinstance(raw_vf, (int, float, np.integer, np.floating))
+    ):
+        raise ValueError("validation_fraction must lie strictly between 0 and 0.5")
+    try:
+        vf = float(raw_vf)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("validation_fraction must lie strictly between 0 and 0.5") from error
+    if not (0.0 < vf < 0.5):
+        raise ValueError("validation_fraction must lie strictly between 0 and 0.5")
     edges = dataset.edges_list.cpu().numpy()
     source, target = edges.T
     keys = source * dataset.num_nodes + target
@@ -40,13 +65,26 @@ def split_edges(dataset, args):
     else:
         keys = np.minimum(keys, reverse)
     groups, group_for_edge = np.unique(keys, return_inverse=True)
-    count = max(1, int(len(groups) * args.validation_fraction))
+    count = max(1, int(len(groups) * vf))
     if len(groups) <= 2 * count:
         raise ValueError("Insufficient independent edges for training, validation and test")
+    if args.split_policy not in ("preserve_degrees", "random"):
+        raise ValueError(f"Unknown edge split policy: {args.split_policy!r}")
+    if args.retrieval_direction not in ("children", "parents", "observed"):
+        raise ValueError(f"Unknown retrieval direction: {args.retrieval_direction!r}")
+    split_seed = args.split_seed
+    if (
+        isinstance(split_seed, (bool, np.bool_, np.timedelta64, np.datetime64))
+        or str(getattr(split_seed, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(split_seed, (int, np.integer))
+        or int(split_seed) < 0
+    ):
+        raise ValueError("split_seed must be a non-negative integer")
+    split_seed = int(split_seed)
     assignments = np.zeros(len(groups), dtype=np.uint8)
-    order = np.random.default_rng(args.split_seed).permutation(len(groups))
+    order = np.random.default_rng(split_seed).permutation(len(groups))
     if args.split_policy == "preserve_degrees":
-        shuffled_edges = np.random.default_rng(args.split_seed).permutation(len(edges))
+        shuffled_edges = np.random.default_rng(split_seed).permutation(len(edges))
         protected = np.zeros(len(groups), dtype=bool)
         for endpoints in (source, target):
             _, first = np.unique(endpoints[shuffled_edges], return_index=True)

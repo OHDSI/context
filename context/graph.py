@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from itertools import islice, repeat
 
 import numpy as np
@@ -22,7 +23,23 @@ class Graph:
         start = time.time()
 
         existing_nodes = {}
-        for source, target, edge_data in hierarchy.iter_rows(named=False):
+        cols = hierarchy.columns
+        s_dt = hierarchy.schema[cols[0]] if len(cols) >= 2 else None
+        t_dt = hierarchy.schema[cols[1]] if len(cols) >= 2 else None
+        if isinstance(s_dt, (pl.Datetime, pl.Duration, pl.Date)) or isinstance(t_dt, (pl.Datetime, pl.Duration, pl.Date)):
+            def _col_vals(series, dt):
+                if isinstance(dt, (pl.Datetime, pl.Duration, pl.Date)):
+                    arr = series.to_numpy()
+                    return [arr[i] for i in range(len(arr))]
+                return series.to_list()
+            rows_iter = zip(
+                _col_vals(hierarchy[cols[0]], s_dt),
+                _col_vals(hierarchy[cols[1]], t_dt),
+                hierarchy[cols[2]].to_list(),
+            )
+        else:
+            rows_iter = hierarchy.iter_rows(named=False)
+        for source, target, edge_data in rows_iter:
             if source not in existing_nodes:
                 source_index = self.full_graph.add_node(source)
                 existing_nodes[source] = source_index
@@ -35,7 +52,7 @@ class Graph:
                 target_index = existing_nodes[target]
             self.full_graph.add_edge(source_index, target_index, edge_data)
 
-        self.full_graph.add_nodes_from([node for node in nodes if node not in existing_nodes])
+        self.full_graph.add_nodes_from(list(dict.fromkeys(node for node in nodes if node not in existing_nodes)))
         delta = time.time() - start
         print(f"Processed edge list in {delta:.2f} seconds")
         print(repr(self))
@@ -115,11 +132,69 @@ class Graph:
             nx.draw_networkx_edge_labels(nx_graph, pos, edge_labels=edge_data)
         plt.show()
 
+    @staticmethod
+    def _unwrap_id_sequence(items):
+        if isinstance(items, (str, bytes, bytearray, memoryview, Mapping)):
+            raise ValueError(f"Expected a 1-D sequence of concept IDs, not {type(items).__name__}")
+        ndim = getattr(items, "ndim", None)
+        if ndim is not None and ndim != 1:
+            raise ValueError(f"Expected a 1-D sequence of concept IDs, got {ndim}-D input")
+        if hasattr(items, "detach") and hasattr(items, "cpu") and hasattr(items, "tolist"):
+            items = items.detach().cpu().tolist()
+        elif isinstance(items, np.ndarray):
+            if items.dtype.kind in ("M", "m", "O"):
+                items = [items[i] for i in range(len(items))]
+            else:
+                items = items.tolist()
+        try:
+            iterator = iter(items)
+        except TypeError as error:
+            raise ValueError(f"Expected an iterable of concept IDs, got {type(items).__name__}") from error
+        out = []
+        for x in iterator:
+            for _ in range(8):
+                if isinstance(x, (np.datetime64, np.timedelta64)):
+                    break
+                x_ndim = getattr(x, "ndim", None)
+                if x_ndim is not None:
+                    if x_ndim != 0:
+                        raise ValueError(f"Expected scalar concept ID elements, got {x_ndim}-D element")
+                    if isinstance(x, np.ndarray):
+                        x = x[()] if x.dtype.kind in ("M", "m") else x.item()
+                    elif str(getattr(x, "dtype", "")).lower().startswith("torch.") and hasattr(x, "item"):
+                        x = x.item()
+                    else:
+                        break
+                else:
+                    break
+            if isinstance(x, np.ndarray) or getattr(x, "ndim", 0) != 0:
+                raise ValueError(f"Expected scalar concept ID elements, got {type(x).__name__}")
+            if isinstance(x, (np.datetime64, np.timedelta64)):
+                pass
+            elif isinstance(x, np.bool_):
+                x = bool(x)
+            elif isinstance(x, np.integer):
+                x = int(x)
+            elif isinstance(x, np.str_):
+                x = str(x)
+            elif isinstance(x, np.bytes_):
+                x = bytes(x)
+            try:
+                hash(x)
+            except TypeError as error:
+                raise ValueError(f"Concept IDs must be hashable, got {type(x).__name__}") from error
+            out.append(x)
+        return out
+
     def selective_subgraph(self, concept_ids, name="selective"):
-        concepts = set(concept_ids)
+        concepts = {(isinstance(x, (bool, np.bool_)), bool(x) if isinstance(x, (bool, np.bool_)) else x) for x in self._unwrap_id_sequence(concept_ids)}
         graph = self.full_graph
         selected = rx.PyDiGraph(multigraph=False)
-        rows = {index: selected.add_node(graph[index]) for index in graph.node_indices() if graph[index] in concepts}
+        rows = {
+            index: selected.add_node(graph[index])
+            for index in graph.node_indices()
+            if (isinstance(graph[index], (bool, np.bool_)), bool(graph[index]) if isinstance(graph[index], (bool, np.bool_)) else graph[index]) in concepts
+        }
         nearest = {}
         try:
             order = rx.topological_sort(graph)
@@ -139,8 +214,15 @@ class Graph:
         return selected
 
     def ancestral_subgraph(self, nodes, name="ancestral"):
-        lookup = {self.full_graph[i]: i for i in self.full_graph.node_indexes()}
-        selected = {lookup[n] for n in nodes if n in lookup}
+        lookup = {
+            (isinstance(self.full_graph[i], (bool, np.bool_)), bool(self.full_graph[i]) if isinstance(self.full_graph[i], (bool, np.bool_)) else self.full_graph[i]): i
+            for i in self.full_graph.node_indexes()
+        }
+        selected = {
+            lookup[(isinstance(n, (bool, np.bool_)), bool(n) if isinstance(n, (bool, np.bool_)) else n)]
+            for n in self._unwrap_id_sequence(nodes)
+            if (isinstance(n, (bool, np.bool_)), bool(n) if isinstance(n, (bool, np.bool_)) else n) in lookup
+        }
         frontier = list(selected)
         while frontier:
             child = frontier.pop()
@@ -159,8 +241,11 @@ class Graph:
 
     @classmethod
     def _from_taxonomy(cls, table, nodes, summary, name):
-        graph = cls(table.with_columns(pl.lit("subsumes").alias("relation")),
-                    nodes=nodes.tolist() if summary["isolated_nodes"] else ())
+        if summary["isolated_nodes"]:
+            node_items = [nodes[i] for i in range(len(nodes))] if isinstance(nodes, np.ndarray) and nodes.dtype.kind in ("M", "m") else nodes.tolist()
+        else:
+            node_items = ()
+        graph = cls(table.with_columns(pl.lit("subsumes").alias("relation")), nodes=node_items)
         if name != "full":
             graph.subgraph[name] = graph.full_graph.copy()
         graph.extraction = summary
@@ -168,7 +253,8 @@ class Graph:
 
     @classmethod
     def from_edge_table(cls, edges, nodes=None, *, id_type="string", seeds=None, root=None, scope=None, name="ancestral"):
-        scope = scope or ("seeds" if seeds is not None else "all")
+        if scope is None:
+            scope = "seeds" if seeds is not None else "all"
         table, retained, summary, labels = table_taxonomy(edges, nodes, id_type=id_type, seeds=seeds, root=root, scope=scope)
         graph = cls._from_taxonomy(table, retained, summary, name)
         graph.display_labels = labels
@@ -181,11 +267,17 @@ class Graph:
 
     @classmethod
     def from_omop(cls, ancestor_file, concept_ids, name="ancestral"):
-        edges = (pl.scan_csv(ancestor_file, separator="\t", quote_char=None)
-                 .filter((pl.col("min_levels_of_separation") == 1) &
-                         (pl.col("ancestor_concept_id") != pl.col("descendant_concept_id")))
-                 .select("ancestor_concept_id", "descendant_concept_id").unique()
-                 .sort(["ancestor_concept_id", "descendant_concept_id"]).collect())
+        p = Path(ancestor_file)
+        if not p.is_file():
+            raise ValueError(f"OMOP ancestor file is not a regular file: {ancestor_file}")
+        try:
+            edges = (pl.scan_csv(ancestor_file, separator="\t", quote_char=None)
+                     .filter((pl.col("min_levels_of_separation") == 1) &
+                             (pl.col("ancestor_concept_id") != pl.col("descendant_concept_id")))
+                     .select("ancestor_concept_id", "descendant_concept_id").unique()
+                     .sort(["ancestor_concept_id", "descendant_concept_id"]).collect())
+        except pl.exceptions.PolarsError as error:
+            raise ValueError(f"Could not read OMOP ancestor table {ancestor_file}: {error}") from error
         graph = cls(edges.with_columns(pl.lit("subsumes").alias("relation")))
         graph.ancestral_subgraph(concept_ids, name)
         return graph
@@ -217,7 +309,7 @@ class Graph:
             if graph_name == "full"
             else self.subgraph.get(graph_name)
         )
-        if not graph:
+        if graph is None:
             print(f"No graph named '{graph_name}' found.")
             return
         node_list = [str(node) for node in graph.nodes()]
@@ -266,9 +358,13 @@ class Graph:
         subgraphs = {}
         for name, graph in self.subgraph.items():
             packed = self._pack_graph(graph)
+            same_nodes = (
+                len(packed["nodes"]) == len(full["nodes"])
+                and all(type(a) is type(b) and a == b for a, b in zip(packed["nodes"], full["nodes"]))
+            )
             same_graph = ("edge_value" in full and "edge_value" in packed and
                           type(full["edge_value"]) is type(packed["edge_value"]) and
-                          full["edge_value"] == packed["edge_value"] and packed["nodes"] == full["nodes"] and
+                          full["edge_value"] == packed["edge_value"] and same_nodes and
                           np.array_equal(packed["endpoints"], full["endpoints"]))
             subgraphs[name] = None if same_graph else packed
         data = {"format_version": 2, "extraction": getattr(self, "extraction", None),
@@ -284,17 +380,31 @@ class Graph:
 
     @staticmethod
     def _unpack_graph(data):
+        if not isinstance(data, dict) or "nodes" not in data:
+            raise ValueError("Malformed graph block: missing nodes")
+        nodes = data["nodes"]
         graph = rx.PyDiGraph()
-        graph.add_nodes_from(data["nodes"])
+        graph.add_nodes_from(nodes)
+        n_nodes = len(nodes)
         if "endpoints" in data:
-            sources, targets = data["endpoints"].T
-            values = repeat(data["edge_value"]) if "edge_value" in data else data["edge_values"]
+            endpoints = np.asarray(data["endpoints"])
+            if endpoints.ndim != 2 or endpoints.shape[1] != 2 or endpoints.dtype.kind not in ("i", "u"):
+                raise ValueError("Malformed graph block: endpoints must be an integer array of shape (m, 2)")
+            if len(endpoints) and (endpoints.min() < 0 or endpoints.max() >= n_nodes):
+                raise ValueError("Malformed graph block: endpoint index out of range")
+            sources, targets = endpoints.T
+            if "edge_value" in data:
+                values = repeat(data["edge_value"])
+            else:
+                values = data["edge_values"]
+                if not isinstance(values, (list, tuple)) or len(values) != len(sources):
+                    raise ValueError(f"Malformed graph block: edge_values must be a list/tuple of length {len(sources)}")
             for start in range(0, len(sources), 65536):
                 stop = start + 65536
                 payloads = values if "edge_value" in data else values[start:stop]
                 graph.add_edges_from(list(zip(sources[start:stop].tolist(), targets[start:stop].tolist(), payloads)))
         else:
-            rows = {node: index for index, node in enumerate(data["nodes"])}
+            rows = {node: index for index, node in enumerate(nodes)}
             edges = ((rows[source], rows[target], value) for source, target, value in data["edges"])
             while batch := list(islice(edges, 65536)):
                 graph.add_edges_from(batch)
@@ -302,16 +412,30 @@ class Graph:
 
     @classmethod
     def load(cls, file_path):
-        with open(file_path, "rb") as stream:
-            data = pickle.load(stream)
-        if data.get("format_version", 1) not in (1, 2):
+        p = Path(file_path)
+        if p.exists() and not p.is_file():
+            raise ValueError(f"Graph file is not a regular file: {file_path}")
+        try:
+            with open(file_path, "rb") as stream:
+                data = pickle.load(stream)
+        except (pickle.UnpicklingError, EOFError, AttributeError, ValueError, TypeError, MemoryError, OverflowError, ImportError) as error:
+            raise ValueError(f"Corrupt or invalid graph file {file_path}: {error}") from error
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid graph file {file_path}: expected dict payload")
+        version = data.get("format_version", 1)
+        if type(version) is not int or version not in (1, 2):
             raise ValueError("Unsupported graph file version")
+        if "full_graph" not in data or "subgraphs" not in data or not isinstance(data["subgraphs"], dict):
+            raise ValueError(f"Malformed graph file {file_path}: missing required graph payload")
         instance = cls.__new__(cls)
         if data.get("extraction") is not None:
             instance.extraction = data["extraction"]
         instance.source_inputs = data.get("source_inputs")
         instance.display_labels = data.get("display_labels", {})
-        instance.full_graph = cls._unpack_graph(data["full_graph"])
-        instance.subgraph = {name: instance.full_graph.copy() if graph is None else cls._unpack_graph(graph)
-                             for name, graph in data["subgraphs"].items()}
+        try:
+            instance.full_graph = cls._unpack_graph(data["full_graph"])
+            instance.subgraph = {name: instance.full_graph.copy() if graph is None else cls._unpack_graph(graph)
+                                 for name, graph in data["subgraphs"].items()}
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
+            raise ValueError(f"Malformed graph structure in {file_path}: {error}") from error
         return instance

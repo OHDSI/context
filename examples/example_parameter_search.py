@@ -9,21 +9,32 @@ import simple_parsing
 
 from context.args import Args
 from context.export import file_sha
+from context.methods import format_methods_table
 from context.recovery import completed_records, fit_identity
-from context.train import graph_for_run, geometry_settings, output_folder, train
+from context.train import _args_with_defaults, graph_for_run, geometry_settings, output_folder, train
 
 
 def cached_metrics(settings, graph_digest):
+    settings = geometry_settings(_args_with_defaults(settings), settings.geometry)
     folder = output_folder(settings, settings.geometry)
     if not (folder / "training.json").is_file():
         return None
-    labels = file_sha(settings.concept_map) if settings.concept_map else None
-    identity = fit_identity(settings, graph_digest, None, {"selection": None, "labels": labels})
+    extra = {"selection": None, "labels": file_sha(settings.concept_map) if settings.concept_map else None}
+    if settings.init_embedding:
+        extra["init_embedding"] = file_sha(settings.init_embedding)
+    if settings.extra_relationships:
+        extra["extra_relationships"] = file_sha(settings.extra_relationships)
+    if settings.synonyms_file:
+        extra["synonyms_file"] = file_sha(settings.synonyms_file)
+    identity = fit_identity(settings, graph_digest, None, extra)
     return completed_records(folder, identity)
 
 
 def main():
     args = simple_parsing.parse(Args)
+    if args.list_methods:
+        print(format_methods_table())
+        return
     output = Path(args.output_directory)
     output.mkdir(parents=True, exist_ok=True)
     graph_path = Path(args.graph_file) if args.graph_file else output / "graph.pkl"

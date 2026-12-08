@@ -10,6 +10,56 @@ REFERENCE_BENCHMARK = {
 
 METHOD_CATALOG = (
     {
+        "method": "dual_context",
+        "geometry": "euclidean",
+        "tier": "recommended",
+        "best_for": "#1 overall single-vector taxonomy & multi-relational ontology embedding (Pure L1 1h-MRR 0.874, SP 0.841, Anc2-4 0.998; +EL++/synonyms OVR 0.919)",
+        "avoid_when": "Graph contains cycles (requires a DAG) or zero-training closed-form speed (<3s) is mandatory (use ic_tc_svd)",
+        "recommended_args": {"training_method": "dual_context", "geometry": "euclidean", "learning_rate": 0.025, "epochs": 40, "param": ["temperature=0.22", "stress_weight=1.2", "depth_weight=0.55"]},
+        "reference_metrics": {"dim": 64, "mrr_1hop": 0.874, "hits10_1hop": 0.996, "sp_rho": 0.841, "depth_r": 0.902, "anc24_auroc": 0.998, "sib_auroc": 0.999, "mp_worst_rank": 6.0, "collision_frac": 0.0, "subsumption_vs_rev_auroc": 0.999},
+        "scores": {"overall": 99, "local_1hop": 97, "global_metric": 95, "asymmetric_subsumption": 94, "multiparent_dag": 99, "low_dim": 96, "speed": 64},
+    },
+    {
+        "method": "dual_context",
+        "geometry": "lorentz",
+        "tier": "recommended",
+        "best_for": "#1 hyperbolic dual-context embedding with optional Lorentz disk radius (--param disk_weight=0.65) + 0% boundary saturation",
+        "avoid_when": "Pure Euclidean linear probe readout is required without tangent projection",
+        "recommended_args": {"training_method": "dual_context", "geometry": "lorentz", "curvature": 0.05, "learning_rate": 0.025, "epochs": 40, "param": ["disk_weight=0.65"]},
+        "reference_metrics": {"dim": 64, "mrr_1hop": 0.846, "hits10_1hop": 0.992, "sp_rho": 0.848, "anc24_auroc": 0.999, "sib_auroc": 0.999, "mp_worst_rank": 8.0, "collision_frac": 0.0, "subsumption_vs_rev_auroc": 0.999},
+        "scores": {"overall": 97, "local_1hop": 94, "global_metric": 96, "asymmetric_subsumption": 96, "multiparent_dag": 97, "low_dim": 95, "speed": 58},
+    },
+    {
+        "method": "entailment_cones",
+        "geometry": "lorentz",
+        "tier": "recommended",
+        "best_for": "MERU Lorentzian entailment cones (zero float32 ball-boundary saturation, SP 0.840, depth-r 0.917, Sub vs Rev 0.9997)",
+        "avoid_when": "Downstream consumer explicitly expects Poincare ball coordinates (use geometry=hyperbolic instead)",
+        "recommended_args": {"training_method": "entailment_cones", "geometry": "lorentz", "curvature": 0.05, "learning_rate": 0.015, "epochs": 40, "param": ["init_mode=landmark", "stress_weight=0.8"]},
+        "reference_metrics": {"dim": 64, "mrr_1hop": 0.204, "hits10_1hop": 0.383, "sp_rho": 0.840, "depth_r": 0.917, "anc24_auroc": 0.969, "sib_auroc": 0.996, "mp_worst_rank": 181.5, "collision_frac": 0.0, "sat99_frac": 0.0, "subsumption_vs_rev_auroc": 0.9997, "subsumption_vs_non_anc_auroc": 0.9984},
+        "scores": {"overall": 95, "local_1hop": 42, "global_metric": 93, "asymmetric_subsumption": 99, "multiparent_dag": 84, "low_dim": 90, "speed": 68},
+    },
+    {
+        "method": "product_manifold",
+        "geometry": "product",
+        "tier": "recommended",
+        "best_for": "Factorized Riemannian product manifold mixing arbitrary Poincare, Lorentz, and Euclidean subspaces (SP 0.849, depth-r 0.919)",
+        "avoid_when": "Single homogeneous metric space is required by a downstream model",
+        "recommended_args": {"training_method": "product_manifold", "geometry": "product", "learning_rate": 0.025, "epochs": 40, "geometry_param": ["blocks=lorentz@0.05,euclidean"]},
+        "reference_metrics": {"dim": 64, "mrr_1hop": 0.650, "hits10_1hop": 0.915, "sp_rho": 0.849, "depth_r": 0.919, "anc24_auroc": 0.978, "sib_auroc": 0.997, "mp_worst_rank": 24.0, "collision_frac": 0.0, "subsumption_vs_rev_auroc": 0.999},
+        "scores": {"overall": 94, "local_1hop": 84, "global_metric": 95, "asymmetric_subsumption": 95, "multiparent_dag": 93, "low_dim": 88, "speed": 66},
+    },
+    {
+        "method": "hyperbolic_disk",
+        "geometry": "lorentz",
+        "tier": "recommended",
+        "best_for": "Ball / Disk region embeddings (parent 'disks': Lorentz Suzuki ICML 2019, also supports poincare & euclidean ELEm; 1h-MRR 0.747, SP 0.836)",
+        "avoid_when": "Fixed point-only coordinates without a trailing radius column are required",
+        "recommended_args": {"training_method": "disks", "geometry": "lorentz", "curvature": 0.05, "learning_rate": 0.025, "epochs": 40},
+        "reference_metrics": {"dim": 64, "mrr_1hop": 0.747, "hits10_1hop": 0.965, "sp_rho": 0.836, "anc24_auroc": 0.936, "sib_auroc": 0.999, "mp_worst_rank": 26.0, "collision_frac": 0.0, "subsumption_vs_rev_auroc": 0.9993, "subsumption_vs_non_anc_auroc": 0.9935},
+        "scores": {"overall": 93, "local_1hop": 88, "global_metric": 92, "asymmetric_subsumption": 97, "multiparent_dag": 94, "low_dim": 86, "speed": 70},
+    },
+    {
         "method": "sampled",
         "geometry": "hyperbolic",
         "tier": "recommended",
@@ -98,6 +148,26 @@ METHOD_CATALOG = (
         "recommended_args": {"training_method": "landmark", "geometry": "hyperbolic", "landmarks": 1024, "device": "cpu"},
         "reference_metrics": {"dim": 64, "mrr_1hop": 0.371, "hits10_1hop": 0.238, "sp_rho": 0.934, "anc24_auroc": 0.873, "sib_auroc": 0.974, "mp_worst_rank": 389.2, "collision_frac": 0.342, "sat99_frac": 0.0},
         "scores": {"overall": 76, "local_1hop": 52, "global_metric": 100, "asymmetric_subsumption": 58, "multiparent_dag": 55, "low_dim": 75, "speed": 85},
+    },
+    {
+        "method": "landmark",
+        "geometry": "lorentz",
+        "tier": "recommended",
+        "best_for": "#1 global shortest-path metric directly on Lorentz hyperboloid; add --param refine_epochs=30 (Hydra+: 1h-MRR 0.948, 0% collisions)",
+        "avoid_when": "Pure closed-form mode (refine_epochs=0) without distinct sibling leaf separation (34% leaf tie floor)",
+        "recommended_args": {"training_method": "landmark", "geometry": "lorentz", "landmarks": 1024, "device": "cpu", "param": ["refine_epochs=30"]},
+        "reference_metrics": {"dim": 64, "mrr_1hop": 0.948, "mrr_1hop_unrefined": 0.371, "sp_rho": 0.779, "sp_rho_unrefined": 0.934, "anc24_auroc": 0.955, "sib_auroc": 0.996, "mp_worst_rank": 4.0, "collision_frac": 0.0, "sat99_frac": 0.0},
+        "scores": {"overall": 86, "local_1hop": 98, "global_metric": 95, "asymmetric_subsumption": 62, "multiparent_dag": 96, "low_dim": 80, "speed": 85},
+    },
+    {
+        "method": "ic_tc_svd",
+        "geometry": "euclidean",
+        "tier": "recommended",
+        "best_for": "#1 closed-form deterministic spectral baseline (<2s CPU: Anc2-4 0.992, Sub vs Rev 0.999, SP 0.612, Probe-F1 0.881 at d=128)",
+        "avoid_when": "1-hop kNN recall >0.5 is the main goal (prefer dual_context or deepwalk)",
+        "recommended_args": {"training_method": "ic_tc_svd", "geometry": "euclidean", "param": ["ic_gamma=1.5", "ic_norm_scale=0.7"]},
+        "reference_metrics": {"dim": 64, "mrr_1hop": 0.189, "hits10_1hop": 0.351, "sp_rho": 0.612, "anc24_auroc": 0.992, "sib_auroc": 0.992, "mp_worst_rank": 406.5, "collision_frac": 0.064, "subsumption_vs_rev_auroc": 0.9991, "subsumption_vs_non_anc_auroc": 0.9994},
+        "scores": {"overall": 88, "local_1hop": 45, "global_metric": 78, "asymmetric_subsumption": 92, "multiparent_dag": 70, "low_dim": 80, "speed": 99},
     },
     {
         "method": "landmark",
@@ -195,10 +265,26 @@ CRITERIA = ("overall", "local_1hop", "global_metric", "asymmetric_subsumption", 
 
 
 def rank_methods(criterion: str = "overall", *, include_controls: bool = True) -> list[dict]:
-    """Return all 18 method-geometry pairs ranked descending by score for `criterion`."""
+    """Return all method-geometry pairs ranked descending by score for `criterion`, annotated with family, parent method, and paper references."""
+    from context.args import Args
+    from context.methods import method_references, resolve_method_config, resolve_method_spec
+
     if criterion not in CRITERIA:
         raise ValueError(f"Unknown criterion {criterion!r}; choose from {', '.join(CRITERIA)}")
-    rows = [dict(row) for row in METHOD_CATALOG if include_controls or row["tier"] != "control"]
+    rows = []
+    for row in METHOD_CATALOG:
+        if not include_controls and row["tier"] == "control":
+            continue
+        spec, _ = resolve_method_spec(row["method"])
+        rec_args = Args(**row["recommended_args"])
+        rec_cfg = resolve_method_config(rec_args, validate=False)
+        enriched = dict(row)
+        enriched["family"] = spec.family
+        enriched["parent_method"] = spec.name
+        enriched["references"] = [
+            r.to_dict() for r in method_references(row["method"], row["geometry"], config=rec_cfg)
+        ]
+        rows.append(enriched)
     rows.sort(key=lambda r: (-r["scores"][criterion], -r["scores"]["overall"], r["method"], r["geometry"]))
     for rank, row in enumerate(rows, start=1):
         row["rank"] = rank
@@ -215,11 +301,13 @@ def format_ranking_table(criterion: str = "overall") -> str:
     rows = rank_methods(criterion)
     lines = [
         f"OHDSI/context Method Ranking (criterion: {criterion}; reference: {REFERENCE_BENCHMARK['nodes']:,}-node DAG)",
-        f"{'#':>2}  {'Method':20s} {'Geometry':10s} {'Tier':15s} {'Score':>5}  Best for",
-        "-" * 108,
+        f"{'#':>2}  {'Method':20s} {'Parent':13s} {'Geometry':10s} {'Tier':15s} {'Score':>5}  Best for",
+        "-" * 120,
     ]
     for r in rows:
-        lines.append(f"{r['rank']:2d}  {r['method']:20s} {r['geometry']:10s} {r['tier']:15s} {r['scores'][criterion]:5d}  {r['best_for']}")
+        lines.append(
+            f"{r['rank']:2d}  {r['method']:20s} {r['parent_method']:13s} {r['geometry']:10s} {r['tier']:15s} {r['scores'][criterion]:5d}  {r['best_for']}"
+        )
     return "\n".join(lines)
 
 

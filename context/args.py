@@ -21,7 +21,7 @@ class Args:
     batch_size: int = 4096
     embedding_dim: int = 3
     curvature: float = field(
-        default=1.0, metadata={"help": "Magnitude of the negative sectional curvature for the Poincaré model."}
+        default=1.0, metadata={"help": "Magnitude of the negative sectional curvature for Poincaré / Lorentz models."}
     )
     compile: bool = False
     device: str = "cpu"
@@ -39,7 +39,17 @@ class Args:
     graph_file: str | None = None
     concept_map: str | None = None
     relationship_file_path: str | None = None
-    geometry: Literal["hyperbolic", "euclidean", "both"] = "hyperbolic"
+    geometry: Literal["poincare", "hyperbolic", "lorentz", "euclidean", "product", "both"] = field(
+        default="hyperbolic",
+        metadata={"help": "Independent embedding geometry: euclidean, poincare (alias: hyperbolic), lorentz, product, or both."},
+    )
+    geometry_param: list[str] = field(
+        default_factory=list,
+        action="extend",
+        nargs="+",
+        required=False,
+        metadata={"help": "Optional repeatable geometry parameters as key=value (e.g. --geometry_param blocks=poincare:16@0.05,lorentz:32@0.05,euclidean:16)."},
+    )
     seed: int = 1
     euclidean_root: Literal["fixed", "trainable"] = field(
         default="fixed", metadata={"help": "Training policy for the Euclidean root selected by --root_node_label."}
@@ -50,7 +60,8 @@ class Args:
     relationship_direction: Literal["child_to_parent", "parent_to_child"] = field(default="child_to_parent", alias="--relationship-direction")
     concept_policy: str | None = field(default=None, alias="--concept-policy", choices=("standard", "active"))
     snomed_concepts: str | None = field(
-        default=None, metadata={"help": "Legacy shortcut for the SNOMED OMOP vocabulary and concept policy."})
+        default=None, alias="--snomed-concepts",
+        metadata={"help": "Legacy shortcut for the SNOMED OMOP vocabulary and concept policy."})
     eval_queries: int = field(default=256, metadata={"help": "Maximum fixed evaluation queries; zero ranks every eligible query."})
     query_seed: int = 2
     validation_fraction: float = field(default=0.0, metadata={"help": "Fraction each for validation and test edges; zero trains all edges."})
@@ -65,7 +76,45 @@ class Args:
     write_tsv: bool = field(default=True, metadata={"help": "Write projector TSV files alongside the ID-keyed tensor export."})
     threads: int | None = field(default=None, metadata={"help": "CPU threads used by PyTorch during fitting."})
     keep_eval_models: bool = field(default=True, metadata={"help": "Retain checkpoints from every scored epoch in addition to the selected model."})
-    training_method: Literal["sampled", "landmark", "random", "adjacency_svd", "laplacian", "fastrp", "ancestor", "hope", "deepwalk", "node2vec", "order", "graph_autoencoder", "transitive_sampled", "entailment_cones", "gumbel_boxes"] = "sampled"
+    training_method: Literal[
+        # 13 Canonical Parent Methods (6 Families)
+        "contrastive", "dual_context",
+        "cones", "disks", "boxes", "order",
+        "landmark",
+        "walks",
+        "svd", "laplacian", "diffusion",
+        "autoencoder", "random",
+        # Named Parameter Presets / Backward-Compatible Aliases
+        "sampled", "transitive_sampled", "product_manifold",
+        "entailment_cones", "hyperbolic_disk", "gumbel_boxes",
+        "deepwalk", "node2vec",
+        "adjacency_svd", "ic_tc_svd", "hope",
+        "fastrp", "ancestor",
+        "graph_autoencoder",
+    ] = "sampled"
+    param: list[str] = field(
+        default_factory=list,
+        action="extend",
+        nargs="+",
+        required=False,
+        metadata={"help": "Consistent repeatable method sub-parameters as key=value (e.g. --param pairs=transitive --param temperature=0.25)."},
+    )
+    method_params: str | None = field(
+        default=None,
+        metadata={"help": "Optional JSON object of method sub-parameters (consistent across all methods)."},
+    )
+    list_methods: bool = field(
+        default=False,
+        metadata={"help": "Print the 4 independent geometries and hierarchical 6-family method catalog with sub-parameters, then exit."},
+    )
+    extra_relationships: str | None = field(
+        default=None,
+        metadata={"help": "Optional CSV/TSV of (source, relation, target) non-Is-a ontology axioms (EL++ roles)."},
+    )
+    synonyms_file: str | None = field(
+        default=None,
+        metadata={"help": "Optional CSV/TSV of (concept_id, text) official concept names/synonyms for lexical supervision."},
+    )
     landmarks: int | None = field(default=None, metadata={"help": "Graph landmark budget. Default is max(64, 2 × embedding dimension + 1), capped at the number of concepts."})
     landmark_edge_length: float | None = field(default=None, metadata={"help": "Target distance per training-graph hop. By default use one for Euclidean and an automatically bounded length for hyperbolic space."})
     diffusion_steps: int = 3
@@ -84,16 +133,16 @@ class Args:
     walk_fresh_epochs: bool = field(default=False, metadata={"help": "Reseed walk generation per epoch (checkpoint-safe) instead of repeating one fixed walk corpus."})
     walk_negatives: int = 5
     return_p: float = 1.0
-    inout_q: float = 0.5
+    inout_q: float | None = None
     gae_hidden: int = 32
     gae_epochs: int = 50
     gae_lr: float = 0.01
     gae_edge_budget: int = 32768
     gae_negatives: int = 1
-    transitive_samples_per_epoch: int | None = field(default=None, metadata={"help": "Optional per-epoch cap on multi-hop transitive pairs for SOTA methods."})
+    transitive_samples_per_epoch: int | None = field(default=None, metadata={"help": "Optional per-epoch cap on multi-hop transitive pairs."})
     cone_aperture: float = field(default=0.1, metadata={"help": "Aperture constant K in (0, 0.9) for hyperbolic entailment cones."})
     cone_margin: float = field(default=0.25, metadata={"help": "Negative angle-excess margin for hyperbolic entailment cones."})
-    cone_distance_weight: float = field(default=0.15, metadata={"help": "Auxiliary Poincaré distance weight during entailment cone optimization."})
+    cone_distance_weight: float = field(default=0.15, metadata={"help": "Auxiliary hyperbolic distance weight during entailment cone optimization."})
     init_embedding: str | None = field(default=None, metadata={"help": "Optional hyperbolic embedding.pt path to warm-start entailment cones."})
     box_beta: float = field(default=0.05, metadata={"help": "Gumbel intersection temperature for smooth box embeddings."})
     box_temp: float = field(default=0.25, metadata={"help": "Softplus volume temperature for smooth box embeddings."})

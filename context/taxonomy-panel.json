@@ -21,7 +21,11 @@
     {"name": "node2vec", "settings": {"training_method": "node2vec", "geometry": "euclidean", "walks_per_node": 4, "walk_length": 24, "walk_window": 5, "walk_epochs": 5, "walk_negatives": 5, "return_p": 1.0, "inout_q": 0.5}},
     {"name": "transitive-sampled", "settings": {"training_method": "transitive_sampled", "geometry": "both", "curvature": 0.05, "learning_rate": 0.03, "epochs": 40, "negative_samples": 16}},
     {"name": "entailment-cones", "settings": {"training_method": "entailment_cones", "geometry": "hyperbolic", "curvature": 0.05, "learning_rate": 0.008, "epochs": 30, "negative_samples": 10}},
-    {"name": "gumbel-boxes", "settings": {"training_method": "gumbel_boxes", "geometry": "euclidean", "learning_rate": 0.02, "epochs": 40, "negative_samples": 10}}
+    {"name": "gumbel-boxes", "settings": {"training_method": "gumbel_boxes", "geometry": "euclidean", "learning_rate": 0.02, "epochs": 40, "negative_samples": 10}},
+    {"name": "ic-tc-svd", "settings": {"training_method": "ic_tc_svd", "geometry": "euclidean"}},
+    {"name": "dual-context", "settings": {"training_method": "dual_context", "geometry": "euclidean", "learning_rate": 0.025, "epochs": 30, "negative_samples": 12}},
+    {"name": "hyperbolic-disk", "settings": {"training_method": "hyperbolic_disk", "geometry": "lorentz", "curvature": 0.05, "learning_rate": 0.025, "epochs": 30, "negative_samples": 12}},
+    {"name": "product-manifold", "settings": {"training_method": "product_manifold", "geometry": "product", "learning_rate": 0.025, "epochs": 30, "negative_samples": 12, "geometry_param": ["blocks=lorentz@0.05,euclidean"]}}
   ],
   "permutations": [{"arm": "landmarks", "matching": "none", "seed": 521}, {"arm": "landmarks", "matching": "degree", "seed": 521}]
 }
