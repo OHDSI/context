@@ -162,9 +162,20 @@ def autoencoder_coordinates(dataset, args, stage):
         model = GraphAutoencoder(dataset.num_nodes, cfg.hidden, args.embedding_dim)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     checkpoint = stage / "progress.pt"
-    stage_identity = (stage / "identity").read_text() if (stage / "identity").is_file() else None
+    ident_path = stage / "identity"
+    if ident_path.exists() or ident_path.is_symlink():
+        if not ident_path.is_file():
+            raise ValueError(f"Autoencoder recovery identity is not a regular file: {ident_path}")
+        try:
+            stage_identity = ident_path.read_text()
+        except (OSError, UnicodeDecodeError) as error:
+            raise ValueError(f"Unreadable autoencoder recovery identity {ident_path}: {error}") from error
+    else:
+        stage_identity = None
     completed = 0
-    if checkpoint.is_file():
+    if checkpoint.exists() or checkpoint.is_symlink():
+        if not checkpoint.is_file():
+            raise ValueError(f"Autoencoder recovery checkpoint is not a regular file: {checkpoint}")
         try:
             saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
         except Exception as error:
@@ -179,18 +190,20 @@ def autoencoder_coordinates(dataset, args, stage):
         if not isinstance(saved["model"], dict) or not isinstance(saved["optimizer"], dict):
             raise ValueError(f"Malformed autoencoder recovery checkpoint: {checkpoint}")
         for v_m in saved["model"].values():
-            if not isinstance(v_m, torch.Tensor) or v_m.is_complex() or v_m.dtype == torch.bool or not torch.isfinite(v_m).all():
+            if not isinstance(v_m, torch.Tensor) or v_m.layout != torch.strided or v_m.is_complex() or v_m.dtype == torch.bool or not torch.isfinite(v_m).all():
                 raise ValueError(f"Invalid model tensor in autoencoder checkpoint: {checkpoint}")
         try:
             model.load_state_dict(saved["model"])
             optimizer.load_state_dict(saved["optimizer"])
             rng.bit_generator.state = saved["rng"]
+            from context.recovery import _validate_loaded_optimizer
+            _validate_loaded_optimizer(optimizer, has_rad=False, label=f"autoencoder checkpoint: {checkpoint}")
+        except ValueError:
+            raise
         except Exception as error:
             raise ValueError(f"Corrupt autoencoder recovery checkpoint: {checkpoint}") from error
         if not all(torch.isfinite(p).all() for p in list(model.parameters()) + list(model.buffers())):
             raise ValueError(f"Non-finite model parameters in autoencoder checkpoint: {checkpoint}")
-        from context.recovery import _validate_loaded_optimizer
-        _validate_loaded_optimizer(optimizer, has_rad=False, label=f"autoencoder checkpoint: {checkpoint}")
         completed = ep_val
     for epoch in range(completed + 1, cfg.epochs + 1):
         positives, negatives = pairs.draw(rng, cfg.edge_budget, cfg.negatives)

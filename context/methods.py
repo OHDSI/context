@@ -400,7 +400,10 @@ class ProductGeometryConfig:
             )
             if any(isinstance(x, bool) or not isinstance(x, (int, float, str)) for x in raw_curvs):
                 raise ValueError("product 'block_curvatures' entries must be floats")
-            parsed_curvs = [float(x) for x in raw_curvs]
+            try:
+                parsed_curvs = [float(x) for x in raw_curvs]
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(f"product 'block_curvatures' entries must be finite floats: {error}") from error
             if len(parsed_curvs) == 1 and len(geoms) > 1:
                 c0 = parsed_curvs[0]
                 if not math.isfinite(c0):
@@ -433,7 +436,10 @@ class ProductGeometryConfig:
             )
             if any(isinstance(x, bool) or not isinstance(x, (int, float, str)) for x in raw_weights):
                 raise ValueError("product 'block_weights' entries must be positive floats")
-            weights = [float(x) for x in raw_weights]
+            try:
+                weights = [float(x) for x in raw_weights]
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(f"product 'block_weights' entries must be finite positive floats: {error}") from error
             if len(weights) == 1:
                 weights = weights * len(geoms)
         if len(weights) != len(geoms) or any((not math.isfinite(w) or w <= 0) for w in weights):
@@ -1350,12 +1356,18 @@ def _coerce_value(raw: Any, default_val: Any, field_name: str, field_type: Any) 
         if isinstance(default_val, int):
             return int(txt)
         if isinstance(default_val, float):
-            return float(txt)
+            try:
+                return float(txt)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(f"Expected finite float for parameter '{field_name}', got {raw!r}") from error
         if default_val is None:
             if "int" in ann and "float" not in ann:
                 return int(txt)
             if "float" in ann:
-                return float(txt)
+                try:
+                    return float(txt)
+                except (TypeError, ValueError, OverflowError) as error:
+                    raise ValueError(f"Expected finite float for parameter '{field_name}', got {raw!r}") from error
             return txt
         return txt
     # Non-string values (e.g., decoded from --method_params JSON / dict)
@@ -1370,7 +1382,10 @@ def _coerce_value(raw: Any, default_val: Any, field_name: str, field_type: Any) 
     if isinstance(default_val, float):
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             raise ValueError(f"Expected float for parameter '{field_name}', got {raw!r}")
-        return float(raw)
+        try:
+            return float(raw)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"Expected finite float for parameter '{field_name}', got {raw!r}") from error
     if default_val is None:
         if "int" in ann and "float" not in ann:
             if isinstance(raw, bool) or not isinstance(raw, int):
@@ -1379,7 +1394,10 @@ def _coerce_value(raw: Any, default_val: Any, field_name: str, field_type: Any) 
         if "float" in ann:
             if isinstance(raw, bool) or not isinstance(raw, (int, float)):
                 raise ValueError(f"Expected float for parameter '{field_name}', got {raw!r}")
-            return float(raw)
+            try:
+                return float(raw)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(f"Expected finite float for parameter '{field_name}', got {raw!r}") from error
         if not isinstance(raw, str):
             raise ValueError(f"Expected string for parameter '{field_name}', got {raw!r}")
         return raw

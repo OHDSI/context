@@ -262,18 +262,21 @@ def walk_coordinates(dataset, args, stage):
         min_alpha_val = getattr(model, "min_alpha", None)
 
         def _is_finite_real(val) -> bool:
-            return (
-                not isinstance(val, (bool, np.bool_))
-                and isinstance(val, (int, float, np.integer, np.floating))
-                and math.isfinite(float(val))
-            )
+            if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+                return False
+            try:
+                return math.isfinite(float(val))
+            except (TypeError, ValueError, OverflowError):
+                return False
 
+        corpus_total_words = getattr(model, "corpus_total_words", 0)
         if (
-            type(corpus_count) is not int or corpus_count <= 0
+            type(corpus_count) is not int or not (1 <= corpus_count <= (1 << 53))
+            or (corpus_total_words is not None and (type(corpus_total_words) is not int or not (0 <= corpus_total_words <= (1 << 53))))
             or type(getattr(wv, "vector_size", None)) is not int
             or wv.vector_size != args.embedding_dim
             or type(layer1_size) is not int or layer1_size != args.embedding_dim
-            or type(batch_words) is not int or batch_words < 1
+            or type(batch_words) is not int or not (1 <= batch_words <= (1 << 31))
             or not isinstance(getattr(model, "random", None), np.random.RandomState)
             or isinstance(cbow_mean, bool) or cbow_mean not in (0, 1)
             or not isinstance(shrink_windows, bool)
@@ -281,7 +284,7 @@ def walk_coordinates(dataset, args, stage):
             or not _is_finite_real(min_alpha_yet)
             or not _is_finite_real(alpha_val) or not _is_finite_real(min_alpha_val)
             or not _is_finite_real(ns_exponent)
-            or type(train_count) is not int or train_count < 0
+            or type(train_count) is not int or not (0 <= train_count <= (1 << 53))
             or not _is_finite_real(total_train_time) or float(total_train_time) < 0.0
             or not isinstance(lifecycle_events, list)
             or not isinstance(wv_vecs, np.ndarray)
@@ -289,6 +292,7 @@ def walk_coordinates(dataset, args, stage):
             or wv_vecs.dtype != np.float32
             or not wv_vecs.flags["C_CONTIGUOUS"]
             or not np.isfinite(wv_vecs).all()
+            or not np.all(np.abs(wv_vecs) <= 1e6)
             or not isinstance(lockf, np.ndarray)
             or lockf.ndim != 1 or len(lockf) not in (1, vocab_n)
             or lockf.dtype != np.float32
@@ -332,6 +336,7 @@ def walk_coordinates(dataset, args, stage):
                 or syn1.dtype != np.float32
                 or not syn1.flags["C_CONTIGUOUS"]
                 or not np.isfinite(syn1).all()
+                or not np.all(np.abs(syn1) <= 1e6)
                 or not isinstance(codes_exp, (list, np.ndarray))
                 or not isinstance(points_exp, (list, np.ndarray))
                 or len(codes_exp) != vocab_n or len(points_exp) != vocab_n
@@ -356,6 +361,7 @@ def walk_coordinates(dataset, args, stage):
                 or syn1neg.dtype != np.float32
                 or not syn1neg.flags["C_CONTIGUOUS"]
                 or not np.isfinite(syn1neg).all()
+                or not np.all(np.abs(syn1neg) <= 1e6)
                 or not isinstance(cum_table, np.ndarray) or cum_table.ndim != 1
                 or len(cum_table) != vocab_n or cum_table.dtype != np.uint32
                 or not cum_table.flags["C_CONTIGUOUS"]

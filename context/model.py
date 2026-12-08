@@ -87,8 +87,60 @@ def _cast_back_lowp(out: torch.Tensor, orig_dtype: torch.dtype) -> torch.Tensor:
         return out
     if orig_dtype == torch.float16:
         fmax = float(torch.finfo(orig_dtype).max)
-        out = safe_clamp(out, -fmax, fmax)
+        out = torch.where(torch.isfinite(out), safe_clamp(out, -fmax, fmax), out)
     return out.to(orig_dtype)
+
+
+def _mul_by_pos_float_safe(x: torch.Tensor, scale: float) -> torch.Tensor:
+    """Multiply tensor by positive finite float without dtype overflow, 0*inf=NaN, or Metal FTZ."""
+    if scale == 1.0 or x.numel() == 0:
+        return x
+    finfo = torch.finfo(x.dtype)
+    hi_step = float(finfo.max) * 0.25
+    lo_step = float(finfo.tiny) * 16.0
+    if lo_step <= scale <= hi_step:
+        return x * scale
+    out = x
+    rem = float(scale)
+    if rem > hi_step:
+        for _ in range(12):
+            if rem <= hi_step:
+                break
+            out = out * hi_step
+            rem /= hi_step
+        return out * (hi_step if rem > hi_step else rem)
+    for _ in range(12):
+        if rem >= lo_step:
+            break
+        out = out * lo_step
+        rem /= lo_step
+    return out * (lo_step if rem < lo_step else rem)
+
+
+def _div_by_pos_float_safe(x: torch.Tensor, divisor: float) -> torch.Tensor:
+    """Divide tensor by positive finite float without dtype overflow, 0*inf=NaN, or Metal FTZ."""
+    if divisor == 1.0 or x.numel() == 0:
+        return x
+    finfo = torch.finfo(x.dtype)
+    hi_step = float(finfo.max) * 0.25
+    lo_step = float(finfo.tiny) * 16.0
+    if lo_step <= divisor <= hi_step:
+        return x / divisor
+    out = x
+    rem = float(divisor)
+    if rem > hi_step:
+        for _ in range(12):
+            if rem <= hi_step:
+                break
+            out = out / hi_step
+            rem /= hi_step
+        return out / (hi_step if rem > hi_step else rem)
+    for _ in range(12):
+        if rem >= lo_step:
+            break
+        out = out / lo_step
+        rem /= lo_step
+    return out / (lo_step if rem < lo_step else rem)
 
 
 def _comp_dtype(orig_dtype: torch.dtype) -> torch.dtype:
@@ -144,7 +196,7 @@ def _check_curvature(curvature, *, dtype: torch.dtype | None = None) -> float:
         raise ValueError("Curvature magnitude must be finite and positive")
     try:
         c = float(curvature)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, OverflowError) as error:
         raise ValueError("Curvature magnitude must be finite and positive") from error
     if not math.isfinite(c) or c <= 0:
         raise ValueError("Curvature magnitude must be finite and positive")
@@ -202,6 +254,8 @@ def poincare_project(x: torch.Tensor, c: float, max_scaled: float = 0.995) -> to
     """MPS-, low-precision-, scale-, and overflow-safe open Poincaré ball projection keeping sqrt(c) * ||x|| <= max_scaled."""
     orig_dtype = x.dtype
     x_c = _safe_upcast_lowp(x)
+    if x_c.shape[-1] == 0:
+        return _cast_back_lowp(x_c, orig_dtype)
     eff_max_scaled = float(max_scaled)
     if orig_dtype in (torch.float16, torch.bfloat16) and eff_max_scaled < 1.0:
         eff_max_scaled = min(eff_max_scaled, 1.0 - 2.0 * float(torch.finfo(orig_dtype).eps))
@@ -238,6 +292,8 @@ def poincare_mobius_add(x: torch.Tensor, y: torch.Tensor, c: float) -> torch.Ten
     comp_dtype = _comp_dtype(orig_dtype)
     x_c = _safe_upcast_lowp(x).to(comp_dtype)
     y_c = _safe_upcast_lowp(y).to(comp_dtype)
+    if x_c.shape[-1] == 0:
+        return _cast_back_lowp(x_c + y_c, orig_dtype)
     sqrt_c = math.sqrt(c)
     u = sqrt_c * x_c
     v = sqrt_c * y_c
@@ -269,6 +325,8 @@ def poincare_expmap0(v: torch.Tensor, c: float) -> torch.Tensor:
     """MPS-, low-precision-, scale-, and overflow-safe exponential map at the origin of B_c^d."""
     orig_dtype = v.dtype
     v_c = _safe_upcast_lowp(v)
+    if v_c.shape[-1] == 0:
+        return _cast_back_lowp(v_c, orig_dtype)
     eps = 1e-15 if v_c.dtype == torch.float64 else 1e-12
     tiny = float(torch.finfo(v_c.dtype).tiny)
     sqrt_c = math.sqrt(c)
@@ -295,6 +353,8 @@ def poincare_expmap(x: torch.Tensor, v: torch.Tensor, c: float, *, step_scale: f
     comp_dtype = _comp_dtype(orig_dtype)
     x_c = _safe_upcast_lowp(x).to(comp_dtype)
     v_c = _safe_upcast_lowp(v).to(comp_dtype)
+    if x_c.shape[-1] == 0:
+        return _cast_back_lowp(x_c + 0.0 * v_c, orig_dtype)
     step_f = float(step_scale)
     if step_f == 0.0:
         res = _cast_back_lowp(poincare_project(x_c, c, max_scaled=max_scaled), orig_dtype)
@@ -376,7 +436,7 @@ def validate_product_spec(block_slices, block_geoms, block_curvatures, block_wei
                 raise ValueError("Euclidean product block curvature must be 0.0")
             try:
                 bc_f = float(bc)
-            except (TypeError, ValueError) as error:
+            except (TypeError, ValueError, OverflowError) as error:
                 raise ValueError("Euclidean product block curvature must be 0.0") from error
             if not math.isfinite(bc_f) or bc_f != 0.0:
                 raise ValueError(f"Euclidean product block curvature must be 0.0, got {bc!r}")
@@ -384,7 +444,7 @@ def validate_product_spec(block_slices, block_geoms, block_curvatures, block_wei
             raise ValueError("Product block weights must be finite and positive")
         try:
             bw_f = float(bw)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, OverflowError) as error:
             raise ValueError("Product block weights must be finite and positive") from error
         if not math.isfinite(bw_f) or bw_f <= 0:
             raise ValueError("Product block weights must be finite and positive")
@@ -454,9 +514,11 @@ class _IsolateBadRows(torch.autograd.Function):
         bad_val: torch.Tensor,
         is_bad: torch.Tensor,
         nan_grad_mask: torch.Tensor,
+        reduced_last: bool,
         *inputs: torch.Tensor,
     ) -> torch.Tensor:
         ctx.save_for_backward(is_bad, nan_grad_mask)
+        ctx.reduced_last = bool(reduced_last)
         ctx.input_meta = tuple((inp.shape, inp.dtype, inp.device, inp.requires_grad) for inp in inputs)
         return torch.where(is_bad, bad_val, out_clean)
 
@@ -465,21 +527,21 @@ class _IsolateBadRows(torch.autograd.Function):
         is_bad, nan_grad_mask = ctx.saved_tensors
         grad_clean = torch.where(is_bad, torch.zeros_like(grad_out), grad_out)
         sel_nan = nan_grad_mask & (grad_out != 0)
+        if ctx.reduced_last:
+            row_sel = sel_nan.unsqueeze(-1)
+        elif sel_nan.ndim >= 1 and sel_nan.shape[-1] > 0:
+            row_sel = sel_nan.any(dim=-1, keepdim=True)
+        else:
+            row_sel = sel_nan
         in_grads = []
         for shape, dtype, device, req_grad in ctx.input_meta:
             if not req_grad:
                 in_grads.append(None)
                 continue
-            if sel_nan.ndim == len(shape):
-                row_sel = sel_nan.any(dim=-1, keepdim=True) if len(shape) >= 1 and shape[-1] > 0 else sel_nan
-                mask = _reduce_mask_to_shape(row_sel, shape)
-            elif sel_nan.ndim == len(shape) - 1:
-                mask = _reduce_mask_to_shape(sel_nan.unsqueeze(-1), shape)
-            else:
-                mask = _reduce_mask_to_shape(sel_nan, shape)
+            mask = _reduce_mask_to_shape(row_sel, shape)
             zeros = torch.zeros(shape, dtype=dtype, device=device)
             in_grads.append(torch.where(mask, torch.full(shape, torch.nan, dtype=dtype, device=device), zeros))
-        return (grad_clean, None, None, None, *in_grads)
+        return (grad_clean, None, None, None, None, *in_grads)
 
 
 class _IsolateBadPairs(torch.autograd.Function):
@@ -582,7 +644,9 @@ class _ScaledL2Norm(torch.autograd.Function):
             return torch.empty_like(x)
         g = grad_out.unsqueeze(-1) * unit
         nz_go = (grad_out != 0).unsqueeze(-1)
-        bad_grad = torch.where(nz_go, torch.where(torch.isnan(x), x, torch.sign(x) * grad_out.unsqueeze(-1)), torch.zeros_like(x))
+        has_nan_row = torch.isnan(x).any(dim=-1, keepdim=True)
+        inf_grad = torch.where(torch.isinf(x), torch.sign(x) * grad_out.unsqueeze(-1), torch.zeros_like(x))
+        bad_grad = torch.where(nz_go, torch.where(has_nan_row, torch.full_like(x, torch.nan), inf_grad), torch.zeros_like(x))
         return torch.where(bad.unsqueeze(-1), bad_grad, g)
 
 
@@ -605,12 +669,10 @@ def _scaled_euc_dist(left: torch.Tensor, right: torch.Tensor, scale: float) -> t
     l_c = _safe_upcast_lowp(left).to(comp_dtype)
     r_c = _safe_upcast_lowp(right).to(comp_dtype)
     lo_thr = 1e-140 if comp_dtype == torch.float64 else 1e-15
-    hi_thr = 1e140 if comp_dtype == torch.float64 else 1e15
-    if scale < lo_thr or scale > hi_thr:
-        s1 = math.sqrt(scale)
-        out = _ScaledL2Norm.apply((l_c * s1) * s1 - (r_c * s1) * s1)
+    if scale < lo_thr:
+        out = _ScaledL2Norm.apply(_mul_by_pos_float_safe(l_c, scale) - _mul_by_pos_float_safe(r_c, scale))
     else:
-        out = _ScaledL2Norm.apply(l_c - r_c) * scale
+        out = _mul_by_pos_float_safe(_ScaledL2Norm.apply(l_c - r_c), scale)
     return _cast_back_lowp(out, orig_dtype)
 
 
@@ -630,6 +692,9 @@ def lorentz_distance(left: torch.Tensor, right: torch.Tensor, curvature: float =
     log_half_c = 0.5 * math.log(c)
     left_raw = _safe_upcast_lowp(left).to(comp_dtype)
     right_raw = _safe_upcast_lowp(right).to(comp_dtype)
+    if left_raw.shape[-1] == 0:
+        out_shape = torch.broadcast_shapes(left_raw.shape[:-1], right_raw.shape[:-1])
+        return _cast_back_lowp(torch.zeros(out_shape, dtype=comp_dtype, device=left_raw.device), orig_dtype)
     tiny = float(torch.finfo(comp_dtype).tiny)
 
     nan_l = torch.isnan(left_raw.detach()).any(dim=-1)
@@ -761,7 +826,7 @@ def lorentz_distance(left: torch.Tensor, right: torch.Tensor, curvature: float =
 
     out_clean = torch.where(both_near, d_cart, torch.where(use_polar, d_polar, d_direct))
     bad_val = torch.where(pair_nan, torch.full_like(out_clean, torch.nan), torch.full_like(out_clean, torch.inf))
-    out = _IsolateBadRows.apply(out_clean, bad_val, is_bad, pair_nan, left_raw, right_raw)
+    out = _IsolateBadRows.apply(out_clean, bad_val, is_bad, pair_nan, True, left_raw, right_raw)
     return _cast_back_lowp(out, orig_dtype)
 
 
@@ -834,7 +899,11 @@ def _pairwise_l2(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
                 under = (out >= 0) & (out < lo_thr)
                 if under.any():
                     ii, jj = torch.nonzero(under, as_tuple=True)
-                    out[ii, jj] = _ScaledL2Norm.apply(l_c[ii] - r_c[jj])
+                    chunk = max(1, 2_000_000 // max(1, l_c.shape[1]))
+                    for st in range(0, len(ii), chunk):
+                        ci = ii[st:st + chunk]
+                        cj = jj[st:st + chunk]
+                        out[ci, cj] = _ScaledL2Norm.apply(l_c[ci] - r_c[cj])
     return _cast_back_lowp(out, orig_dtype)
 
 
@@ -1013,12 +1082,14 @@ def poincare_to_lorentz(points: torch.Tensor, curvature: float = 1.0, eps: float
     comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(curvature, dtype=comp_dtype)
     pts_raw = _safe_upcast_lowp(points).to(comp_dtype)
+    if pts_raw.shape[-1] == 0:
+        return _cast_back_lowp(pts_raw, orig_dtype)
     bad = (~torch.isfinite(pts_raw.detach())).any(dim=-1, keepdim=True)
     pts = torch.where(bad, torch.zeros_like(pts_raw), pts_raw)
     u2 = safe_clamp_max((math.sqrt(c) * pts).square().sum(dim=-1, keepdim=True), 1.0 - eps)
     out_clean = (2.0 * pts) / safe_clamp_min(1.0 - u2, eps)
     bad_mask = bad.expand_as(out_clean)
-    out = _IsolateBadRows.apply(out_clean, torch.full_like(out_clean, torch.nan), bad_mask, bad_mask, pts_raw)
+    out = _IsolateBadRows.apply(out_clean, torch.full_like(out_clean, torch.nan), bad_mask, bad_mask, False, pts_raw)
     return _cast_back_lowp(out, orig_dtype)
 
 
@@ -1029,6 +1100,8 @@ def lorentz_to_poincare(points: torch.Tensor, curvature: float = 1.0, eps: float
     comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(curvature, dtype=comp_dtype)
     pts_raw = _safe_upcast_lowp(points).to(comp_dtype)
+    if pts_raw.shape[-1] == 0:
+        return _cast_back_lowp(pts_raw, orig_dtype)
     sqrt_c = math.sqrt(c)
     log_half_c = 0.5 * math.log(c)
     tiny = float(torch.finfo(comp_dtype).tiny)
@@ -1050,7 +1123,7 @@ def lorentz_to_poincare(points: torch.Tensor, curvature: float = 1.0, eps: float
     out_big = (p_s / safe_clamp_min(inv_sc_c + t_s, 1.0)) / sqrt_c
     out_clean = torch.where(small, out_small, out_big)
     bad_mask = bad.expand_as(out_clean)
-    out = _IsolateBadRows.apply(out_clean, torch.full_like(out_clean, torch.nan), bad_mask, bad_mask, pts_raw)
+    out = _IsolateBadRows.apply(out_clean, torch.full_like(out_clean, torch.nan), bad_mask, bad_mask, False, pts_raw)
     res = _cast_back_lowp(out, orig_dtype)
     if orig_dtype in (torch.float16, torch.bfloat16):
         res = _clamp_lowp_open_ball(res, c)
@@ -1065,6 +1138,8 @@ def poincare_logmap0(points: torch.Tensor, curvature: float = 1.0, eps: float = 
     c = _check_curvature(curvature, dtype=comp_dtype)
     sqrt_c = math.sqrt(c)
     pts_raw = _safe_upcast_lowp(points).to(comp_dtype)
+    if pts_raw.shape[-1] == 0:
+        return _cast_back_lowp(pts_raw, orig_dtype)
     bad = (~torch.isfinite(pts_raw.detach())).any(dim=-1, keepdim=True)
     pts = torch.where(bad, torch.zeros_like(pts_raw), pts_raw)
     eps_s = 1e-15 if comp_dtype == torch.float64 else 1e-6
@@ -1077,7 +1152,7 @@ def poincare_logmap0(points: torch.Tensor, curvature: float = 1.0, eps: float = 
     factor = torch.where(small, torch.full_like(scaled_clamped, 2.0), 2.0 * torch.atanh(s_safe) / s_safe)
     out_clean = factor * pts
     bad_mask = bad.expand_as(out_clean)
-    out = _IsolateBadRows.apply(out_clean, torch.full_like(out_clean, torch.nan), bad_mask, bad_mask, pts_raw)
+    out = _IsolateBadRows.apply(out_clean, torch.full_like(out_clean, torch.nan), bad_mask, bad_mask, False, pts_raw)
     return _cast_back_lowp(out, orig_dtype)
 
 
@@ -1089,6 +1164,8 @@ def lorentz_logmap0(points: torch.Tensor, curvature: float = 1.0, eps: float = 1
     c = _check_curvature(curvature, dtype=comp_dtype)
     sqrt_c = math.sqrt(c)
     pts_raw = _safe_upcast_lowp(points).to(comp_dtype)
+    if pts_raw.shape[-1] == 0:
+        return _cast_back_lowp(pts_raw, orig_dtype)
     bad = (~torch.isfinite(pts_raw.detach())).any(dim=-1, keepdim=True)
     pts = torch.where(bad, torch.zeros_like(pts_raw), pts_raw)
     eps_s = 1e-15 if comp_dtype == torch.float64 else 1e-6
@@ -1107,7 +1184,7 @@ def lorentz_logmap0(points: torch.Tensor, curvature: float = 1.0, eps: float = 1
     unit = p_s / n_s
     out_clean = torch.where(small, pts, (asinh_val / sqrt_c) * unit)
     bad_mask = bad.expand_as(out_clean)
-    out = _IsolateBadRows.apply(out_clean, torch.full_like(out_clean, torch.nan), bad_mask, bad_mask, pts_raw)
+    out = _IsolateBadRows.apply(out_clean, torch.full_like(out_clean, torch.nan), bad_mask, bad_mask, False, pts_raw)
     return _cast_back_lowp(out, orig_dtype)
 
 
@@ -1143,10 +1220,18 @@ def pairwise_distance(left, right, curvature=None, *, geometry=None, block_spec=
         l_c = _safe_upcast_lowp(left).to(comp_dtype)
         r_c = _safe_upcast_lowp(right).to(comp_dtype)
         slices, geoms, curvs, weights = validate_product_spec(*block_spec, l_c.shape[1], dtype=comp_dtype)
+        lo_thr = 1e-140 if comp_dtype == torch.float64 else 1e-15
         terms = []
         for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
-            dk = pairwise_distance(l_c[:, s:e], r_c[:, s:e], curvature=bc if bg != "euclidean" else None, geometry=bg)
-            terms.append(math.sqrt(float(bw)) * dk)
+            sw = math.sqrt(float(bw))
+            if bg == "euclidean":
+                if sw < lo_thr:
+                    terms.append(_pairwise_l2(_mul_by_pos_float_safe(l_c[:, s:e], sw), _mul_by_pos_float_safe(r_c[:, s:e], sw)))
+                else:
+                    terms.append(_mul_by_pos_float_safe(_pairwise_l2(l_c[:, s:e], r_c[:, s:e]), sw))
+            else:
+                dk = pairwise_distance(l_c[:, s:e], r_c[:, s:e], curvature=bc, geometry=bg)
+                terms.append(_mul_by_pos_float_safe(dk, sw))
         out = _weighted_hypot(terms)
         return _cast_back_lowp(out, orig_dtype)
     raise ValueError(f"Unknown embedding geometry {g!r}")
@@ -1191,7 +1276,7 @@ class _EdgeDistances:
                 else:
                     terms.append(_scaled_euc_dist(lb, rb, math.sqrt(float(bw))))
                     continue
-                terms.append(math.sqrt(float(bw)) * dk)
+                terms.append(_mul_by_pos_float_safe(dk, math.sqrt(float(bw))))
             return _cast_back_lowp(_weighted_hypot(terms), orig_dtype)
         c = self.curvature
         if c is None:
@@ -1254,8 +1339,11 @@ class PoincareEmbedding(_EdgeDistances, hnn.HEmbedding):
             c = float(self.manifold.c().item())
             has_rad = getattr(self, "has_radius_column", False)
             coord_dim = max(1, w.shape[1] - (1 if has_rad else 0))
-            scale = min(0.001, 0.005 / (math.sqrt(c) * math.sqrt(coord_dim)))
-            raw = torch.empty_like(w).uniform_(-scale, scale)
+            finfo = torch.finfo(w.dtype)
+            lo_init = float(finfo.tiny) * 16.0
+            hi_init = float(finfo.max) * 0.25
+            scale = max(lo_init, min(hi_init, min(0.001, 0.005 / (math.sqrt(c) * math.sqrt(coord_dim)))))
+            raw = _mul_by_pos_float_safe(torch.empty_like(w).uniform_(-1.0, 1.0), scale)
             if has_rad:
                 w[:, :-1].copy_(poincare_expmap0(raw[:, :-1], c))
                 w[:, -1].fill_(1.0)
@@ -1293,8 +1381,12 @@ class LorentzEmbedding(_EdgeDistances, torch.nn.Embedding):
             c = float(getattr(self, "_init_c", 1.0))
             has_rad = getattr(self, "has_radius_column", False)
             coord_dim = max(1, self.weight.shape[1] - (1 if has_rad else 0))
-            scale = min(0.01, 0.01 / (math.sqrt(c) * math.sqrt(coord_dim)))
-            self.weight.uniform_(-scale, scale)
+            finfo = torch.finfo(self.weight.dtype)
+            lo_init = float(finfo.tiny) * 16.0
+            hi_init = float(finfo.max) * 0.25
+            scale = max(lo_init, min(hi_init, min(0.01, 0.01 / (math.sqrt(c) * math.sqrt(coord_dim)))))
+            self.weight.uniform_(-1.0, 1.0)
+            self.weight.copy_(_mul_by_pos_float_safe(self.weight, scale))
             if has_rad:
                 self.weight[:, -1].fill_(1.0)
             self._anchor(getattr(self, "root_concept_index", None))
@@ -1345,21 +1437,31 @@ class ProductManifoldEmbedding(_EdgeDistances, torch.nn.Embedding):
 
     def reset_parameters(self):
         with torch.no_grad():
-            self.weight.uniform_(-0.005, 0.005)
+            finfo = torch.finfo(self.weight.dtype)
+            lo_init = float(finfo.tiny) * 16.0
+            hi_init = float(finfo.max) * 0.25
+            self.weight.uniform_(-1.0, 1.0)
+            self.weight.mul_(0.005)
+            curved_bws = [float(bw) for bg, bw in zip(self.block_geoms, self.block_weights) if bg in ("hyperbolic", "lorentz")]
+            max_c_sw = math.sqrt(max(curved_bws)) if curved_bws else 1.0
             for (s, e), bg, bc, bw in zip(self.block_slices, self.block_geoms, self.block_curvatures, self.block_weights):
                 blk = self.weight[:, s:e]
                 width = max(1, e - s)
                 if bg == "hyperbolic":
-                    scale = min(0.005, 0.005 / (math.sqrt(bc) * math.sqrt(width)))
-                    blk.uniform_(-scale, scale)
+                    scale = max(lo_init, min(hi_init, min(0.005, 0.005 / (math.sqrt(bc) * math.sqrt(width)))))
+                    blk.uniform_(-1.0, 1.0)
+                    blk.copy_(_mul_by_pos_float_safe(blk, scale))
                     blk.copy_(poincare_project(blk, bc, max_scaled=0.985))
                 elif bg == "lorentz":
-                    scale = min(0.005, 0.005 / (math.sqrt(bc) * math.sqrt(width)))
-                    blk.uniform_(-scale, scale)
+                    scale = max(lo_init, min(hi_init, min(0.005, 0.005 / (math.sqrt(bc) * math.sqrt(width)))))
+                    blk.uniform_(-1.0, 1.0)
+                    blk.copy_(_mul_by_pos_float_safe(blk, scale))
                 else:
-                    sw = math.sqrt(float(bw))
-                    if sw != 1.0:
-                        blk.div_(max(1e-30, min(1e30, sw)))
+                    sw_eff = math.sqrt(float(bw)) / max_c_sw
+                    if sw_eff != 1.0:
+                        init_sc = hi_init if sw_eff <= 0.005 / hi_init else max(lo_init, min(hi_init, 0.005 / sw_eff))
+                        blk.uniform_(-1.0, 1.0)
+                        blk.copy_(_mul_by_pos_float_safe(blk, init_sc))
             if getattr(self, "has_radius_column", False):
                 self.weight[:, -1].fill_(1.0)
             self._anchor(getattr(self, "root_concept_index", None))
@@ -1377,7 +1479,7 @@ class EuclideanEmbedding(_EdgeDistances, torch.nn.Embedding):
             raise ValueError("Euclidean distance scale must be finite and positive")
         try:
             ds_f = float(distance_scale)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, OverflowError) as error:
             raise ValueError("Euclidean distance scale must be finite and positive") from error
         if not math.isfinite(ds_f) or ds_f <= 0:
             raise ValueError("Euclidean distance scale must be finite and positive")
@@ -1388,10 +1490,13 @@ class EuclideanEmbedding(_EdgeDistances, torch.nn.Embedding):
 
     def reset_parameters(self):
         with torch.no_grad():
-            self.weight.uniform_(-0.001, 0.001)
+            finfo = torch.finfo(self.weight.dtype)
+            lo_init = float(finfo.tiny) * 16.0
+            hi_init = float(finfo.max) * 0.25
             ds = float(getattr(self, "distance_scale", 1.0))
-            if ds != 1.0:
-                self.weight.div_(max(1e-30, min(1e30, ds)))
+            init_sc = hi_init if ds <= 0.001 / hi_init else max(lo_init, min(hi_init, 0.001 / ds))
+            self.weight.uniform_(-1.0, 1.0)
+            self.weight.copy_(_mul_by_pos_float_safe(self.weight, init_sc))
             if getattr(self, "has_radius_column", False):
                 self.weight[:, -1].fill_(1.0)
             self._anchor(getattr(self, "root_concept_index", None))

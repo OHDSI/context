@@ -213,29 +213,43 @@ def _restore_lowp_state_dict(opt: torch.optim.Optimizer, state_dict: dict) -> No
                     cur_state[k] = v.detach().clone().to(dtype=torch.float32).to(device=p.device)
 
 
-def _div_row_safe(x: torch.Tensor, divisor: float, max_out: float) -> torch.Tensor:
-    """Compute x / divisor without float32/MPS overflow or Metal FTZ (handles divisors in [1e-300, 1e300])."""
-    if divisor == 1.0 or x.numel() == 0:
-        return _cap_row_grad(x, 1.0, max_out)
+def _div_row_safe(x: torch.Tensor, divisor: float, max_out: float, *, log_divisor: float | None = None) -> torch.Tensor:
+    """Compute x / divisor without float32/MPS overflow or Metal FTZ (handles arbitrary positive scale/log_divisor)."""
+    if log_divisor is None:
+        if not math.isfinite(divisor) or divisor <= 0.0:
+            raise ValueError(f"divisor must be finite and positive, got {divisor!r}")
+        if divisor == 1.0 or x.numel() == 0:
+            return _cap_row_grad(x, 1.0, max_out)
+        log_d = math.log(divisor)
+    else:
+        if not math.isfinite(log_divisor):
+            raise ValueError(f"log_divisor must be finite, got {log_divisor!r}")
+        if log_divisor == 0.0 or x.numel() == 0:
+            return _cap_row_grad(x, 1.0, max_out)
+        log_d = float(log_divisor)
     fmax = float(torch.finfo(x.dtype).max)
-    if divisor >= 1.0:
-        if divisor <= fmax:
-            if divisor <= fmax / max(1.0, max_out):
-                x = _cap_row_grad(x, 1.0, max_out * divisor)
-            return torch.where(torch.isfinite(x), x / divisor, x)
-        s1 = math.sqrt(divisor)
-        if s1 <= fmax:
-            return _div_row_safe(_div_row_safe(x, s1, max_out), s1, max_out)
-        # Beyond float32^2 (~1e76): any finite x / divisor underflows to 0 cleanly
-        return torch.where(torch.isfinite(x), torch.zeros_like(x), x)
-    # divisor < 1.0 => multiply by inv_d = 1 / divisor > 1.0
-    inv_d = 1.0 / divisor
-    if inv_d <= fmax:
-        return _cap_row_grad(x, inv_d, max_out)
-    s1 = math.sqrt(inv_d)
-    if s1 <= fmax:
-        return _cap_row_grad(_cap_row_grad(x, s1, max_out), s1, max_out)
-    return _cap_row_grad(x, fmax * 0.25, max_out)
+    step = fmax * 0.25
+    log_step = math.log(step)
+    if log_d > 0.0:
+        if log_d > 2.2 * math.log(fmax):
+            return torch.where(torch.isfinite(x), torch.zeros_like(x), x)
+        out = x
+        rem = log_d
+        while rem > log_step:
+            out = torch.where(torch.isfinite(out), out / step, out)
+            rem -= log_step
+        last_d = math.exp(rem)
+        out = torch.where(torch.isfinite(out), out / last_d, out)
+        return _cap_row_grad(out, 1.0, max_out)
+    out = x
+    rem = -log_d
+    for _ in range(12):
+        if rem <= log_step:
+            break
+        out = _cap_row_grad(out, step, max_out)
+        rem -= log_step
+    last_m = step if rem > log_step else math.exp(rem)
+    return _cap_row_grad(out, last_m, max_out)
 
 
 def _cap_row_grad(g: torch.Tensor, inv_scale: float, max_g: float) -> torch.Tensor:
@@ -413,8 +427,9 @@ class ManifoldAdam(torch.optim.Optimizer):
         geom_n = normalize_geometry(geometry)
         if geom_n not in ("euclidean", "hyperbolic", "lorentz", "product"):
             raise ValueError(f"Unsupported ManifoldAdam geometry {geometry!r}")
+        check_dtype = torch.float32 if embedding_param.dtype in (torch.float16, torch.bfloat16) else embedding_param.dtype
         if geom_n in ("hyperbolic", "lorentz"):
-            curv_val = 1.0 if curvature is None else _check_curvature(curvature)
+            curv_val = 1.0 if curvature is None else _check_curvature(curvature, dtype=check_dtype)
         else:
             curv_val = None
         if geom_n == "product" and prod_spec is None:
@@ -427,23 +442,32 @@ class ManifoldAdam(torch.optim.Optimizer):
             for bg, bc, bw in zip(norm_bgeoms, bcurvs, bweights):
                 if bg not in ("euclidean", "hyperbolic", "lorentz"):
                     raise ValueError(f"Unsupported ManifoldAdam product block geometry {bg!r}")
-                norm_bcurvs.append(_check_curvature(bc) if bg in ("hyperbolic", "lorentz") else 0.0)
+                norm_bcurvs.append(_check_curvature(bc, dtype=check_dtype) if bg in ("hyperbolic", "lorentz") else 0.0)
                 if _is_bool(bw) or _is_complex(bw) or getattr(bw, "ndim", 0) != 0:
                     raise ValueError(f"ManifoldAdam block weight must be finite and positive, got {bw!r}")
-                bw_f = float(bw)
+                try:
+                    bw_f = float(bw)
+                except (TypeError, ValueError, OverflowError) as error:
+                    raise ValueError(f"ManifoldAdam block weight must be finite and positive, got {bw!r}") from error
                 if not math.isfinite(bw_f) or bw_f <= 0.0:
                     raise ValueError(f"ManifoldAdam block weight must be finite and positive, got {bw!r}")
                 norm_bweights.append(bw_f)
             prod_spec = (tuple(slices), norm_bgeoms, tuple(norm_bcurvs), tuple(norm_bweights))
         if _is_bool(euc_block_scale) or _is_complex(euc_block_scale) or getattr(euc_block_scale, "ndim", 0) != 0:
             raise ValueError(f"euc_block_scale must be finite and positive, got {euc_block_scale!r}")
-        euc_s = float(euc_block_scale)
+        try:
+            euc_s = float(euc_block_scale)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"euc_block_scale must be finite and positive, got {euc_block_scale!r}") from error
         if not math.isfinite(euc_s) or euc_s <= 0.0:
             raise ValueError(f"euc_block_scale must be finite and positive, got {euc_block_scale!r}")
         if clip_grad_norm is not None:
             if _is_bool(clip_grad_norm) or _is_complex(clip_grad_norm) or getattr(clip_grad_norm, "ndim", 0) != 0:
                 raise ValueError(f"clip_grad_norm must be finite and non-negative, got {clip_grad_norm!r}")
-            cgn = float(clip_grad_norm)
+            try:
+                cgn = float(clip_grad_norm)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(f"clip_grad_norm must be finite and non-negative, got {clip_grad_norm!r}") from error
             if not math.isfinite(cgn) or cgn < 0.0:
                 raise ValueError(f"clip_grad_norm must be finite and non-negative, got {clip_grad_norm!r}")
         else:
@@ -571,8 +595,8 @@ class ManifoldAdam(torch.optim.Optimizer):
                             u_new = poincare_project(u_new, 1.0, max_scaled=self._max_lorentz_scaled)
                         w_c[:, s:e] = u_new * inv_sc
                     else:
-                        euc_s = self._euc_block_scale * math.sqrt(float(bw))
-                        g_u = _div_row_safe(g_blk, euc_s, max_g)
+                        log_euc_s = math.log(self._euc_block_scale) + 0.5 * math.log(float(bw))
+                        g_u = _div_row_safe(g_blk, 1.0, max_g, log_divisor=log_euc_s)
                         if self._clip_grad_norm is not None:
                             g_u = _safe_clip_grad(g_u, self._clip_grad_norm)
                         m = _ensure_state_tensor(state, mk, blk.shape, comp_dtype, blk.device)
@@ -582,7 +606,7 @@ class ManifoldAdam(torch.optim.Optimizer):
                         delta_u = (m / bc1) / ((v / bc2).sqrt().add_(eps))
                         step_u = _cap_row_grad(delta_u, lr_abs, step_cap) * lr_sign
                         step_x_cap = 1e300 if comp_dtype == torch.float64 else 1e37
-                        step_x = _div_row_safe(step_u, euc_s, step_x_cap)
+                        step_x = _div_row_safe(step_u, 1.0, step_x_cap, log_divisor=log_euc_s)
                         w_c[:, s:e] = blk - step_x
                 if self._root_idx is not None:
                     w_c[self._root_idx].zero_()

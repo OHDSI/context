@@ -218,6 +218,7 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             )
         )
         or (valid_ids.dtype.kind not in ("i", "u") and (parent_arr.dtype.kind != valid_ids.dtype.kind or child_arr.dtype.kind != valid_ids.dtype.kind))
+        or (valid_ids.dtype.kind in ("M", "m") and (parent_arr.dtype != valid_ids.dtype or child_arr.dtype != valid_ids.dtype))
     ):
         # Exact Python-level type-safe & precision-safe matching (avoids int64/float64 >2^53 collisions, bool coercion & exotic dtype TypeError)
         def _edge_key(x):
@@ -435,12 +436,15 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
 
 
 def _table(path):
-    is_tsv = Path(path).suffix.lower() in (".tsv", ".tab")
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"Table path is not a regular file: {path}")
+    is_tsv = p.suffix.lower() in (".tsv", ".tab")
     try:
         if is_tsv:
-            return pl.read_csv(path, separator="\t", quote_char=None, infer_schema_length=0)
-        return pl.read_csv(path, separator=",", infer_schema_length=0)
-    except pl.exceptions.PolarsError as error:
+            return pl.read_csv(p, separator="\t", quote_char=None, infer_schema_length=0)
+        return pl.read_csv(p, separator=",", infer_schema_length=0)
+    except (OSError, pl.exceptions.PolarsError) as error:
         raise ValueError(f"Could not read table {path}: {error}") from error
 
 

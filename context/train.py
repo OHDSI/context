@@ -29,7 +29,15 @@ from context.export import concept_labels, export_embedding, file_sha, load_mode
 from context.graph import Graph
 from context.hierarchy import integer_id
 from context.loss import candidate_loss
-from context.model import create_embedding, poincare_project, safe_clamp_max, safe_clamp_min
+from context.model import (
+    _check_curvature,
+    _div_by_pos_float_safe,
+    _mul_by_pos_float_safe,
+    create_embedding,
+    poincare_project,
+    safe_clamp_max,
+    safe_clamp_min,
+)
 from context.stopper import EarlyStopper
 from context.optim import lorentz_adam_post_step_, make_optimizer, poincare_adam_post_step_
 from context.recovery import completed_records, fit_identity, matching_stage, new_stage, publish_file, recover, save_progress
@@ -75,7 +83,10 @@ def build_graph(args):
                                      root=args.root_node_label, scope=scope, name=args.graph_id)
     ids = None
     if scope == "seeds":
-        ids = pl.read_csv(args.concept_id_file or "concept_ids.csv", columns=["conceptId"])["conceptId"]
+        cid_path = Path(args.concept_id_file or "concept_ids.csv")
+        if not cid_path.is_file():
+            raise ValueError(f"Concept ID file is not a regular file: {cid_path}")
+        ids = pl.read_csv(cid_path, columns=["conceptId"])["conceptId"]
     if args.relationship_file_path:
         if args.concept_map is None:
             raise ValueError("OMOP relationships require a concept_map")
@@ -84,6 +95,22 @@ def build_graph(args):
     if scope != "seeds":
         raise ValueError("Use an edge table or a typed OMOP relationship file for whole-taxonomy extraction")
     return Graph.from_omop(args.hierarchy_file_path or "CONCEPT_ANCESTOR.csv", ids, name=args.graph_id)
+
+
+def _safe_finite_float(val):
+    if (
+        isinstance(val, (bool, np.bool_, complex, np.complexfloating))
+        or "bool" in str(getattr(val, "dtype", ""))
+        or "complex" in str(getattr(val, "dtype", ""))
+        or getattr(val, "ndim", 0) != 0
+        or not isinstance(val, (int, float, np.integer, np.floating))
+    ):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _validate(args):
@@ -155,7 +182,7 @@ def _validate(args):
         raise ValueError(f"threads must be a positive integer, got {args.threads!r}")
     for float_field in ("validation_fraction", "learning_rate", "burn_in_lr_divisor", "lr_reduce_factor"):
         val = getattr(args, float_field, None)
-        if not isinstance(val, (int, float, np.integer, np.floating)) or not math.isfinite(float(val)):
+        if _safe_finite_float(val) is None:
             raise ValueError(f"{float_field} must be a finite number, got {val!r}")
     for opt_path in (
         "graph_file", "refit_from", "concept_map", "concept_id_file",
@@ -192,24 +219,11 @@ def _validate(args):
     for float_field, default_v in vars(Args()).items():
         if isinstance(default_v, float):
             fval = getattr(args, float_field, None)
-            if fval is not None:
-                if (
-                    isinstance(fval, (bool, np.bool_, complex, np.complexfloating))
-                    or "complex" in str(getattr(fval, "dtype", ""))
-                    or getattr(fval, "ndim", 0) != 0
-                    or not isinstance(fval, (int, float, np.integer, np.floating))
-                    or not math.isfinite(float(fval))
-                ):
-                    raise ValueError(f"{float_field} must be a finite number, got {fval!r}")
+            if fval is not None and _safe_finite_float(fval) is None:
+                raise ValueError(f"{float_field} must be a finite number, got {fval!r}")
     for opt_float in ("curvature", "euclidean_distance_scale", "landmark_edge_length", "inout_q"):
         val = getattr(args, opt_float, None)
-        if val is not None and (
-            isinstance(val, (bool, np.bool_, complex, np.complexfloating))
-            or "complex" in str(getattr(val, "dtype", ""))
-            or getattr(val, "ndim", 0) != 0
-            or not isinstance(val, (int, float, np.integer, np.floating))
-            or not math.isfinite(float(val))
-        ):
+        if val is not None and _safe_finite_float(val) is None:
             raise ValueError(f"{opt_float} must be a finite number, got {val!r}")
     gparam = getattr(args, "geometry_param", None)
     if gparam is not None:
@@ -234,20 +248,25 @@ def _validate(args):
             f"{args.training_method} supports geometries {names}, got {args.geometry!r}"
         )
     if geom == "product":
-        resolve_product_geometry(args)
+        _, p_geoms, p_curvs, p_weights = resolve_product_geometry(args)
+        for bg, bc, bw in zip(p_geoms, p_curvs, p_weights):
+            if bg in ("hyperbolic", "lorentz"):
+                _check_curvature(bc, dtype=torch.float32)
+            if not (1e-68 <= float(bw) <= 1e68):
+                raise ValueError(f"Product block_weights must lie in [1e-68, 1e68] for float32 training, got {bw!r}")
     elif has_gparam:
         raise ValueError(f"--geometry_param is only supported with --geometry product (got --geometry {args.geometry!r})")
-    if geom in ("hyperbolic", "lorentz", "both") and (
-        args.curvature is None or not isinstance(args.curvature, (int, float, np.integer, np.floating))
-        or not math.isfinite(args.curvature) or args.curvature <= 0
-    ):
-        raise ValueError("Curvature magnitude must be finite and positive")
-    if geom in ("euclidean", "both") and (
-        args.euclidean_distance_scale is None or not isinstance(args.euclidean_distance_scale, (int, float, np.integer, np.floating))
-        or not math.isfinite(args.euclidean_distance_scale)
-        or args.euclidean_distance_scale <= 0
-    ):
-        raise ValueError("euclidean_distance_scale must be finite and positive")
+    if geom in ("hyperbolic", "lorentz", "both"):
+        c_f = _safe_finite_float(args.curvature)
+        if c_f is None or c_f <= 0:
+            raise ValueError("Curvature magnitude must be finite and positive")
+        _check_curvature(c_f, dtype=torch.float32)
+    if geom in ("euclidean", "both"):
+        ds_f = _safe_finite_float(args.euclidean_distance_scale)
+        if ds_f is None or ds_f <= 0:
+            raise ValueError("euclidean_distance_scale must be finite and positive")
+        if not (1e-35 <= ds_f <= 1e35):
+            raise ValueError(f"euclidean_distance_scale must lie in [1e-35, 1e35] for float32 training, got {ds_f!r}")
     if spec.name == "landmark":
         if (cfg.landmarks is not None and cfg.landmarks < 2) or args.embedding_dim < 1:
             raise ValueError("Landmark fitting requires at least two landmarks and a positive embedding dimension")
@@ -295,8 +314,8 @@ def _validate(args):
     if args.edges and (args.vocabulary_id or args.concept_policy or args.snomed_concepts
                        or args.relationship_id != "Is a" or args.relationship_direction != "child_to_parent"):
         raise ValueError("OMOP relationship options require an OMOP input")
-    if args.threads is not None and args.threads < 1:
-        raise ValueError("threads must be positive")
+    if args.threads is not None and not (1 <= int(args.threads) <= 4096):
+        raise ValueError("threads must be between 1 and 4096")
     if args.split_policy not in ("random", "preserve_degrees"):
         raise ValueError("Unknown edge split policy")
     if args.eval_queries < 0 or args.checkpoint_interval < 1:
@@ -685,7 +704,17 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                     t_np[h_rows, 1:1 + n_hard] = np.where(hard_ids != pos_ids, hard_ids, t_np[h_rows, 1:1 + n_hard])
                     targets = torch.from_numpy(t_np)
             optimizer.zero_grad(set_to_none=True)
-            loss = candidate_loss(forward(sources.to(args.device), targets.to(args.device)), temperature=cfg.temperature)
+            dists = forward(sources.to(args.device), targets.to(args.device))
+            prod_max_c_sw = 1.0
+            prod_alpha_w = 1.0
+            if model.geometry == "product":
+                curved_bws = [float(bw) for bg, bw in zip(model.block_geoms, model.block_weights) if bg in ("hyperbolic", "lorentz")]
+                if curved_bws:
+                    prod_max_c_sw = math.sqrt(max(curved_bws))
+                    prod_alpha_w = 1.0 / prod_max_c_sw
+                    if prod_alpha_w != 1.0:
+                        dists = _mul_by_pos_float_safe(dists, prod_alpha_w)
+            loss = candidate_loss(dists, temperature=cfg.temperature)
             loss.backward()
             w_prev = None
             euc_adam_scale = None
@@ -695,8 +724,8 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 if ds_m != 1.0 and model.coordinates().grad is not None:
                     with torch.no_grad():
                         w = model.coordinates()
-                        w.mul_(ds_m)
-                        w.grad.div_(ds_m)
+                        w.copy_(_mul_by_pos_float_safe(w, ds_m))
+                        w.grad.copy_(_div_by_pos_float_safe(w.grad, ds_m))
                     euc_adam_scale = ds_m
             elif args.optimizer == "sgd" and model.geometry == "euclidean" and model.coordinates().grad is not None:
                 ds_m = float(getattr(model, "distance_scale", 1.0))
@@ -705,10 +734,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                         g = model.coordinates().grad
                         if g.is_sparse:
                             g_c = g.coalesce()
-                            g_c.values().div_(ds_m).div_(ds_m)
+                            g_c.values().copy_(_div_by_pos_float_safe(_div_by_pos_float_safe(g_c.values(), ds_m), ds_m))
                             model.coordinates().grad = g_c
                         else:
-                            g.div_(ds_m).div_(ds_m)
+                            g.copy_(_div_by_pos_float_safe(_div_by_pos_float_safe(g, ds_m), ds_m))
             elif args.optimizer == "adam" and model.geometry in ("lorentz", "product"):
                 w_prev = model.coordinates().detach().clone()
                 if model.geometry == "product" and model.coordinates().grad is not None:
@@ -716,10 +745,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                         w = model.coordinates()
                         for (s, e), bg, bw in zip(model.block_slices, model.block_geoms, model.block_weights):
                             if bg == "euclidean":
-                                sw = math.sqrt(float(bw))
+                                sw = math.sqrt(float(bw)) / prod_max_c_sw
                                 if sw != 1.0:
-                                    w[:, s:e].mul_(sw)
-                                    w.grad[:, s:e].div_(sw)
+                                    w[:, s:e].copy_(_mul_by_pos_float_safe(w[:, s:e], sw))
+                                    w.grad[:, s:e].copy_(_div_by_pos_float_safe(w.grad[:, s:e], sw))
                                     prod_euc_adam_scales.append((s, e, sw))
             elif args.optimizer == "sgd" and model.geometry == "lorentz" and model.coordinates().grad is not None:
                 with torch.no_grad():
@@ -743,14 +772,14 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                         elif bg == "lorentz" and bc > 1.0:
                             g[:, s:e].div_(float(bc))
                         elif bg == "euclidean":
-                            sw = math.sqrt(float(bw))
+                            sw = math.sqrt(float(bw)) / prod_max_c_sw
                             if sw != 1.0:
-                                g[:, s:e].div_(sw).div_(sw)
+                                g[:, s:e].copy_(_div_by_pos_float_safe(_div_by_pos_float_safe(g[:, s:e], sw), sw))
             optimizer.step()
             if euc_adam_scale is not None:
                 with torch.no_grad():
                     w = model.coordinates()
-                    w.div_(euc_adam_scale)
+                    w.copy_(_div_by_pos_float_safe(w, euc_adam_scale))
                     if model.root_concept_index is not None:
                         w[model.root_concept_index].zero_()
             if model.geometry == "lorentz":
@@ -767,7 +796,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 with torch.no_grad():
                     w = model.coordinates()
                     for s, e, sw in prod_euc_adam_scales:
-                        w[:, s:e].div_(sw)
+                        w[:, s:e].copy_(_div_by_pos_float_safe(w[:, s:e], sw))
                     for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
                         blk = w[:, s:e]
                         if bg == "hyperbolic":
@@ -794,7 +823,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
         (stage / directory).mkdir(exist_ok=True)
     state = {"burn_completed": 0, "losses": [], "rates": [], "records": [], "kept": [],
              "best_validation": -1.0, "best_epoch": None, "done": False}
-    if (stage / "progress.pt").exists():
+    if (stage / "progress.pt").exists() or (stage / "progress.pt").is_symlink():
         state = recover(stage, model, optimizer, order, negatives, scheduler, stopper)
         if len(state["losses"]) > args.epochs:
             raise ValueError(f"Corrupt recovery checkpoint: {len(state['losses'])} recorded losses exceed args.epochs={args.epochs}")
@@ -931,7 +960,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
 
 
 def _checkpoints(folder, filename):
-    return (path for path in folder.glob("epoch_*") if path.name.endswith("-" + filename))
+    return (
+        path for path in folder.glob("epoch_*")
+        if path.name.endswith("-" + filename) and (path.is_file() or path.is_symlink())
+    )
 
 
 def _checkpoint_path(folder, args, epoch, loss):
@@ -940,8 +972,7 @@ def _checkpoint_path(folder, args, epoch, loss):
     return folder / f"epoch_{epoch}-loss_{loss_str}-{args.model_file}"
 
 
-def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epoch, *, kept=None, prune=True):
-    folder = Path(experiment_folder) / "models"
+def _validate_checkpoint_inputs(args, epoch, average_loss):
     if (
         not isinstance(args.model_file, str) or not args.model_file
         or args.model_file in (".", "..")
@@ -956,7 +987,15 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
         or int(epoch) < 1
     ):
         raise ValueError(f"epoch must be a positive integer, got {epoch!r}")
-    epoch = int(epoch)
+    loss_f = _safe_finite_float(average_loss)
+    if loss_f is None:
+        raise ValueError(f"average_loss must be finite, got {average_loss!r}")
+    return int(epoch), loss_f
+
+
+def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epoch, *, kept=None, prune=True):
+    folder = Path(experiment_folder) / "models"
+    epoch, average_loss = _validate_checkpoint_inputs(args, epoch, average_loss)
     if (
         isinstance(args.save_top, (bool, np.bool_))
         or str(getattr(args.save_top, "dtype", "")) in ("bool", "torch.bool")
@@ -964,13 +1003,6 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
         or args.save_top < 1
     ):
         raise ValueError("save_top must be a positive integer")
-    if (
-        isinstance(average_loss, (bool, np.bool_))
-        or not isinstance(average_loss, (int, float, np.integer, np.floating))
-        or not math.isfinite(float(average_loss))
-    ):
-        raise ValueError(f"average_loss must be finite, got {average_loss!r}")
-    average_loss = float(average_loss)
     if kept is None:
         kept = []
         tail = "-" + args.model_file
@@ -997,6 +1029,7 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
 
 
 def save_single_model(model, args, experiment_folder, epoch, average_loss, loss_per_epoch):
+    epoch, average_loss = _validate_checkpoint_inputs(args, epoch, average_loss)
     path = _checkpoint_path(Path(experiment_folder) / "eval_models", args, epoch, average_loss)
     identical = Path(experiment_folder) / "models" / path.name
     if identical.is_file():

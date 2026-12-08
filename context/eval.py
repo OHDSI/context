@@ -6,8 +6,13 @@ import torch
 from context.methods import normalize_geometry
 from context.model import (
     SUPPORTED_GEOMETRIES,
+    _cast_back_lowp,
     _check_curvature,
+    _comp_dtype,
     _is_bool,
+    _is_complex,
+    _mul_by_pos_float_safe,
+    _safe_upcast_lowp,
     lorentz_logmap0,
     pairwise_distance,
     poincare_logmap0,
@@ -32,18 +37,27 @@ def _check_points(points, curvature, *, geometry=None, has_radius_column=False):
         coords = points
     if g == "hyperbolic" and curvature is not None:
         c = _check_curvature(curvature)
-        # Overflow- and underflow-free open ball test (MPS-safe: never calls .double() on MPS)
-        coords_f = coords.float() if coords.device.type == "mps" else coords.double()
-        scale = coords_f.abs().amax(dim=-1)
-        nonzero = scale > 0
-        if nonzero.any():
-            nz_coords = coords_f[nonzero]
-            nz_scale = scale[nonzero]
-            n_s_sq = (nz_coords / nz_scale.unsqueeze(-1)).square().sum(dim=-1)
-            # Check log(c) + 2*log(scale) + log(n_s_sq) >= 0 (exact across 1e-300..1e300 without overflow/underflow)
-            log_r2 = math.log(c) + 2.0 * torch.log(nz_scale) + torch.log(n_s_sq)
-            if (log_r2 >= 0.0).any():
-                raise ValueError("Coordinates lie outside the open Poincaré ball")
+        if coords.shape[0] > 0 and coords.shape[1] > 0:
+            # Overflow- and underflow-free open ball test (MPS-safe: cancellation-free near-boundary check)
+            coords_f = coords.float() if coords.device.type == "mps" else coords.double()
+            scale = coords_f.abs().amax(dim=-1)
+            nonzero = scale > 0
+            if nonzero.any():
+                nz_coords = coords_f[nonzero]
+                nz_scale = scale[nonzero]
+                n_s_sq = (nz_coords / nz_scale.unsqueeze(-1)).square().sum(dim=-1)
+                log_r2 = math.log(c) + 2.0 * torch.log(nz_scale) + torch.log(n_s_sq)
+                if coords_f.dtype == torch.float32 and 1e-76 <= c <= 1e76:
+                    near = (log_r2 >= -1.0) & (log_r2 <= 1.0)
+                    far_out = log_r2 > 1.0
+                    s1 = c ** 0.25
+                    sc_r = (nz_scale * s1) * s1
+                    near_out = near & ((sc_r.square() * n_s_sq) >= 1.0)
+                    outside = far_out | near_out
+                else:
+                    outside = log_r2 >= 0.0
+                if outside.any():
+                    raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif g == "lorentz" and curvature is not None:
         _check_curvature(curvature)
 
@@ -117,10 +131,32 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
                 part = lorentz_logmap0(blk, curvature=bc)
             else:
                 part = blk
-            parts.append(part if w_f == 1.0 else part * math.sqrt(w_f))
+            if w_f == 1.0:
+                parts.append(part)
+            else:
+                orig_dt = part.dtype
+                comp_dt = _comp_dtype(orig_dt)
+                parts.append(_cast_back_lowp(_mul_by_pos_float_safe(_safe_upcast_lowp(part).to(comp_dt), math.sqrt(w_f)), orig_dt))
         proj = torch.cat(parts, dim=-1)
     else:
-        proj = centers
+        ds_raw = meta.get("distance_scale", 1.0)
+        if ds_raw is None:
+            ds_f = 1.0
+        else:
+            if _is_bool(ds_raw) or _is_complex(ds_raw) or getattr(ds_raw, "ndim", 0) != 0:
+                raise ValueError("Euclidean distance_scale must be finite and positive")
+            try:
+                ds_f = float(ds_raw)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError("Euclidean distance_scale must be finite and positive") from error
+            if not math.isfinite(ds_f) or ds_f <= 0.0:
+                raise ValueError("Euclidean distance_scale must be finite and positive")
+        if ds_f == 1.0:
+            proj = centers
+        else:
+            orig_dt = centers.dtype
+            comp_dt = _comp_dtype(orig_dt)
+            proj = _cast_back_lowp(_mul_by_pos_float_safe(_safe_upcast_lowp(centers).to(comp_dt), ds_f), orig_dt)
     return torch.cat([proj, radii], dim=-1) if radii is not None else proj
 
 
@@ -235,7 +271,7 @@ def evaluate_mean_rank_and_map(dataset, embeddings, num_nodes, batch_size=128, d
     adjacency = dataset.adjacency(directed)
     curv = curvature if g in ("hyperbolic", "lorentz") else None
     pts = embeddings[:, :-1] if has_radius_column else embeddings
-    result = rank_neighbors(pts.detach().cpu().numpy(), adjacency, query_rows(adjacency, query_limit, query_seed),
+    result = rank_neighbors(pts.detach().cpu().double().numpy(), adjacency, query_rows(adjacency, query_limit, query_seed),
                             curv, batch_size=min(32, batch_size), geometry=g, block_spec=block_spec)
     return result["mean_rank"], result["macro_average_precision"]
 

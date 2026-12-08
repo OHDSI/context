@@ -13,7 +13,10 @@ _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _scan(path):
-    return pl.scan_csv(Path(path), separator="\t", quote_char=None, infer_schema_length=0)
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"Taxonomy input path is not a regular file: {path}")
+    return pl.scan_csv(p, separator="\t", quote_char=None, infer_schema_length=0)
 
 
 def _collect_streaming(frame):
@@ -152,9 +155,11 @@ def _sql_execute(connection, sql_qmark, params=()):
         result = connection.execute(text(rebuilt), bind)
         return result, False
     if style == "format":
-        sql = sql_qmark.replace("?", "%s")
+        escaped = sql_qmark.replace("%", "%%") if params else sql_qmark
+        sql = escaped.replace("?", "%s")
     elif style == "pyformat":
-        parts = sql_qmark.split("?")
+        escaped = sql_qmark.replace("%", "%%") if params else sql_qmark
+        parts = escaped.split("?")
         sql = parts[0] + "".join(f"%(p{i})s{part}" for i, part in enumerate(parts[1:]))
         params = {f"p{i}": val for i, val in enumerate(params)}
     elif style == "numeric":
@@ -302,13 +307,15 @@ def sql_omop_taxonomy(
                         f"_ctx_r AS (SELECT vocabulary_id, {norm_expr} AS sr FROM {c_tbl} "
                         f"WHERE {active_sql} AND concept_id IS NOT NULL), "
                         f"_ctx_c AS (SELECT vocabulary_id, "
-                        f"CASE WHEN sr LIKE '%.%' THEN RTRIM(RTRIM(sr, '0'), '.') ELSE sr END AS s FROM _ctx_r)"
+                        f"CASE WHEN sr LIKE ? THEN RTRIM(RTRIM(sr, '0'), '.') ELSE sr END AS s FROM _ctx_r)"
                     )
+                    base_params = ws_params + ("%.%",)
                 else:
                     cte_c = (
                         f"_ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
                         f"WHERE {active_sql} AND concept_id IS NOT NULL)"
                     )
+                    base_params = ws_params
                 if root == 0:
                     sql_txt = (
                         f"WITH {cte_c}, "
@@ -316,7 +323,7 @@ def sql_omop_taxonomy(
                         f"CASE WHEN SUBSTR(s, 1, 1) IN ('+', '-') THEN SUBSTR(s, 2) ELSE s END AS u FROM _ctx_c) "
                         f"SELECT DISTINCT vocabulary_id FROM _ctx_u WHERE u != '' AND LTRIM(u, '0') = ''"
                     )
-                    txt_params = ws_params
+                    txt_params = base_params
                 elif root > 0:
                     sql_txt = (
                         f"WITH {cte_c}, "
@@ -324,14 +331,14 @@ def sql_omop_taxonomy(
                         f"CASE WHEN SUBSTR(s, 1, 1) = '+' THEN SUBSTR(s, 2) ELSE s END AS u FROM _ctx_c) "
                         f"SELECT DISTINCT vocabulary_id FROM _ctx_u WHERE LTRIM(u, '0') = ?"
                     )
-                    txt_params = ws_params + (str(root),)
+                    txt_params = base_params + (str(root),)
                 else:
                     sql_txt = (
                         f"WITH {cte_c} "
                         f"SELECT DISTINCT vocabulary_id FROM _ctx_c "
                         f"WHERE SUBSTR(s, 1, 1) = '-' AND LTRIM(SUBSTR(s, 2), '0') = ?"
                     )
-                    txt_params = ws_params + (str(-root),)
+                    txt_params = base_params + (str(-root),)
                 cur, should_close = _sql_execute(connection, sql_txt, txt_params)
                 try:
                     for r in cur.fetchall():

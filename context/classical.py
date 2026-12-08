@@ -501,10 +501,15 @@ def fit_classical(dataset, args, root, stage):
     origin = points[anchor].copy() if anchor is not None else np.zeros(d, dtype=np.float32)
     with torch.random.fork_rng(devices=[]):
         model = create_embedding(n, d, "euclidean", args.curvature, anchor, args.euclidean_distance_scale)
-    with torch.no_grad():
+    origin64 = origin.astype(np.float64)
+    ds64 = float(model.distance_scale)
+    with torch.no_grad(), np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         for start in range(0, n, 32768):
             block = slice(start, start + 32768)
-            model.coordinates()[block].copy_(torch.from_numpy((points[block] - origin) / model.distance_scale))
+            scaled = ((points[block].astype(np.float64) - origin64) / ds64).astype(np.float32)
+            if not np.isfinite(scaled).all():
+                raise ValueError("Coordinates exceed float32 range after applying euclidean_distance_scale")
+            model.coordinates()[block].copy_(torch.from_numpy(scaled))
     details.update(native_origin=origin.tolist(), numpy_version=np.__version__, scipy_version=scipy.__version__,
                    compute_device=str(args.device) if (parent == "order" and cfg.mode == "vendrov") or (parent == "autoencoder" and cfg.decoder == "cosine_infonce") else "cpu")
     return model.eval(), details

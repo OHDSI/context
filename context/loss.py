@@ -11,7 +11,7 @@ def _check_temperature(temperature) -> float:
         raise ValueError("Softmax temperature must be finite and positive")
     try:
         t = float(temperature)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, OverflowError) as error:
         raise ValueError("Softmax temperature must be finite and positive") from error
     if not math.isfinite(t) or t <= 0:
         raise ValueError("Softmax temperature must be finite and positive")
@@ -49,12 +49,7 @@ def candidate_loss(distances: torch.Tensor, temperature: float = 1.0) -> torch.T
         raise ValueError("Expected [positive edges, 1 + negative samples] distances")
     t = _check_temperature(temperature)
     orig_dtype = distances.dtype
-    comp = _safe_upcast_lowp(distances)
-    half_cap = 1e299 if comp.dtype == torch.float64 else 1e29
-    comp = _clamp_finite(comp, -half_cap, half_cap)
-    diff = comp[:, :1] - comp
-    scaled = _scale_shifted(diff, t)
-    loss = torch.logsumexp(scaled, dim=-1).mean()
+    loss = safe_infonce_loss(-_safe_upcast_lowp(distances), temperature=t, reduction="mean")
     return _cast_back_lowp(loss, orig_dtype)
 
 
@@ -68,12 +63,44 @@ def poincare_embeddings_loss(distances: torch.Tensor, targets: torch.Tensor, tem
     orig_dtype = distances.dtype
     comp = _safe_upcast_lowp(distances)
     half_cap = 1e299 if comp.dtype == torch.float64 else 1e29
-    comp = _clamp_finite(comp, -half_cap, half_cap)
-    offset = comp.min(dim=-1, keepdim=True).values
-    logits = _scale_shifted(offset - comp, t)
+    scores = -_clamp_finite(comp, -half_cap, half_cap)
+    scores_d = scores.detach()
+    is_neg_inf = scores_d == -torch.inf
+    is_pos_inf = scores_d == torch.inf
+    has_nan = torch.isnan(scores_d).any(dim=-1)
+    pos_pinf = (is_pos_inf & targets).any(dim=-1)
+    neg_pinf = (is_pos_inf & (~targets)).any(dim=-1)
+    all_pos_ninf = (is_neg_inf | (~targets)).all(dim=-1)
+    all_neg_ninf = (is_neg_inf | targets).all(dim=-1)
+    both_pinf = pos_pinf & neg_pinf & (~has_nan)
+    all_ninf = all_pos_ninf & all_neg_ninf & (~has_nan)
+    only_pos_pinf = pos_pinf & (~neg_pinf) & (~has_nan)
+    only_neg_pinf = (~pos_pinf) & neg_pinf & (~has_nan)
+    pos_ninf_only = all_pos_ninf & (~all_neg_ninf) & (~neg_pinf) & (~has_nan)
+    bad_row = has_nan | both_pinf | all_ninf | only_pos_pinf | only_neg_pinf | pos_ninf_only
+    scores_safe = torch.where(bad_row.unsqueeze(-1), torch.zeros_like(scores), scores)
+    is_neg_inf_safe = is_neg_inf & (~bad_row.unsqueeze(-1))
+    is_inf_safe = (is_neg_inf | is_pos_inf) & (~bad_row.unsqueeze(-1))
+    has_finite = (~is_inf_safe).any(dim=-1, keepdim=True)
+    finite_max = torch.where(is_inf_safe, torch.full_like(scores_safe, -half_cap), scores_safe).max(dim=-1, keepdim=True).values.detach()
+    shift_ref = torch.where(has_finite, finite_max, torch.zeros_like(finite_max))
+    shifted = scores_safe - shift_ref
+    logits = _scale_shifted(torch.where(is_inf_safe, torch.zeros_like(shifted), shifted), t)
+    logits = logits.masked_fill(is_neg_inf_safe, -torch.inf)
     positive = logits.masked_fill(~targets, -torch.inf)
-    loss = (torch.logsumexp(logits, dim=-1) - torch.logsumexp(positive, dim=-1)).mean()
-    return _cast_back_lowp(loss, orig_dtype)
+    per_row_clean = torch.logsumexp(logits, dim=-1) - torch.logsumexp(positive, dim=-1)
+    bad_val = torch.where(
+        only_pos_pinf,
+        torch.zeros_like(per_row_clean),
+        torch.where(
+            only_neg_pinf | pos_ninf_only,
+            torch.full_like(per_row_clean, torch.inf),
+            torch.full_like(per_row_clean, torch.nan),
+        ),
+    )
+    nan_grad = has_nan | both_pinf | all_ninf
+    per_row = _IsolateBadRows.apply(per_row_clean, bad_val, bad_row, nan_grad, True, comp)
+    return _cast_back_lowp(per_row.mean(), orig_dtype)
 
 
 def poincare_original_loss(distances: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -140,7 +167,7 @@ def safe_infonce_loss(
         ),
     )
     nan_grad = has_nan | both_pinf | all_neg_inf
-    per_row = _IsolateBadRows.apply(per_row_clean, bad_val, bad_row, nan_grad, comp)
+    per_row = _IsolateBadRows.apply(per_row_clean, bad_val, bad_row, nan_grad, True, comp)
     if reduction == "none":
         return per_row
     if reduction == "sum":

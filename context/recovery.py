@@ -108,12 +108,16 @@ def _validate_loaded_optimizer(optimizer, *, has_rad: bool = False, label: str =
     is_rowwise_sgd = isinstance(optimizer, RowWiseSGD)
 
     def _is_finite_real(val) -> bool:
-        return (
-            not isinstance(val, bool)
-            and str(getattr(val, "dtype", "")) not in ("bool", "torch.bool")
-            and isinstance(val, (int, float))
-            and math.isfinite(float(val))
-        )
+        if (
+            isinstance(val, bool)
+            or str(getattr(val, "dtype", "")) in ("bool", "torch.bool")
+            or not isinstance(val, (int, float))
+        ):
+            return False
+        try:
+            return math.isfinite(float(val))
+        except (TypeError, ValueError, OverflowError):
+            return False
 
     param_to_grp = {}
     for grp in optimizer.param_groups:
@@ -202,6 +206,8 @@ def _validate_loaded_optimizer(optimizer, *, has_rad: bool = False, label: str =
                     continue
                 if not isinstance(sv, torch.Tensor):
                     raise ValueError(f"Optimizer state {sk!r} must be a Tensor in {label}, got {type(sv).__name__}")
+                if sv.layout != torch.strided or not sv.is_contiguous():
+                    raise ValueError(f"Optimizer state tensor {sk!r} must be dense contiguous strided in {label}")
                 if not sv.is_floating_point() or not torch.isfinite(sv).all():
                     raise ValueError(f"Invalid optimizer state tensor {sk!r} in {label}")
                 if sk == "exp_avg":
@@ -220,9 +226,12 @@ def _validate_loaded_optimizer(optimizer, *, has_rad: bool = False, label: str =
                         raise ValueError(f"Invalid optimizer disk state {sk!r} in {label}")
             elif sk == "step":
                 if isinstance(sv, torch.Tensor):
+                    valid_step_dtypes = (torch.float32, torch.float64) if is_torch_adam else (torch.int64, torch.float32, torch.float64)
                     if (
-                        sv.ndim != 0
-                        or sv.dtype not in (torch.int64, torch.float32, torch.float64)
+                        sv.layout != torch.strided
+                        or not sv.is_contiguous()
+                        or sv.ndim != 0
+                        or sv.dtype not in valid_step_dtypes
                         or not torch.isfinite(sv).all()
                         or not (0.0 <= float(sv.item()) <= 1e15)
                     ):
@@ -233,7 +242,7 @@ def _validate_loaded_optimizer(optimizer, *, has_rad: bool = False, label: str =
                     if is_torch_adam or not _is_finite_real(sv) or not (0.0 <= float(sv) <= 1e15) or float(sv) != int(sv):
                         raise ValueError(f"Invalid optimizer step value in {label}")
             elif isinstance(sv, torch.Tensor):
-                if sv.is_complex() or sv.dtype == torch.bool or not torch.isfinite(sv).all():
+                if sv.layout != torch.strided or not sv.is_contiguous() or sv.is_complex() or sv.dtype == torch.bool or not torch.isfinite(sv).all():
                     raise ValueError(f"Invalid optimizer state tensor {sk!r} in {label}")
 
 
@@ -264,7 +273,7 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         if not isinstance(saved["model"], dict) or not isinstance(saved["optimizer"], dict):
             raise ValueError("Malformed model or optimizer payload in recovery checkpoint")
         for mk, mv in saved["model"].items():
-            if not isinstance(mv, torch.Tensor) or mv.is_complex() or mv.dtype == torch.bool or not torch.isfinite(mv).all():
+            if not isinstance(mv, torch.Tensor) or mv.layout != torch.strided or mv.is_complex() or mv.dtype == torch.bool or not torch.isfinite(mv).all():
                 raise ValueError(f"Invalid model tensor {mk!r} in recovery checkpoint")
         model.load_state_dict(saved["model"])
         for p_or_b in list(model.parameters()) + list(model.buffers()):
@@ -395,10 +404,41 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         raise ValueError("Corrupt recovery checkpoint state")
     models_root = (stage / "models").resolve()
 
+    def _is_finite_num(val) -> bool:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return False
+        try:
+            return math.isfinite(float(val))
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def _safe_record_entry(r, max_epoch: int) -> bool:
+        if (
+            not isinstance(r, dict)
+            or "epoch" not in r or not (r["epoch"] is None or (type(r["epoch"]) is int and 1 <= r["epoch"] <= max_epoch))
+            or "loss" not in r or not _is_finite_num(r["loss"])
+        ):
+            return False
+        for rk, rv in r.items():
+            if not isinstance(rk, str):
+                return False
+            if rv is None or isinstance(rv, (bool, str)):
+                continue
+            if isinstance(rv, int):
+                if abs(rv) > (1 << 63) - 1:
+                    return False
+                continue
+            if isinstance(rv, float):
+                if not math.isfinite(rv):
+                    return False
+                continue
+            return False
+        return True
+
     def _safe_kept_entry(item, max_epoch: int) -> bool:
         if not (
             isinstance(item, (list, tuple)) and len(item) == 3
-            and not isinstance(item[0], bool) and isinstance(item[0], (int, float)) and math.isfinite(float(item[0]))
+            and _is_finite_num(item[0])
             and type(item[1]) is int and 1 <= item[1] <= max_epoch
             and isinstance(item[2], str) and item[2]
             and item[2].startswith(f"epoch_{item[1]}-")
@@ -418,27 +458,18 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         type(st["burn_completed"]) is not int or st["burn_completed"] < 0
         or type(st["done"]) is not bool
         or not isinstance(st["losses"], list)
-        or not all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x)) for x in st["losses"])
+        or not all(_is_finite_num(x) for x in st["losses"])
         or not isinstance(st["rates"], list)
         or len(st["rates"]) != n_losses
-        or not all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x)) and float(x) > 0 for x in st["rates"])
+        or not all(_is_finite_num(x) and float(x) > 0 for x in st["rates"])
         or not isinstance(st["records"], list)
-        or not all(
-            isinstance(r, dict)
-            and "epoch" in r and (r["epoch"] is None or (type(r["epoch"]) is int and 1 <= r["epoch"] <= n_losses))
-            and "loss" in r and not isinstance(r["loss"], bool) and isinstance(r["loss"], (int, float)) and math.isfinite(float(r["loss"]))
-            for r in st["records"]
-        )
+        or not all(_safe_record_entry(r, n_losses) for r in st["records"])
         or not isinstance(st["kept"], list)
         or not all(_safe_kept_entry(item, n_losses) for item in st["kept"])
         or len({item[1] for item in st["kept"]}) != len(st["kept"])
         or len({item[2] for item in st["kept"]}) != len(st["kept"])
         or any(float(st["kept"][i][0]) > float(st["kept"][i + 1][0]) for i in range(len(st["kept"]) - 1))
-        or (
-            isinstance(st["best_validation"], bool)
-            or not isinstance(st["best_validation"], (int, float))
-            or not math.isfinite(float(st["best_validation"]))
-        )
+        or not _is_finite_num(st["best_validation"])
         or (st["best_epoch"] is not None and (type(st["best_epoch"]) is not int or not (1 <= st["best_epoch"] <= n_losses)))
         or (st["done"] and (not st["losses"] or (not st["kept"] and st["best_epoch"] is None)))
     ):

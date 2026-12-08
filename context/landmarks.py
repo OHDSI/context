@@ -154,21 +154,33 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     rng = np.random.default_rng(args.seed)
     w_init = model.coordinates().detach().cpu().clone()
     if cfg.jitter > 0:
+        lo_f32 = float(torch.finfo(torch.float32).tiny) * 16.0
         if geom == "product":
             for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
-                euc_sc_b = alpha_m * math.sqrt(float(bw))
-                j_blk = (
-                    min(1e15, (0.5 * cfg.jitter) / (math.sqrt(bc) * math.sqrt(max(1, e - s))))
-                    if bg in ("hyperbolic", "lorentz")
-                    else min(1e15, cfg.jitter / max(1e-15, min(1e15, euc_sc_b)))
-                )
+                if bg in ("hyperbolic", "lorentz"):
+                    nat_j = (0.5 * cfg.jitter) / (math.sqrt(bc) * math.sqrt(max(1, e - s)))
+                    if cfg.edge_length is not None:
+                        rms_b = float(w_init[:, s:e].double().square().mean().sqrt().item()) if w_init[:, s:e].numel() else 0.0
+                        j_blk = min(nat_j, cfg.jitter * rms_b) if rms_b > 0.0 else nat_j
+                    else:
+                        j_blk = nat_j
+                    j_blk = max(lo_f32, min(1e35, j_blk))
+                else:
+                    euc_sc_b = max(1e-30, min(1e30, alpha_m * math.sqrt(float(bw))))
+                    j_blk = max(lo_f32, min(1e35, cfg.jitter / euc_sc_b))
                 w_init[:, s:e] = w_init[:, s:e] + torch.from_numpy(rng.normal(0.0, j_blk, size=(n, e - s)).astype(np.float32))
         elif geom in ("hyperbolic", "lorentz"):
-            jit_scale = min(1e15, (0.5 * cfg.jitter) / (math.sqrt(c) * math.sqrt(max(1, w_init.shape[1]))))
+            nat_j = (0.5 * cfg.jitter) / (math.sqrt(c) * math.sqrt(max(1, w_init.shape[1])))
+            if cfg.edge_length is not None:
+                rms_c = float(w_init.double().square().mean().sqrt().item()) if w_init.numel() else 0.0
+                jit_scale = min(nat_j, cfg.jitter * rms_c) if rms_c > 0.0 else nat_j
+            else:
+                jit_scale = nat_j
+            jit_scale = max(lo_f32, min(1e35, jit_scale))
             w_init = w_init + torch.from_numpy(rng.normal(0.0, jit_scale, size=w_init.shape).astype(np.float32))
         else:
-            d_sc = max(1e-30, float(getattr(model, "distance_scale", 1.0)))
-            jit_scale = min(1e15, cfg.jitter / d_sc)
+            d_sc = max(1e-35, min(1e35, float(getattr(model, "distance_scale", 1.0))))
+            jit_scale = max(lo_f32, min(1e35, cfg.jitter / d_sc))
             w_init = w_init + torch.from_numpy(rng.normal(0.0, jit_scale, size=w_init.shape).astype(np.float32))
         if root is not None and model.root_concept_index is not None:
             w_init[root].zero_()
@@ -337,9 +349,9 @@ def fit_coordinates(basis, args, root, dataset=None):
                 alpha_fit = _product_global_scale(prod_spec_fit)
                 for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
                     euc_ds_b = (
-                        max(1e-15, min(1e15, alpha_fit * math.sqrt(float(bw))))
-                        if cfg.edge_length is None
-                        else max(1e-15, min(1e15, math.sqrt(float(bw))))
+                        max(1e-30, min(1e30, alpha_fit * math.sqrt(float(bw))))
+                        if (cfg.edge_length is None or cfg.refine_epochs > 0)
+                        else max(1e-30, min(1e30, math.sqrt(float(bw))))
                     )
                     u_blk, r_blk, blk_len, _, _, _ = _fit_single_block_landmark(
                         basis, e - s, bg, bc, anchor, cfg.edge_length, euc_ds_b if bg == "euclidean" else 1.0

@@ -39,7 +39,10 @@ def refit(args, learning_rates, selection_identity):
             or not isinstance(rate, (int, float, np.integer, np.floating))
         ):
             raise ValueError(f"Expected numeric learning rate, got {rate!r}")
-        rates.append(float(rate))
+        try:
+            rates.append(float(rate))
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"Expected finite numeric learning rate, got {rate!r}") from error
     spec, _ = resolve_method_spec(settings.training_method)
     cfg = resolve_method_config(settings)
     is_direct_contrastive = spec.name == "contrastive" and cfg.pairs == "direct"
@@ -51,7 +54,10 @@ def refit(args, learning_rates, selection_identity):
             raise ValueError("Refit requires a fixed positive learning-rate trace with rates <= 1e35")
         settings = replace(settings, epochs=len(rates))
     _train(settings, rates or None, selection_identity)
-    return json.loads((output_folder(settings, settings.geometry) / "training.json").read_text())
+    out_summary = output_folder(settings, settings.geometry) / "training.json"
+    if not out_summary.is_file():
+        raise ValueError(f"Refit summary is not a regular file: {out_summary}")
+    return json.loads(out_summary.read_text())
 
 
 def refit_selected(selection_folder, args):
@@ -71,9 +77,11 @@ def refit_selected(selection_folder, args):
         raise ValueError("selection_folder must be a valid path string")
     selection_folder = Path(selection_folder).resolve()
     selection_path = selection_folder / "training.json"
+    if not selection_path.is_file():
+        raise ValueError(f"Selection summary is not a regular file: {selection_path}")
     try:
         record = json.loads(selection_path.read_text())
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError(f"Could not read selection summary {selection_path}: {error}") from error
     if not isinstance(record, dict):
         raise ValueError("Malformed selection training.json: expected a JSON object")

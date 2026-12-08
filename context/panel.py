@@ -5,6 +5,7 @@ from importlib.metadata import PackageNotFoundError, version
 from importlib.resources import files
 import json
 from pathlib import Path
+import shutil
 
 from filelock import FileLock
 import numpy as np
@@ -13,7 +14,9 @@ from context.args import Args
 from context.controls import permute_embedding
 from context.export import file_sha, load_embedding
 from context.graph import Graph
+from context.hierarchy import integer_id
 from context.methods import normalize_geometry, resolve_method_spec
+from context.relations import load_extra_relationships, load_lexical_tokens
 from context.train import _validate, graph_for_run, output_folder, train
 
 
@@ -161,23 +164,47 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
     if synonyms_file is not None:
         _validate_path_arg(synonyms_file, "synonyms_file", must_be_file=True)
     if root is not None:
-        if isinstance(root, np.integer) and not isinstance(root, (bool, np.bool_)):
+        if isinstance(root, (bool, np.bool_)):
+            raise ValueError(f"root must be str or int, not bool ({root!r})")
+        if isinstance(root, np.integer):
             root = int(root)
         elif isinstance(root, np.str_):
             root = str(root)
         arms = {name: replace(args, root_node_label=root) for name, args in arms.items()}
         for opts in arms.values():
             _validate(opts)
-    if graph is not None and root is not None:
-        first_arm = next(iter(arms.values()))
-        g_check = Graph.load(graph)
-        try:
-            g_sel = g_check.select(first_arm.graph_id)
-        except KeyError as error:
-            raise ValueError(f"Graph {graph} does not contain graph_id {first_arm.graph_id!r}") from error
-        if not any(type(node) is type(root) and node == root for node in g_sel.nodes()):
-            raise ValueError(f"Root {root!r} is absent from graph {first_arm.graph_id!r}")
-        del g_check, g_sel
+
+    def _prevalidate_graph_and_aux(graph_path_or_obj, *, label_src):
+        g_check = graph_path_or_obj if isinstance(graph_path_or_obj, Graph) else Graph.load(graph_path_or_obj)
+        seen_rel = set()
+        seen_syn = set()
+        for opts in arms.values():
+            try:
+                g_sel = g_check.select(opts.graph_id)
+            except KeyError as error:
+                raise ValueError(f"Graph {label_src} does not contain graph_id {opts.graph_id!r}") from error
+            eff_root = opts.root_node_label
+            if eff_root is not None:
+                nodes = list(g_sel.nodes())
+                if not nodes:
+                    raise ValueError(f"Root {eff_root!r} is absent from graph {opts.graph_id!r}")
+                try:
+                    target_root = str(eff_root) if isinstance(nodes[0], str) else integer_id(eff_root)
+                except ValueError as error:
+                    raise ValueError(f"Root {eff_root!r} is absent from graph {opts.graph_id!r}") from error
+                if not any(not isinstance(node, (bool, np.bool_)) and node == target_root for node in nodes):
+                    raise ValueError(f"Root {eff_root!r} is absent from graph {opts.graph_id!r}")
+            rel_p = str(extra_relationships) if extra_relationships is not None else opts.extra_relationships
+            if rel_p is not None and rel_p not in seen_rel:
+                seen_rel.add(rel_p)
+                load_extra_relationships(rel_p, [])
+            syn_p = str(synonyms_file) if synonyms_file is not None else opts.synonyms_file
+            if syn_p is not None and syn_p not in seen_syn:
+                seen_syn.add(syn_p)
+                load_lexical_tokens(syn_p, [])
+
+    if graph is not None:
+        _prevalidate_graph_and_aux(graph, label_src=graph)
     if any(resolve_method_spec(opts.training_method)[0].name == "walks" for opts in arms.values()):
         try:
             version("gensim")
@@ -187,7 +214,10 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
     output.mkdir(parents=True, exist_ok=True)
     with FileLock(output / ".panel.lock"):
         key = output / "panel.identity"
-        if not key.exists() and any((output / name).exists() for name in (*arms, "panel.json")):
+        if key.exists() or key.is_symlink():
+            if not key.is_file():
+                raise ValueError(f"Panel identity path is not a regular file: {key}")
+        elif any((output / name).exists() for name in (*arms, "panel.json")):
             raise ValueError("Use a new output directory or resume an existing identified panel")
         inputs = None
         extraction = None
@@ -213,6 +243,7 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
             options = replace(first, **raw, **policy, concept_id_file=str(concept_ids) if concept_ids is not None else None)
             graph = output / "taxonomy.pkl"
             cached_graph = graph_for_run(options, graph)
+            _prevalidate_graph_and_aux(cached_graph, label_src=graph)
             extraction, inputs = cached_graph.extraction, cached_graph.source_inputs
             del cached_graph
         graph = Path(graph)
@@ -226,9 +257,15 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         if inputs is not None:
             identity["vocabulary_inputs" if vocabulary is not None else "table_inputs"] = inputs
         signature = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        if key.exists() and key.read_text() != signature:
-            raise ValueError("This directory belongs to a different panel, graph or package version")
+        if key.exists():
+            try:
+                existing_sig = key.read_text()
+            except (OSError, UnicodeDecodeError) as error:
+                raise ValueError(f"Could not read panel identity {key}: {error}") from error
+            if existing_sig != signature:
+                raise ValueError("This directory belongs to a different panel, graph or package version")
         wrote_new_identity = not key.exists()
+        preexisting_arms = {n for n in arms if (output / n).exists()}
         _write_text(key, signature)
         result = {**identity, "settings": spec, "representations": [], "controls": []}
         if extraction is not None:
@@ -245,7 +282,10 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
                 geometries = ("euclidean", "hyperbolic") if geom_req == "both" else (geom_req,)
                 for geometry in geometries:
                     folder = output_folder(opts, geometry)
-                    fit = json.loads((folder / "training.json").read_text())
+                    fit_path = folder / "training.json"
+                    if not fit_path.is_file():
+                        raise ValueError(f"Training summary is not a regular file: {fit_path}")
+                    fit = json.loads(fit_path.read_text())
                     if fit["graph_sha256"] != identity["graph_sha256"]:
                         raise ValueError("The input graph changed during preparation")
                     if opts.validation_fraction:
@@ -261,8 +301,18 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
                         if control["arm"] == name:
                             result["controls"].append(_permutation(source, output, graph, name, geometry, source_sha, control, opts.write_tsv))
         except BaseException:
-            if wrote_new_identity and not result["representations"] and not any((output / n).exists() for n in arms):
-                key.unlink(missing_ok=True)
+            if wrote_new_identity and not result["representations"]:
+                for n in arms:
+                    arm_dir = output / n
+                    if n not in preexisting_arms and arm_dir.is_dir():
+                        has_artifacts = any(
+                            p.is_file() and p.name != ".context.lock"
+                            for p in arm_dir.rglob("*")
+                        )
+                        if not has_artifacts:
+                            shutil.rmtree(arm_dir, ignore_errors=True)
+                if not any((output / n).exists() for n in arms):
+                    key.unlink(missing_ok=True)
             raise
         _write_text(output / "panel.json", json.dumps(result, indent=2, allow_nan=False) + "\n")
         return result

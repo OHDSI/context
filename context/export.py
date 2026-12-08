@@ -414,7 +414,26 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
         erank, erank_ratio = effective_rank(lin)
         manifest["effective_rank"] = round(erank, 3)
         manifest["effective_rank_ratio"] = round(erank_ratio, 4)
-        manifest["exact_collision_frac"] = round(collision_rate(values), 5)
+        v_norm = values.detach().cpu().double().clone()
+        if has_radius and v_norm.shape[1] >= 2:
+            rad_col = v_norm[:, -1:]
+            r_max = float(rad_col.abs().max().item()) if rad_col.numel() else 0.0
+            if math.isfinite(r_max) and r_max > 0.0:
+                rad_col.div_(r_max)
+            c_view = v_norm[:, :-1]
+        else:
+            c_view = v_norm
+        if model.geometry == "product":
+            for s_b, e_b in info["block_slices"]:
+                blk = c_view[:, s_b:e_b]
+                b_max = float(blk.abs().max().item()) if blk.numel() else 0.0
+                if math.isfinite(b_max) and b_max > 0.0:
+                    blk.div_(b_max)
+        else:
+            c_max = float(c_view.abs().max().item()) if c_view.numel() else 0.0
+            if math.isfinite(c_max) and c_max > 0.0:
+                c_view.div_(c_max)
+        manifest["exact_collision_frac"] = round(collision_rate(v_norm), 5)
     try:
         manifest = json.loads(json.dumps(manifest, allow_nan=False))
     except (TypeError, ValueError) as error:
