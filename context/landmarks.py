@@ -60,8 +60,8 @@ def landmark_distances(dataset, root, count, seed):
         bridges = csr_matrix((np.ones(components, dtype=bool), (representatives, np.zeros(components, dtype=int))),
                              shape=(n, 1))
         adjacency = bmat([[adjacency, bridges], [bridges.T, None]], format="csr")
-    if _is_bool(seed) or not isinstance(seed, (int, np.integer)) or int(seed) < 0:
-        raise ValueError("Landmark seed must be a non-negative integer")
+    if _is_bool(seed) or not isinstance(seed, (int, np.integer)) or not (0 <= int(seed) < (1 << 63)):
+        raise ValueError("Landmark seed must be a non-negative 64-bit integer")
     priority = np.random.default_rng(int(seed)).permutation(n)
     pivot = int(priority[0]) if root is None else root
     rows = np.empty(min(count, n), dtype=np.intp)
@@ -165,7 +165,11 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
         if geom == "product"
         else []
     )
-    ref_sw_p = math.sqrt(max(curved_bws_p)) if curved_bws_p else 1.0
+    ref_sw_p = (
+        math.sqrt(max(curved_bws_p))
+        if curved_bws_p
+        else (math.sqrt(max(float(bw) for bw in model.block_weights)) if geom == "product" else 1.0)
+    )
     flat_curved_prod = (
         geom == "product"
         and cfg.edge_length is not None
@@ -174,42 +178,48 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
             for bg, bc in zip(model.block_geoms, model.block_curvatures)
         )
     )
+    if (flat_curved_single or flat_curved_prod) and float(cfg.edge_length) < 1e-30:
+        raise ValueError("landmark_edge_length must be >= 1e-30 for float32 Hydra+ refinement")
     rng = np.random.default_rng(seed_i)
     w_init = model.coordinates().detach().cpu().clone()
     if cfg.jitter > 0:
         lo_f32 = float(torch.finfo(torch.float32).tiny) * 16.0
         if geom == "product":
             for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
+                rms_b = float(w_init[:, s:e].double().square().mean().sqrt().item()) if w_init[:, s:e].numel() else 0.0
                 if bg in ("hyperbolic", "lorentz"):
                     nat_j = (0.5 * cfg.jitter) / (math.sqrt(bc) * math.sqrt(max(1, e - s)))
-                    if cfg.edge_length is not None:
-                        rms_b = float(w_init[:, s:e].double().square().mean().sqrt().item()) if w_init[:, s:e].numel() else 0.0
-                        j_blk = min(nat_j, cfg.jitter * rms_b) if rms_b > 0.0 else nat_j
-                    else:
-                        j_blk = nat_j
-                    j_blk = max(lo_f32, min(1e35, j_blk))
+                    j_blk = min(nat_j, cfg.jitter * rms_b) if (cfg.edge_length is not None and rms_b > 0.0) else nat_j
                 else:
                     if flat_curved_prod:
                         euc_sc_b = max(1e-30, min(1e30, math.sqrt(float(bw)) / ref_sw_p))
-                        rms_b = float(w_init[:, s:e].double().square().mean().sqrt().item()) if w_init[:, s:e].numel() else 0.0
                         j_blk = min(cfg.jitter / euc_sc_b, cfg.jitter * rms_b) if rms_b > 0.0 else (cfg.jitter / euc_sc_b)
                     else:
                         euc_sc_b = max(1e-30, min(1e30, alpha_m * math.sqrt(float(bw))))
                         j_blk = cfg.jitter / euc_sc_b
+                if cfg.edge_length is not None and rms_b > 0.0:
+                    j_blk = min(j_blk, 0.25 * rms_b)
+                    j_blk = min(1e35, max(lo_f32, j_blk) if lo_f32 <= 0.25 * rms_b else j_blk)
+                else:
                     j_blk = max(lo_f32, min(1e35, j_blk))
                 w_init[:, s:e] = w_init[:, s:e] + torch.from_numpy(rng.normal(0.0, j_blk, size=(n, e - s)).astype(np.float32))
         elif geom in ("hyperbolic", "lorentz"):
             nat_j = (0.5 * cfg.jitter) / (math.sqrt(c) * math.sqrt(max(1, w_init.shape[1])))
-            if cfg.edge_length is not None:
-                rms_c = float(w_init.double().square().mean().sqrt().item()) if w_init.numel() else 0.0
-                jit_scale = min(nat_j, cfg.jitter * rms_c) if rms_c > 0.0 else nat_j
+            rms_c = float(w_init.double().square().mean().sqrt().item()) if w_init.numel() else 0.0
+            if cfg.edge_length is not None and rms_c > 0.0:
+                jit_scale = min(nat_j, cfg.jitter * rms_c, 0.25 * rms_c)
+                jit_scale = min(1e35, max(lo_f32, jit_scale) if lo_f32 <= 0.25 * rms_c else jit_scale)
             else:
-                jit_scale = nat_j
-            jit_scale = max(lo_f32, min(1e35, jit_scale))
+                jit_scale = max(lo_f32, min(1e35, nat_j))
             w_init = w_init + torch.from_numpy(rng.normal(0.0, jit_scale, size=w_init.shape).astype(np.float32))
         else:
             d_sc = max(1e-35, min(1e35, float(getattr(model, "distance_scale", 1.0))))
-            jit_scale = max(lo_f32, min(1e35, cfg.jitter / d_sc))
+            rms_e = float(w_init.double().square().mean().sqrt().item()) if w_init.numel() else 0.0
+            if cfg.edge_length is not None and rms_e > 0.0:
+                jit_scale = min(cfg.jitter / d_sc, 0.25 * rms_e)
+                jit_scale = min(1e35, max(lo_f32, jit_scale) if lo_f32 <= 0.25 * rms_e else jit_scale)
+            else:
+                jit_scale = max(lo_f32, min(1e35, cfg.jitter / d_sc))
             w_init = w_init + torch.from_numpy(rng.normal(0.0, jit_scale, size=w_init.shape).astype(np.float32))
         if root is not None and model.root_concept_index is not None:
             w_init[root].zero_()
@@ -254,7 +264,13 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     elif flat_curved_prod:
         el_f = float(cfg.edge_length)
         max_cbw = max(curved_bws_p) if curved_bws_p else 1.0
-        norm_bws = [float(bw) / max_cbw for bw in model.block_weights]
+        log_max_cbw = math.log(max_cbw)
+        norm_bws = []
+        for bw in model.block_weights:
+            log_ratio = math.log(float(bw)) - log_max_cbw
+            if abs(log_ratio) > math.log(1e60):
+                raise ValueError("Product block_weights span exceeds float32 Hydra+ refinement dynamic range")
+            norm_bws.append(math.exp(log_ratio))
         prod_spec_dist = (model.block_slices, model.block_geoms, model.block_curvatures, norm_bws)
         opt_geoms = []
         opt_curvs = []
@@ -263,7 +279,7 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
             if bg in ("hyperbolic", "lorentz") and (max_hops_ref * math.sqrt(float(bc)) * el_f < 1e-3):
                 opt_geoms.append("euclidean")
                 opt_curvs.append(0.0)
-                opt_bws.append((4.0 if bg == "hyperbolic" else 1.0) * bw_n)
+                opt_bws.append(4.0 if bg == "hyperbolic" else 1.0)
             else:
                 opt_geoms.append(bg)
                 opt_curvs.append(bc)
@@ -388,12 +404,15 @@ def _fit_single_block_landmark(basis, dim, geom, curvature, anchor, length, dist
     representatives, group, counts = basis.distance_profiles
     with np.errstate(over="raise", invalid="raise", divide="raise"):
         center, projection = _spectral_projection(basis.hops[:, basis.rows].astype(float) * fit_unit_len, dim, spec_curv)
+        if spec_curv is None and projection.shape[1] == 0 and max_hops > 0:
+            raise ValueError("Coordinates underflowed in landmark spectral projection. Increase landmark_edge_length.")
         root_coordinates = None
         if anchor is not None:
             root_coordinates = _spatial_coordinates(basis.hops[:, anchor], fit_unit_len, center, projection, spec_curv)
         unique_coordinates = np.empty((len(representatives), projection.shape[1]), dtype=np.float32)
         had_nonzero = False
         has_scaled_nonzero = False
+        max_abs_f32 = 0.0
         for start in range(0, len(representatives), 8192):
             block = slice(start, start + 8192)
             points = _spatial_coordinates(basis.hops[:, representatives[block]].T, fit_unit_len, center, projection, spec_curv)
@@ -427,9 +446,13 @@ def _fit_single_block_landmark(basis, dim, geom, curvature, anchor, length, dist
             coordinates[coordinates == 0] = 0.0
             if np.any(coordinates != 0.0):
                 has_scaled_nonzero = True
+                blk_max = float(np.max(np.abs(coordinates)))
+                if blk_max > max_abs_f32:
+                    max_abs_f32 = blk_max
             unique_coordinates[block] = coordinates
-        if had_nonzero and not has_scaled_nonzero:
-            raise ValueError("Coordinates underflowed to zero in float32 precision. Increase landmark_edge_length or adjust euclidean_distance_scale.")
+        f32_tiny = float(np.finfo(np.float32).tiny)
+        if had_nonzero and (not has_scaled_nonzero or max_abs_f32 < f32_tiny):
+            raise ValueError("Coordinates underflowed to zero or subnormal range in float32 precision. Increase landmark_edge_length or adjust euclidean_distance_scale.")
         if anchor is not None:
             unique_coordinates[group[anchor]] = 0.
     return unique_coordinates, projection.shape[1], blk_len, representatives, group, counts
@@ -461,7 +484,7 @@ def fit_coordinates(basis, args, root, dataset=None):
                 prod_spec_fit = (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
                 alpha_fit = _product_global_scale(prod_spec_fit)
                 curved_bws = [float(bw) for bg, bw in zip(model.block_geoms, model.block_weights) if bg in ("hyperbolic", "lorentz")]
-                ref_sw = math.sqrt(max(curved_bws)) if curved_bws else 1.0
+                ref_sw = math.sqrt(max(curved_bws)) if curved_bws else math.sqrt(max(float(bw) for bw in model.block_weights))
                 has_flat_curved = (
                     cfg.edge_length is not None
                     and any(

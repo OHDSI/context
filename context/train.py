@@ -1,6 +1,8 @@
 import json
 import math
+import os
 import shutil
+import tempfile
 import warnings
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -25,7 +27,7 @@ from context.methods import (
 from context.sota import fit_sota, transitive_closure_pairs, validate_sota_settings
 from context.dataset import GraphEdges, GraphEmbeddingDataset
 from context.eval import evaluate_model
-from context.export import concept_labels, export_embedding, file_sha, load_model, save_checkpoint
+from context.export import _atomic_write_text, concept_labels, export_embedding, file_sha, load_model, save_checkpoint
 from context.graph import Graph
 from context.hierarchy import integer_id
 from context.loss import candidate_loss
@@ -285,9 +287,9 @@ def _validate(args):
                         )
                 else:
                     rel_c = alpha_p * (math.sqrt(float(bw)) / math.sqrt(float(bc)))
-                    if rel_c < 1e-30 * (1.0 - tol):
+                    if rel_c < 1e-3 * (1.0 - tol):
                         raise ValueError(
-                            f"Product curved block relative metric scale {rel_c:.3e} must be >= 1e-30 for float32 training"
+                            f"Product curved block relative metric scale {rel_c:.3e} must be >= 1e-3 for float32 training"
                         )
     elif has_gparam:
         raise ValueError(f"--geometry_param is only supported with --geometry product (got --geometry {args.geometry!r})")
@@ -441,6 +443,42 @@ def _csv_safe_row(row):
     return out
 
 
+def _atomic_write_npz(path, **arrays):
+    path = Path(path)
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"Refusing to overwrite symlink or directory: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            np.savez(stream, **arrays)
+        temporary.replace(path)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_csv(path, frame):
+    path = Path(path)
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"Refusing to overwrite symlink or directory: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            frame.write_csv(stream)
+        temporary.replace(path)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def geometry_settings(args, geometry):
     geom = normalize_geometry(geometry)
     root_mode = args.euclidean_root if geom == "euclidean" else "fixed"
@@ -481,8 +519,11 @@ def _source_hashes(args):
 
 
 def graph_for_run(args, path):
+    path = Path(path)
     if args.graph_file:
         return Graph.load(path)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"Graph cache path is not a regular file: {path}")
     if path.exists():
         graph = Graph.load(path)
         if getattr(graph, "source_inputs", None) is None:
@@ -528,7 +569,10 @@ def _train(args, fixed_rates=None, selection_identity=None):
 def _train_geometries(args, fixed_rates, selection_identity):
     folder = Path(args.output_directory) / args.experiment_id
     folder.mkdir(parents=True, exist_ok=True)
-    with FileLock(folder / ".context.lock"):
+    lock_path = folder / ".context.lock"
+    if lock_path.is_symlink() or lock_path.is_dir():
+        raise ValueError(f"Refusing to use symlink or directory as lockfile: {lock_path}")
+    with FileLock(lock_path):
         graph_path = Path(args.graph_file) if args.graph_file else folder / "graph.pkl"
         graph = graph_for_run(args, graph_path)
         graph_digest = file_sha(graph_path)
@@ -643,7 +687,7 @@ def _export_representation(args, dataset, model, details, root, labels, stage, g
                   "selection_identity": selection_identity, "seed": args.seed, **details}
     records, counts = [], {}
     if partition:
-        np.savez(stage / "partitions.npz", train=partition.training, validation=partition.validation, test=partition.test)
+        _atomic_write_npz(stage / "partitions.npz", train=partition.training, validation=partition.validation, test=partition.test)
         provenance["split_sha256"] = file_sha(stage / "partitions.npz")
         metrics = partition.score(model, "validation")
         counts = {"validation_edges": len(partition.validation), "test_edges": len(partition.test),
@@ -659,7 +703,7 @@ def _export_representation(args, dataset, model, details, root, labels, stage, g
     if metrics is not None:
         records.append(_csv_safe_row({**vars(args), **metrics, "evaluation_scope": "validation" if partition else "reconstruction",
                                       "map_score": metrics["macro_average_precision"], "epoch": None}))
-        pl.DataFrame(records).write_csv(stage / "eval_metrics.csv")
+        _atomic_write_csv(stage / "eval_metrics.csv", pl.DataFrame(records))
     export_embedding(stage, model, dataset.concept_ids, labels, None, graph_root_index=root,
                      provenance=provenance, write_tsv=args.write_tsv)
     files = ["embedding.pt", "embedding.json", "vec.tsv", "labels.tsv", "eval_metrics.csv", "partitions.npz"]
@@ -668,7 +712,7 @@ def _export_representation(args, dataset, model, details, root, labels, stage, g
                "training_loss": [], "learning_rates": [], "nodes": dataset.num_nodes, "graph_edges": total_edges,
                "training_edges": dataset.num_edges, "evaluation_records": records, "fit_identity": (stage / "identity").read_text(),
                "output_sha256": {name: file_sha(stage / name) for name in files if (stage / name).exists()}}
-    (stage / "training.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    _atomic_write_text(stage / "training.json", json.dumps(summary, indent=2, allow_nan=False) + "\n")
     return records
 
 
@@ -698,11 +742,6 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
             direct_edge_len = None
             if geom in ("hyperbolic", "lorentz"):
                 direct_edge_len = 6.0 / (max(1.0, math.sqrt(float(args.curvature))) * max_hops_init)
-            elif geom == "product" and prod_spec is not None:
-                curved_cs = [float(bc) for bg, bc in zip(prod_spec[1], prod_spec[2]) if bg != "euclidean"]
-                if curved_cs:
-                    max_sqrt_c = max(math.sqrt(bc) for bc in curved_cs)
-                    direct_edge_len = 6.0 / (max(1.0, max_sqrt_c) * max_hops_init)
             init_pts = _lhydra_init_coords(dataset, basis_init, args.embedding_dim, geom,
                                            float(args.curvature) if geom in ("hyperbolic", "lorentz") else 0.05,
                                            anchor, args.seed, prod_spec=prod_spec, edge_length=direct_edge_len,
@@ -746,15 +785,19 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                     t_np[h_rows, 1:1 + n_hard] = np.where(hard_ids != pos_ids, hard_ids, t_np[h_rows, 1:1 + n_hard])
                     targets = torch.from_numpy(t_np)
             optimizer.zero_grad(set_to_none=True)
-            prod_max_c_sw = 1.0
             prod_alpha_w = 1.0
+            single_unit_scale = False
             if model.geometry == "product":
-                curved_bws = [float(bw) for bg, bw in zip(model.block_geoms, model.block_weights) if bg in ("hyperbolic", "lorentz")]
-                if curved_bws:
-                    prod_max_c_sw = math.sqrt(max(curved_bws))
-                    prod_alpha_w = 1.0 / prod_max_c_sw
+                from context.sota import _product_global_scale
+                prod_alpha_w = _product_global_scale(
+                    (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
+                )
+            elif model.geometry in ("hyperbolic", "lorentz") and model.curvature is not None:
+                single_unit_scale = float(model.curvature.item()) > 1.0
             if prod_alpha_w != 1.0:
                 dists = forward(sources.to(args.device), targets.to(args.device), weight_scale=prod_alpha_w)
+            elif single_unit_scale:
+                dists = forward(sources.to(args.device), targets.to(args.device), unit_scale=True)
             else:
                 dists = forward(sources.to(args.device), targets.to(args.device))
             loss = candidate_loss(dists, temperature=cfg.temperature)
@@ -786,9 +829,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 if model.geometry == "product" and model.coordinates().grad is not None:
                     with torch.no_grad():
                         w = model.coordinates()
+                        log_alpha_w = math.log(prod_alpha_w)
                         for (s, e), bg, bw in zip(model.block_slices, model.block_geoms, model.block_weights):
                             if bg == "euclidean":
-                                sw = math.sqrt(float(bw)) / prod_max_c_sw
+                                sw = math.exp(log_alpha_w + 0.5 * math.log(float(bw)))
                                 if sw != 1.0:
                                     w[:, s:e].copy_(_mul_by_pos_float_safe(w[:, s:e], sw))
                                     w.grad[:, s:e].copy_(_div_by_pos_float_safe(w.grad[:, s:e], sw))
@@ -797,25 +841,28 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 with torch.no_grad():
                     c_l = float(model.curvature.item())
                     if c_l > 1.0:
-                        model.coordinates().grad.div_(c_l)
+                        g_l = model.coordinates().grad
+                        g_l.copy_(_div_by_pos_float_safe(g_l, c_l))
             elif model.geometry == "product" and args.optimizer == "sgd" and model.coordinates().grad is not None:
                 with torch.no_grad():
                     w = model.coordinates()
                     g = w.grad
+                    log_alpha_w = math.log(prod_alpha_w)
                     for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
                         if bg == "hyperbolic":
                             if cfg.riemannian_grad:
                                 blk = w.data[:, s:e]
-                                u2 = safe_clamp_max((math.sqrt(bc) * blk).square().sum(dim=-1, keepdim=True), 1.0 - 1e-4)
+                                u_s = _mul_by_pos_float_safe(blk, math.sqrt(float(bc)))
+                                u2 = safe_clamp_max(u_s.square().sum(dim=-1, keepdim=True), 1.0 - 1e-4)
                                 g[:, s:e].mul_(((1.0 - u2) ** 2) * 0.25)
-                                if bc > 1.0:
-                                    g[:, s:e].div_(float(bc))
-                            elif bc > 1.0:
-                                g[:, s:e].div_(4.0 * float(bc))
-                        elif bg == "lorentz" and bc > 1.0:
-                            g[:, s:e].div_(float(bc))
+                                g[:, s:e].copy_(_div_by_pos_float_safe(g[:, s:e], float(bc)))
+                            else:
+                                g[:, s:e].mul_(0.25)
+                                g[:, s:e].copy_(_div_by_pos_float_safe(g[:, s:e], float(bc)))
+                        elif bg == "lorentz":
+                            g[:, s:e].copy_(_div_by_pos_float_safe(g[:, s:e], float(bc)))
                         elif bg == "euclidean":
-                            sw = math.sqrt(float(bw)) / prod_max_c_sw
+                            sw = math.exp(log_alpha_w + 0.5 * math.log(float(bw)))
                             if sw != 1.0:
                                 g[:, s:e].copy_(_div_by_pos_float_safe(_div_by_pos_float_safe(g[:, s:e], sw), sw))
             optimizer.step()
@@ -844,12 +891,12 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                         blk = w[:, s:e]
                         if bg == "hyperbolic":
                             if w_prev is not None:
-                                poincare_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled=0.985, unit_invariant=False, riemannian_grad=cfg.riemannian_grad)
+                                poincare_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled=0.985, unit_invariant=True, riemannian_grad=cfg.riemannian_grad)
                             else:
                                 blk.copy_(poincare_project(blk, bc, max_scaled=0.985))
                         elif bg == "lorentz":
                             if w_prev is not None:
-                                lorentz_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled_norm=40.0, unit_invariant=False)
+                                lorentz_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled_norm=40.0, unit_invariant=True)
                             else:
                                 blk.copy_(poincare_project(blk, bc, max_scaled=40.0))
                     if model.root_concept_index is not None:
@@ -993,7 +1040,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                   "selection_identity": selection_identity, "method_params": asdict(cfg)}
     split_counts = {}
     if partition:
-        np.savez(stage / "partitions.npz", train=partition.training, validation=partition.validation, test=partition.test)
+        _atomic_write_npz(stage / "partitions.npz", train=partition.training, validation=partition.validation, test=partition.test)
         provenance["split_sha256"] = file_sha(stage / "partitions.npz")
         split_counts = {"training_edges": len(partition.training), "validation_edges": len(partition.validation),
                         "test_edges": len(partition.test), "best_validation_ap": state["best_validation"],
@@ -1002,7 +1049,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
     embedding_hash = export_embedding(stage, selected, dataset.concept_ids, labels, best_epoch,
                                       graph_root_index=root, provenance=provenance, write_tsv=args.write_tsv)
     if records:
-        pl.DataFrame([_csv_safe_row(r) for r in records], infer_schema_length=None).write_csv(stage / "eval_metrics.csv")
+        _atomic_write_csv(stage / "eval_metrics.csv", pl.DataFrame([_csv_safe_row(r) for r in records], infer_schema_length=None))
     files = ["embedding.json", str(best_path.relative_to(stage))]
     if args.write_tsv:
         files.extend(["vec.tsv", "labels.tsv"])
@@ -1018,7 +1065,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                "positives_without_negatives": dataset.skipped_positives, "optimizer": type(optimizer).__name__,
                "evaluation_records": records, "fit_identity": (stage / "identity").read_text(),
                "output_sha256": {"embedding.pt": embedding_hash, **{name: file_sha(stage / name) for name in files}}}
-    (stage / "training.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    _atomic_write_text(stage / "training.json", json.dumps(summary, indent=2, allow_nan=False) + "\n")
     return records
 
 
@@ -1122,6 +1169,10 @@ def save_single_model(model, args, experiment_folder, epoch, average_loss, loss_
 def _publish(stage, destination, model_file):
     if Path(stage).is_symlink() or not Path(stage).is_dir():
         raise ValueError(f"Stage directory is not a regular directory: {stage}")
+    if Path(destination).is_symlink() or not Path(destination).is_dir():
+        raise ValueError(f"Destination directory is not a regular directory: {destination}")
+    # Phase 1: read-only validation of all stage & destination paths before any mutation
+    dir_plan = []
     for name in ("models", "eval_models"):
         src_dir = stage / name
         if src_dir.is_symlink() or (src_dir.exists() and not src_dir.is_dir()):
@@ -1129,25 +1180,39 @@ def _publish(stage, destination, model_file):
         target = destination / name
         if target.is_symlink() or (target.exists() and not target.is_dir()):
             raise ValueError(f"Destination checkpoint directory is not a regular directory: {target}")
-        target.mkdir(exist_ok=True)
         files = list(_checkpoints(src_dir, model_file)) if src_dir.is_dir() else []
         src_root = src_dir.resolve() if src_dir.is_dir() else None
         for path in files:
             if path.is_symlink() or not path.is_file() or (src_root is not None and not path.resolve().is_relative_to(src_root)):
                 raise ValueError(f"Unsafe checkpoint entry in {src_dir}: {path}")
-        names = {p.name for p in files}
-        for path in files:
-            publish_file(path, target / path.name)
-        for old in _checkpoints(target, model_file):
-            if old.name not in names:
-                old.unlink()
-    for name in ("eval_metrics.csv", "partitions.npz", "labels.tsv", "vec.tsv", "embedding.pt", "embedding.json", "training.json"):
+            dst_chk = target / path.name
+            if dst_chk.is_symlink() or dst_chk.is_dir():
+                raise ValueError(f"Destination checkpoint path is not a regular file: {dst_chk}")
+        if target.is_dir():
+            for old in _checkpoints(target, model_file):
+                if old.is_symlink() or old.is_dir():
+                    raise ValueError(f"Unsafe existing checkpoint entry in {target}: {old}")
+        dir_plan.append((target, files))
+    artifact_names = ("eval_metrics.csv", "partitions.npz", "labels.tsv", "vec.tsv", "embedding.pt", "embedding.json", "training.json")
+    file_plan = []
+    for name in artifact_names:
         path = stage / name
         dst = destination / name
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError(f"Stage artifact is not a regular file: {path}")
         if dst.is_symlink() or dst.is_dir():
             raise ValueError(f"Destination artifact path is not a regular file: {dst}")
+        file_plan.append((name, path, dst))
+    # Phase 2: apply validated mutations
+    for target, files in dir_plan:
+        target.mkdir(exist_ok=True)
+        names = {p.name for p in files}
+        for path in files:
+            publish_file(path, target / path.name)
+        for old in _checkpoints(target, model_file):
+            if old.name not in names:
+                old.unlink()
+    for name, path, dst in file_plan:
         if path.is_file():
             publish_file(path, dst)
         elif name in ("eval_metrics.csv", "partitions.npz", "vec.tsv", "labels.tsv"):

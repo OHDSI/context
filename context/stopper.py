@@ -12,21 +12,20 @@ class EarlyStopper:
         self.tolerance = 1e-5
 
     def update(self, loss: float) -> bool:
+        if hasattr(loss, "ndim"):
+            if loss.ndim != 0:
+                raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
+            dt_str = str(getattr(loss, "dtype", "")).lower()
+            if "bool" in dt_str or "complex" in dt_str:
+                raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
+            if hasattr(loss, "item"):
+                loss = loss.item()
         if isinstance(loss, (bool, complex, str, bytes, bytearray)):
             raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
-        if not isinstance(loss, (int, float)):
-            dt_str = str(getattr(loss, "dtype", "")).lower()
-            if "bool" in dt_str or "complex" in dt_str or getattr(loss, "ndim", 0) != 0:
-                raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
-            try:
-                loss_f = float(loss)
-            except (TypeError, ValueError, OverflowError) as error:
-                raise ValueError(f"EarlyStopper loss must be a valid float, got {loss!r}") from error
-        else:
-            try:
-                loss_f = float(loss)
-            except (TypeError, ValueError, OverflowError) as error:
-                raise ValueError(f"EarlyStopper loss must be a valid float, got {loss!r}") from error
+        try:
+            loss_f = float(loss)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"EarlyStopper loss must be a valid float, got {loss!r}") from error
         if math.isnan(loss_f):
             self.counter += 1
             return self.counter >= self.patience

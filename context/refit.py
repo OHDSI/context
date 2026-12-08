@@ -27,7 +27,7 @@ def refit(args, learning_rates, selection_identity):
         raise ValueError("Choose the selected geometry for the full-graph refit")
     if (
         learning_rates is None
-        or isinstance(learning_rates, (str, bytes, Mapping))
+        or isinstance(learning_rates, (str, bytes, bytearray, memoryview, Mapping))
         or getattr(learning_rates, "ndim", 1) == 0
         or not hasattr(learning_rates, "__iter__")
     ):

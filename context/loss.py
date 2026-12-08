@@ -170,6 +170,10 @@ def safe_infonce_loss(
     per_row = _IsolateBadRows.apply(per_row_clean, bad_val, bad_row, nan_grad, True, comp)
     if reduction == "none":
         return per_row
+    if per_row.numel() == 0:
+        # Guard empty reduction on MPS where Tensor.mean() on 0 elements reads uninitialized pool memory
+        zero = per_row.sum()
+        return zero if reduction == "sum" else (zero + float("nan"))
     if reduction == "sum":
         return per_row.sum()
     return per_row.mean()

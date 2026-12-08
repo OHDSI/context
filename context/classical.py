@@ -50,7 +50,14 @@ def validate_settings(args):
         validate_walk_settings(args)
 
 
+def _validate_seed(seed) -> int:
+    if _is_bool(seed) or not isinstance(seed, (int, np.integer)) or not (0 <= int(seed) < (1 << 63)):
+        raise ValueError("seed must be a non-negative 64-bit integer")
+    return int(seed)
+
+
 def _random_features(ids, dimensions, seed, ternary=False):
+    seed = _validate_seed(seed)
     rng = np.random.default_rng(seed)
     order = np.argsort(np.asarray(ids), kind="stable")
     result = np.empty((len(ids), dimensions), dtype=np.float32)
@@ -78,6 +85,7 @@ def _row_l2_norm(mat):
 
 
 def diffusion(dataset, args):
+    _validate_seed(args.seed)
     cfg = resolve_method_config(args)
     fast = cfg.mode == "fastrp"
     adjacency = dataset.adjacency(False) if fast else dataset.adjacency(True).T.tocsr()
@@ -169,6 +177,7 @@ def _vendrov_order_coordinates(dataset, args, cfg):
     """True learned Vendrov et al. (ICLR 2016) Order Embeddings in R_+^d."""
     from context.sota import transitive_closure_pairs
 
+    seed_i = _validate_seed(args.seed)
     dag = transitive_closure_pairs(dataset)
     n, d = dataset.num_nodes, args.embedding_dim
     device = torch.device(args.device)
@@ -178,9 +187,6 @@ def _vendrov_order_coordinates(dataset, args, cfg):
     if not len(anc_all):
         return np.zeros((n, d), dtype=np.float32), {"algorithm": "Vendrov Order Embeddings (ICLR 2016)", "method_params": asdict(cfg)}
 
-    if _is_bool(args.seed) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
-        raise ValueError("seed must be a non-negative 64-bit integer")
-    seed_i = int(args.seed)
     sib_table, sib_len = build_sibling_table(dataset, seed=seed_i, blocked_sorted=dag["blocked_sorted"])
     sib_table_t = torch.from_numpy(sib_table).to(device)
     sib_len_t = torch.from_numpy(sib_len).to(device)
@@ -247,6 +253,7 @@ def _vendrov_order_coordinates(dataset, args, cfg):
 
 
 def order_coordinates(dataset, args):
+    seed_i = _validate_seed(args.seed)
     cfg = resolve_method_config(args, method="order")
     if cfg.mode == "vendrov":
         return _vendrov_order_coordinates(dataset, args, cfg)
@@ -254,7 +261,7 @@ def order_coordinates(dataset, args):
     graph = _directed_graph(dataset.num_nodes, *adjacency.nonzero())
     if not rx.is_directed_acyclic_graph(graph):
         raise ValueError("Topological rank coordinates require an acyclic graph")
-    rng = np.random.default_rng(args.seed)
+    rng = np.random.default_rng(seed_i)
     ranks = np.arange(dataset.num_nodes, dtype=np.float64) / max(1, dataset.num_nodes - 1)
     points = np.empty((dataset.num_nodes, args.embedding_dim), dtype=np.float32)
     for axis in range(args.embedding_dim):
@@ -268,6 +275,7 @@ def order_coordinates(dataset, args):
 
 def ic_tc_svd_coordinates(dataset, args, cfg=None):
     """Closed-form Intrinsic Sánchez Information-Content Weighted Transitive-Closure SVD."""
+    seed_i = _validate_seed(args.seed)
     if cfg is None:
         cfg = resolve_method_config(args)
     n, d = dataset.num_nodes, args.embedding_dim
@@ -308,7 +316,7 @@ def ic_tc_svd_coordinates(dataset, args, cfg=None):
     row_norms = np.sqrt(np.asarray(T.multiply(T).sum(axis=1)).ravel())
     T = sparse.diags(1.0 / np.maximum(row_norms, 1e-8)) @ T
 
-    left, _ = _svd(aslinearoperator(T), d, args.seed, cfg.svd_iterations)
+    left, _ = _svd(aslinearoperator(T), d, seed_i, cfg.svd_iterations)
     pts = np.zeros((n, d), dtype=np.float32)
     pts[:, :left.shape[1]] = left.astype(np.float32)
     if cfg.ic_norm_scale > 0:
@@ -386,6 +394,7 @@ def _normalized_2hop_operator(adjacency, two_hop_weight=0.5):
 
 
 def laplacian_coordinates(adjacency, args):
+    seed_i = _validate_seed(args.seed)
     cfg = resolve_method_config(args, method="laplacian")
     n = adjacency.shape[0]
     degree = np.diff(adjacency.indptr)
@@ -419,7 +428,7 @@ def laplacian_coordinates(adjacency, args):
         operator = LinearOperator(sub.shape, matvec=apply, matmat=apply, dtype=np.float64)
         try:
             eigenvalues, vectors = eigsh(operator, k=rank, which="LA", tol=cfg.tolerance,
-                                         v0=np.random.default_rng(args.seed).normal(size=len(active)),
+                                         v0=np.random.default_rng(seed_i).normal(size=len(active)),
                                          maxiter=cfg.iterations)
         except ArpackNoConvergence as error:
             raise ValueError(f"Laplacian eigensolver converged on {len(error.eigenvalues)}/{rank} axes. Increase spectral_iterations or relax spectral_tolerance.") from error
@@ -434,8 +443,7 @@ def laplacian_coordinates(adjacency, args):
 
 
 def fit_classical(dataset, args, root, stage):
-    if _is_bool(args.seed) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
-        raise ValueError("seed must be a non-negative 64-bit integer")
+    _validate_seed(args.seed)
     spec, _ = resolve_method_spec(args.training_method)
     cfg = resolve_method_config(args)
     parent, method, n, d = spec.name, args.training_method, dataset.num_nodes, args.embedding_dim

@@ -8,6 +8,7 @@ from context.model import (
     _cast_back_lowp,
     _check_curvature,
     _clamp_lowp_open_ball,
+    _div_by_pos_float_safe,
     _is_bool,
     _is_complex,
     poincare_euc_to_tangent,
@@ -40,13 +41,28 @@ class RowWiseSGD(torch.optim.Optimizer):
             if weights.grad is None:
                 continue
             lr = group["lr"]
-            eff_lr = lr / damp
+            is_lowp = weights.dtype in (torch.float16, torch.bfloat16)
+            comp_dt = torch.float32 if is_lowp else weights.dtype
+
+            def _poincare_step(pts: torch.Tensor, grad_v: torch.Tensor) -> torch.Tensor:
+                if damp > 1.0 or is_lowp:
+                    pts_c = pts.to(comp_dt)
+                    g_c = grad_v.to(comp_dt)
+                    tan = poincare_euc_to_tangent(pts_c, g_c, c_val)
+                    if damp > 1.0:
+                        tan = _div_by_pos_float_safe(tan, damp)
+                    out_c = poincare_expmap(pts_c, tan, c_val, step_scale=-lr)
+                    out_t = _cast_back_lowp(out_c, weights.dtype)
+                    return _clamp_lowp_open_ball(out_t, c_val) if is_lowp else out_t
+                tan = poincare_euc_to_tangent(pts, grad_v, c_val)
+                return poincare_expmap(pts, tan, c_val, step_scale=-lr)
+
             if weights.grad.is_sparse:
                 gradient = weights.grad.coalesce()
                 rows = gradient.indices()[0]
                 values = gradient.values()
                 if c_val is None:
-                    if weights.dtype in (torch.float16, torch.bfloat16):
+                    if is_lowp:
                         cur = weights.index_select(0, rows).float()
                         upd = cur - float(lr) * values.float()
                         weights.index_copy_(0, rows, _cast_back_lowp(upd, weights.dtype))
@@ -56,31 +72,27 @@ class RowWiseSGD(torch.optim.Optimizer):
                     points = weights.index_select(0, rows)
                     c_pts, r_pts = points[:, :-1], points[:, -1:]
                     c_val_g, r_val_g = values[:, :-1], values[:, -1:]
-                    tangent = poincare_euc_to_tangent(c_pts, c_val_g, c_val)
-                    r_upd = _cast_back_lowp(r_pts.float() - float(lr) * r_val_g.float(), weights.dtype) if weights.dtype in (torch.float16, torch.bfloat16) else (r_pts - lr * r_val_g)
-                    updated = torch.cat([poincare_expmap(c_pts, tangent, c_val, step_scale=-eff_lr), r_upd], dim=-1)
+                    r_upd = _cast_back_lowp(r_pts.float() - float(lr) * r_val_g.float(), weights.dtype) if is_lowp else (r_pts - lr * r_val_g)
+                    updated = torch.cat([_poincare_step(c_pts, c_val_g), r_upd], dim=-1)
                     weights.index_copy_(0, rows, updated)
                 else:
                     points = weights.index_select(0, rows)
-                    tangent = poincare_euc_to_tangent(points, values, c_val)
-                    weights.index_copy_(0, rows, poincare_expmap(points, tangent, c_val, step_scale=-eff_lr))
+                    weights.index_copy_(0, rows, _poincare_step(points, values))
             else:
                 values = weights.grad
                 if c_val is None:
-                    if weights.dtype in (torch.float16, torch.bfloat16):
+                    if is_lowp:
                         weights.copy_(_cast_back_lowp(weights.float() - float(lr) * values.float(), weights.dtype))
                     else:
                         weights.add_(values, alpha=-lr)
                 elif self.has_radius_column:
                     c_pts, r_pts = weights[:, :-1], weights[:, -1:]
                     c_val_g, r_val_g = values[:, :-1], values[:, -1:]
-                    tangent = poincare_euc_to_tangent(c_pts, c_val_g, c_val)
-                    weights[:, :-1].copy_(poincare_expmap(c_pts, tangent, c_val, step_scale=-eff_lr))
-                    r_upd = _cast_back_lowp(r_pts.float() - float(lr) * r_val_g.float(), weights.dtype) if weights.dtype in (torch.float16, torch.bfloat16) else (r_pts - lr * r_val_g)
+                    weights[:, :-1].copy_(_poincare_step(c_pts, c_val_g))
+                    r_upd = _cast_back_lowp(r_pts.float() - float(lr) * r_val_g.float(), weights.dtype) if is_lowp else (r_pts - lr * r_val_g)
                     weights[:, -1:].copy_(r_upd)
                 else:
-                    tangent = poincare_euc_to_tangent(weights, values, c_val)
-                    weights.copy_(poincare_expmap(weights, tangent, c_val, step_scale=-eff_lr))
+                    weights.copy_(_poincare_step(weights, values))
             if self._root_idx is not None:
                 if self.has_radius_column:
                     weights[self._root_idx, :-1].zero_()
@@ -110,11 +122,13 @@ def poincare_adam_post_step_(
     max_step = 1e140 if comp_dtype == torch.float64 else 1e30
     delta_s = _cap_row_grad(delta_e, 1.0 / scale_div, max_step)
     if riemannian_grad:
-        u2 = safe_clamp_max((sqrt_c * xp).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
+        xp_proj = poincare_project(xp, c, max_scaled=max_scaled)
+        u2 = safe_clamp_max((sqrt_c * xp_proj).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
         v = (0.5 * (1.0 - u2)) * delta_s
-        x_new = poincare_project(poincare_expmap(xp, v, c, max_scaled=max_scaled), c, max_scaled=max_scaled)
+        x_new = poincare_project(poincare_expmap(xp_proj, v, c, max_scaled=max_scaled), c, max_scaled=max_scaled)
     else:
-        u_new = poincare_project(sqrt_c * xp + _cap_row_grad(delta_e, sqrt_c / scale_div, 1e10), 1.0, max_scaled=max_scaled)
+        xp_proj = poincare_project(xp, c, max_scaled=max_scaled)
+        u_new = poincare_project(sqrt_c * xp_proj + _cap_row_grad(delta_e, sqrt_c / scale_div, 1e10), 1.0, max_scaled=max_scaled)
         x_new = u_new / sqrt_c
     if root_idx is not None:
         x_new[root_idx].zero_()
@@ -143,8 +157,9 @@ def lorentz_adam_post_step_(
     scale_div = sqrt_c if unit_invariant else max(1.0, sqrt_c)
     max_step = 1e140 if comp_dtype == torch.float64 else 1e30
     if max_scaled_norm is not None:
+        zp_proj = poincare_project(zp, c, max_scaled=float(max_scaled_norm))
         u_new = poincare_project(
-            sqrt_c * zp + _cap_row_grad(delta_e, sqrt_c / scale_div, 1e10),
+            sqrt_c * zp_proj + _cap_row_grad(delta_e, sqrt_c / scale_div, 1e10),
             1.0,
             max_scaled=float(max_scaled_norm),
         )
@@ -343,62 +358,62 @@ class _PoincareProjectedAdam(torch.optim.Optimizer):
                 if p.grad is None or p.ndim != 2 or p.shape[1] == 0:
                     continue
                 g_full = p.grad.to_dense() if p.grad.is_sparse else p.grad
-                has_rad = self._has_radius and p.shape[1] >= 2
+                has_rad = self._has_radius and p.shape[1] >= 1
                 x = p.data[:, :-1] if has_rad else p.data
                 g_x = g_full[:, :-1] if has_rad else g_full
-                if x.shape[1] == 0:
+                if x.shape[1] == 0 and not has_rad:
                     continue
                 comp_dtype = torch.float32 if p.dtype in (torch.float16, torch.bfloat16) else p.dtype
                 max_g = 1e140 if comp_dtype == torch.float64 else 1e18
                 step_cap = 1e140 if comp_dtype == torch.float64 else 1e30
-                x_c = x.to(comp_dtype)
-                g_c = g_x.to(comp_dtype)
                 state = self.state[p]
                 if "step" not in state:
                     state["step"] = 0
-                exp_avg = _ensure_state_tensor(state, "exp_avg", x_c.shape, comp_dtype, x_c.device)
-                exp_avg_sq = _ensure_state_tensor(state, "exp_avg_sq", (x_c.shape[0], 1), comp_dtype, x_c.device)
-                if has_rad:
-                    r_m = _ensure_state_tensor(state, "r_exp_avg", (x_c.shape[0], 1), comp_dtype, x_c.device)
-                    r_v = _ensure_state_tensor(state, "r_exp_avg_sq", (x_c.shape[0], 1), comp_dtype, x_c.device)
                 state["step"] += 1
                 step_i = state["step"]
                 bc1 = 1.0 - beta1 ** step_i
                 bc2 = 1.0 - beta2 ** step_i
-                u2 = safe_clamp_max((sqrt_c * x_c).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
-                inv_lambda = 0.5 * (1.0 - u2)
-                g_r_raw = inv_lambda * g_c
-                # Prevent inner_g = ||g_r_raw||^2 from overflowing float32 at huge gradients / c=1e38
-                fin_r = torch.isfinite(g_r_raw).all(dim=-1, keepdim=True)
-                r_scale = torch.where(fin_r, g_r_raw, torch.zeros_like(g_r_raw)).abs().amax(dim=-1, keepdim=True)
-                row_cap = max_g / math.sqrt(max(1, x_c.shape[1]))
-                over = fin_r & (r_scale > row_cap)
-                if over.any():
-                    safe_rs = torch.where(over, r_scale, torch.ones_like(r_scale))
-                    factor = torch.where(over, row_cap / safe_rs, torch.ones_like(r_scale))
-                    g_c = g_c * factor
-                    g_r_raw = g_r_raw * factor
-                g_r = inv_lambda * g_r_raw
-                exp_avg.mul_(beta1).add_(g_r, alpha=1.0 - beta1)
-                inner_g = g_r_raw.square().sum(dim=-1, keepdim=True)
-                exp_avg_sq.mul_(beta2).add_(inner_g, alpha=1.0 - beta2)
-                denom = (exp_avg_sq / bc2).sqrt().add_(eps)
-                direction = (exp_avg / bc1) / denom
-                if eff_lr != 0.0:
-                    x_new = poincare_expmap(x_c, direction, c, step_scale=-eff_lr)
-                else:
-                    x_new = poincare_project(x_c, c)
-                u2_new = safe_clamp_max((sqrt_c * x_new).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
-                inv_lambda_new = 0.5 * (1.0 - u2_new)
-                exp_avg.mul_(inv_lambda_new / inv_lambda)
-                if self._root_idx is not None:
-                    x_new[self._root_idx].zero_()
-                    exp_avg[self._root_idx].zero_()
-                x_res = _cast_back_lowp(x_new, p.dtype)
-                if p.dtype in (torch.float16, torch.bfloat16):
-                    x_res = _clamp_lowp_open_ball(x_res, c)
-                x.copy_(x_res)
+                if x.shape[1] > 0:
+                    x_c = x.to(comp_dtype)
+                    g_c = g_x.to(comp_dtype)
+                    exp_avg = _ensure_state_tensor(state, "exp_avg", x_c.shape, comp_dtype, x_c.device)
+                    exp_avg_sq = _ensure_state_tensor(state, "exp_avg_sq", (x_c.shape[0], 1), comp_dtype, x_c.device)
+                    u2 = safe_clamp_max((sqrt_c * poincare_project(x_c, c)).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
+                    inv_lambda = 0.5 * (1.0 - u2)
+                    g_r_raw = inv_lambda * g_c
+                    # Prevent inner_g = ||g_r_raw||^2 from overflowing float32 at huge gradients / c=1e38
+                    fin_r = torch.isfinite(g_r_raw).all(dim=-1, keepdim=True)
+                    r_scale = torch.where(fin_r, g_r_raw, torch.zeros_like(g_r_raw)).abs().amax(dim=-1, keepdim=True)
+                    row_cap = max_g / math.sqrt(max(1, x_c.shape[1]))
+                    over = fin_r & (r_scale > row_cap)
+                    if over.any():
+                        safe_rs = torch.where(over, r_scale, torch.ones_like(r_scale))
+                        factor = torch.where(over, row_cap / safe_rs, torch.ones_like(r_scale))
+                        g_c = g_c * factor
+                        g_r_raw = g_r_raw * factor
+                    g_r = inv_lambda * g_r_raw
+                    exp_avg.mul_(beta1).add_(g_r, alpha=1.0 - beta1)
+                    inner_g = g_r_raw.square().sum(dim=-1, keepdim=True)
+                    exp_avg_sq.mul_(beta2).add_(inner_g, alpha=1.0 - beta2)
+                    denom = (exp_avg_sq / bc2).sqrt().add_(eps)
+                    direction = (exp_avg / bc1) / denom
+                    if eff_lr != 0.0:
+                        x_new = poincare_expmap(x_c, direction, c, step_scale=-eff_lr)
+                    else:
+                        x_new = poincare_project(x_c, c)
+                    u2_new = safe_clamp_max((sqrt_c * x_new).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
+                    inv_lambda_new = 0.5 * (1.0 - u2_new)
+                    exp_avg.mul_(inv_lambda_new / inv_lambda)
+                    if self._root_idx is not None:
+                        x_new[self._root_idx].zero_()
+                        exp_avg[self._root_idx].zero_()
+                    x_res = _cast_back_lowp(x_new, p.dtype)
+                    if p.dtype in (torch.float16, torch.bfloat16):
+                        x_res = _clamp_lowp_open_ball(x_res, c)
+                    x.copy_(x_res)
                 if has_rad:
+                    r_m = _ensure_state_tensor(state, "r_exp_avg", (p.shape[0], 1), comp_dtype, p.device)
+                    r_v = _ensure_state_tensor(state, "r_exp_avg_sq", (p.shape[0], 1), comp_dtype, p.device)
                     r_c = p.data[:, -1:].to(comp_dtype)
                     gr_c = _cap_row_grad(g_full[:, -1:].to(comp_dtype), 1.0, max_g)
                     r_m.mul_(beta1).add_(gr_c, alpha=1.0 - beta1)
@@ -435,6 +450,7 @@ class ManifoldAdam(torch.optim.Optimizer):
         root_idx: int | None = None,
         clip_grad_norm: float | None = 2.0,
         euc_block_scale: float = 1.0,
+        has_radius_column: bool = False,
     ):
         geom_n = normalize_geometry(geometry)
         if geom_n not in ("euclidean", "hyperbolic", "lorentz", "product"):
@@ -494,6 +510,7 @@ class ManifoldAdam(torch.optim.Optimizer):
         self._root_idx = root_idx
         self._clip_grad_norm = cgn
         self._euc_block_scale = euc_s
+        self._has_radius = bool(has_radius_column)
         params = [embedding_param] + [p for p in extra_params if p is not embedding_param]
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps})
 
@@ -533,7 +550,7 @@ class ManifoldAdam(torch.optim.Optimizer):
                 bc1 = 1.0 - beta1 ** step_i
                 bc2 = 1.0 - beta2 ** step_i
 
-                if p is not self._emb_param or p.ndim != 2 or (self._geometry == "euclidean" and self._euc_block_scale == 1.0):
+                if p is not self._emb_param or p.ndim != 2 or (self._geometry == "euclidean" and self._euc_block_scale == 1.0 and not self._has_radius):
                     m = _ensure_state_tensor(state, "exp_avg", p.shape, comp_dtype, p.device)
                     v = _ensure_state_tensor(state, "exp_avg_sq", p.shape, comp_dtype, p.device)
                     g_c = _cap_row_grad(g_full.to(comp_dtype), 1.0, max_g)
@@ -549,10 +566,18 @@ class ManifoldAdam(torch.optim.Optimizer):
                     p.data.copy_(_cast_back_lowp(p_new, p.dtype))
                     continue
 
-                w_c = p.data.to(comp_dtype)
-                g_all = g_full.to(comp_dtype)
-                blocks = self._blocks(p.shape[1])
+                if p.shape[1] == 0:
+                    continue
+                has_rad = self._has_radius and p.shape[1] >= 1
+                coord_w = p.shape[1] - 1 if has_rad else p.shape[1]
+                w_all = p.data.to(comp_dtype)
+                g_all_full = g_full.to(comp_dtype)
+                w_c = w_all[:, :coord_w]
+                g_all = g_all_full[:, :coord_w]
+                blocks = self._blocks(coord_w) if coord_w > 0 else []
                 for b_idx, ((s, e), bg, bc, bw) in enumerate(blocks):
+                    if e <= s:
+                        continue
                     blk = w_c[:, s:e]
                     g_blk = g_all[:, s:e]
                     mk = f"m_{b_idx}"
@@ -560,7 +585,8 @@ class ManifoldAdam(torch.optim.Optimizer):
                     if bg == "hyperbolic":
                         sqrt_c = math.sqrt(float(bc))
                         inv_sc = 1.0 / sqrt_c
-                        u = sqrt_c * blk
+                        blk_proj = poincare_project(blk, float(bc), max_scaled=self._max_poincare_scaled)
+                        u = sqrt_c * blk_proj
                         g_u = _cap_row_grad(g_blk, inv_sc, max_g)
                         if self._clip_grad_norm is not None:
                             g_u = _safe_clip_grad(g_u, self._clip_grad_norm)
@@ -583,7 +609,7 @@ class ManifoldAdam(torch.optim.Optimizer):
                                     max_scaled=self._max_poincare_scaled,
                                 )
                             else:
-                                u_new = poincare_project(u, 1.0, max_scaled=self._max_poincare_scaled)
+                                u_new = u
                         else:
                             step_u = _cap_row_grad(delta_u, lr_abs, 1e10) * lr_sign
                             u_new = poincare_project(u - step_u, 1.0, max_scaled=self._max_poincare_scaled)
@@ -629,12 +655,24 @@ class ManifoldAdam(torch.optim.Optimizer):
                         w_hi = _cap_row_grad((0.5 * blk) - (0.5 * step_x), 2.0, fmax_c * 0.999)
                         w_lo = torch.where(near_max, torch.zeros_like(blk), blk) - torch.where(near_max, torch.zeros_like(step_x), step_x)
                         w_c[:, s:e] = torch.where(near_max, w_hi, w_lo)
-                if self._root_idx is not None:
+                if self._root_idx is not None and coord_w > 0:
                     w_c[self._root_idx].zero_()
-                p.data.copy_(_cast_back_lowp(w_c, p.dtype))
+                if has_rad:
+                    r_m = _ensure_state_tensor(state, "r_exp_avg", (p.shape[0], 1), comp_dtype, p.device)
+                    r_v = _ensure_state_tensor(state, "r_exp_avg_sq", (p.shape[0], 1), comp_dtype, p.device)
+                    r_c = w_all[:, -1:]
+                    gr_c = _cap_row_grad(g_all_full[:, -1:], 1.0, max_g)
+                    if self._clip_grad_norm is not None:
+                        gr_c = _safe_clip_grad(gr_c, self._clip_grad_norm)
+                    r_m.mul_(beta1).add_(gr_c, alpha=1.0 - beta1)
+                    r_v.mul_(beta2).add_(gr_c.square(), alpha=1.0 - beta2)
+                    r_delta = (r_m / bc1) / ((r_v / bc2).sqrt().add_(eps))
+                    r_step = _cap_row_grad(r_delta, lr_abs, step_cap) * lr_sign
+                    w_all[:, -1:] = r_c - r_step
+                p.data.copy_(_cast_back_lowp(w_all, p.dtype))
                 if p.dtype in (torch.float16, torch.bfloat16) and self._max_poincare_scaled < 1.0:
                     for (s, e), bg, bc, _ in blocks:
-                        if bg == "hyperbolic":
+                        if bg == "hyperbolic" and e > s:
                             p.data[:, s:e].copy_(_clamp_lowp_open_ball(p.data[:, s:e], float(bc)))
         return loss
 
@@ -689,6 +727,7 @@ def make_optimizer(model, args, rate):
                 max_lorentz_scaled=40.0,
                 root_idx=getattr(model, "root_concept_index", None),
                 euc_block_scale=float(getattr(model, "distance_scale", 1.0)) if model.geometry == "euclidean" else 1.0,
+                has_radius_column=bool(getattr(model, "has_radius_column", False)),
             )
         return RowWiseSGD(model, rate, curvature_damp=False)
     else:

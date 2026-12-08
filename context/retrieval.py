@@ -178,6 +178,15 @@ def _lorentz_sinh_half_np(left, right, c, tl=None, tr=None):
             tu_n = np.sqrt(1.0 + ru_n * ru_n)
             tv_n = np.sqrt(1.0 + rv_n * rv_n)
             d_euc = _euclidean_cdist(lc, rc)
+            if (
+                (not has_bad)
+                and np.all(both_near)
+                and np.all(ru_n < 1e-10)
+                and np.all(rv_n < 1e-10)
+                and sqrt_c < 1e-100
+            ):
+                # Flat tiny-curvature regime: sinh(0.5*sqrt(c)*d) == 0.5*sqrt(c)*d; avoid underflowing d*sqrt(c) to 0
+                return 0.5 * d_euc
             d_euc_n = d_euc * sqrt_c
             dt_n = ((ru_n[:, None] - rv_n[None, :]) * (ru_n[:, None] + rv_n[None, :])) / (tu_n[:, None] + tv_n[None, :])
             # Recompute dt_n via exact scaled (lc - rc) . (lc + rc) for close pairs to avoid ru_n - rv_n cancellation
@@ -311,42 +320,55 @@ def _euclidean_cdist(left, right):
     return out
 
 
-def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block_spec=None, *, block_sw=None):
+def _scale_np_by_log(arr, log_scale: float):
+    """Multiply float64 ndarray by exp(log_scale) without exp overflow/underflow or clamping distortion."""
+    if log_scale == 0.0:
+        return arr
+    if -700.0 <= log_scale <= 700.0:
+        return arr * math.exp(log_scale)
+    steps = max(2, int(math.ceil(abs(log_scale) / 350.0)))
+    step_s = math.exp(log_scale / steps)
+    out = arr
+    for _ in range(steps):
+        out = out * step_s
+    return out
+
+
+def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block_spec=None, *, block_log_sw=None):
     if geometry == "euclidean":
         return _euclidean_cdist(left, right)
     if geometry == "hyperbolic":
         sc = np.sqrt(float(curvature))
+        max_c = max(float(np.abs(left).max()) if left.size else 0.0, float(np.abs(right).max()) if right.size else 0.0)
+        if max_c > 0.0 and sc < 1e-100 and (math.log(max_c) + math.log(sc) < math.log(1e-140)):
+            return _euclidean_cdist(left, right)
         scores = _euclidean_cdist(left * sc, right * sc)
         return scores / np.sqrt(right_meta)[None, :]
     if geometry == "lorentz":
         return _lorentz_sinh_half_np(left, right, float(curvature), left_meta, right_meta)
     if geometry == "product":
         slices, geoms, curvs, weights = block_spec
-        if block_sw is None:
+        if block_log_sw is None:
             log_max_w = max(math.log(float(bw)) for bw in weights)
-            sw_list = [math.exp(0.5 * (math.log(float(bw)) - log_max_w)) for bw in weights]
+            log_sw_list = [0.5 * (math.log(float(bw)) - log_max_w) for bw in weights]
         else:
-            sw_list = block_sw
+            log_sw_list = block_log_sw
         terms = []
-        for (s, e), bg, bc, sw in zip(slices, geoms, curvs, sw_list):
+        for (s, e), bg, bc, log_sw in zip(slices, geoms, curvs, log_sw_list):
             bg_n = normalize_geometry(bg)
             lb, rb = left[:, s:e], right[:, s:e]
             if bg_n == "euclidean":
-                if sw == 1.0:
+                if log_sw == 0.0:
                     terms.append(_euclidean_cdist(lb, rb))
                 else:
                     hi_e = max(
                         float(np.abs(lb).max()) if lb.size else 0.0,
                         float(np.abs(rb).max()) if rb.size else 0.0,
                     )
-                    if hi_e > 1e140 and sw < 1.0:
-                        if sw < 1e-150:
-                            s1 = math.sqrt(sw)
-                            terms.append(_euclidean_cdist((lb * s1) * s1, (rb * s1) * s1))
-                        else:
-                            terms.append(_euclidean_cdist(lb * sw, rb * sw))
+                    if log_sw < -700.0 or (hi_e > 1e140 and log_sw < 0.0):
+                        terms.append(_euclidean_cdist(_scale_np_by_log(lb, log_sw), _scale_np_by_log(rb, log_sw)))
                     else:
-                        terms.append(sw * _euclidean_cdist(lb, rb))
+                        terms.append(_scale_np_by_log(_euclidean_cdist(lb, rb), log_sw))
                 continue
             elif bg_n == "hyperbolic":
                 c = float(bc)
@@ -361,7 +383,7 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
                 sc = np.sqrt(c)
                 s_val = _lorentz_sinh_half_np(lb, rb, c)
                 dk = (2.0 / sc) * np.arcsinh(s_val)
-            terms.append(sw * dk)
+            terms.append(_scale_np_by_log(dk, log_sw))
         if len(terms) == 1:
             return terms[0]
         any_nan = np.zeros_like(terms[0], dtype=bool)
@@ -424,8 +446,14 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
             raise ValueError("Curvature must be finite and positive") from error
         if curvature <= 0:
             raise ValueError("Curvature must be finite and positive")
+        inv_sc = 1.0 / math.sqrt(float(curvature))
+        p_max = np.max(np.abs(points), axis=1) if points.shape[1] else np.zeros(len(points), dtype=np.float64)
+        s_ref = np.maximum(p_max, inv_sc)
+        nz_s = s_ref > 0.0
+        safe_s = np.where(nz_s, s_ref, 1.0)
         with np.errstate(over="ignore", invalid="ignore"):
-            aux = np.sqrt((1.0 / float(curvature)) + np.einsum("ij,ij->i", points, points))
+            p_s = np.where(nz_s[:, None], points / safe_s[:, None], 0.0)
+            aux = safe_s * np.sqrt((inv_sc / safe_s) ** 2 + np.einsum("ij,ij->i", p_s, p_s))
         if not np.isfinite(aux).all():
             raise ValueError("Lorentz coordinates overflow finite float64 hyperboloid time coordinate")
     elif geometry == "product":
@@ -495,8 +523,14 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
                     raise ValueError("Lorentz product block curvature must be finite and positive")
                 norm_curvs.append(bc_f)
                 blk = points[:, int(s):int(e)]
+                inv_sc_b = 1.0 / math.sqrt(bc_f)
+                b_max = np.max(np.abs(blk), axis=1) if blk.shape[1] else np.zeros(len(blk), dtype=np.float64)
+                sb_ref = np.maximum(b_max, inv_sc_b)
+                nz_sb = sb_ref > 0.0
+                safe_sb = np.where(nz_sb, sb_ref, 1.0)
                 with np.errstate(over="ignore", invalid="ignore"):
-                    t_blk = np.sqrt((1.0 / bc_f) + np.einsum("ij,ij->i", blk, blk))
+                    b_s = np.where(nz_sb[:, None], blk / safe_sb[:, None], 0.0)
+                    t_blk = safe_sb * np.sqrt((inv_sc_b / safe_sb) ** 2 + np.einsum("ij,ij->i", b_s, b_s))
                 if not np.isfinite(t_blk).all():
                     raise ValueError("Lorentz product block coordinates overflow finite float64 hyperboloid time coordinate")
         sorted_sl = sorted(norm_slices)
@@ -515,13 +549,13 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
                     max_log_euc = max(max_log_euc, 0.5 * math.log(bw) + log_scale + math.log(hi_b) + 0.5 * math.log(max(1, e - s)))
         if max_log_euc > math.log(1e300):
             log_scale -= (max_log_euc - math.log(1e290))
-        product_sw = tuple(math.exp(max(-708.0, 0.5 * math.log(w) + log_scale)) for w in norm_weights)
+        product_log_sw = tuple(0.5 * math.log(w) + log_scale for w in norm_weights)
     elif geometry != "euclidean":
         raise ValueError(f"Unsupported embedding geometry {geometry!r}")
     else:
-        product_sw = None
+        product_log_sw = None
     if geometry != "product":
-        product_sw = None
+        product_log_sw = None
     edge_rank_sum = macro_rank_sum = ap_sum = 0.0
     positives_count = 0
     for first in range(0, len(queries), batch_size):
@@ -535,7 +569,7 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
                 np.setdiff1d(_neighbors(known, source), relevant, assume_unique=True), [source])
             l_meta = aux[source:source + 1] if aux is not None else None
             r_meta = aux[relevant] if aux is not None else None
-            scores = _block_scores(points[source:source + 1], points[relevant], geometry, curvature, l_meta, r_meta, block_spec, block_sw=product_sw)[0]
+            scores = _block_scores(points[source:source + 1], points[relevant], geometry, curvature, l_meta, r_meta, block_spec, block_log_sw=product_log_sw)[0]
             if not np.isfinite(scores).all():
                 raise ValueError("Non-finite retrieval distances")
             thresholds, counts = np.unique(scores, return_counts=True)
@@ -544,7 +578,7 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
             stop = min(start + candidate_block, len(points))
             l_meta = aux[sources] if aux is not None else None
             r_meta = aux[start:stop] if aux is not None else None
-            scores = _block_scores(points[sources], points[start:stop], geometry, curvature, l_meta, r_meta, block_spec, block_sw=product_sw)
+            scores = _block_scores(points[sources], points[start:stop], geometry, curvature, l_meta, r_meta, block_spec, block_log_sw=product_log_sw)
             if not np.isfinite(scores).all():
                 raise ValueError("Non-finite retrieval distances")
             for row, (thresholds, _, excluded, less, through) in zip(scores, groups):

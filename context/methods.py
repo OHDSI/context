@@ -1531,7 +1531,11 @@ def resolve_method_config(args: Any, method: str | None = None, *, validate: boo
                     cur_v = int(cur_v)
                 elif cur_v.dtype.kind == "f":
                     cur_v = float(cur_v)
-            type_mismatch = (is_bool_cur and not isinstance(def_v, bool)) or (isinstance(def_v, bool) and not is_bool_cur)
+            type_mismatch = (
+                (is_bool_cur and not isinstance(def_v, bool))
+                or (isinstance(def_v, bool) and not is_bool_cur)
+                or (isinstance(cur_v, float) and isinstance(def_v, int) and not isinstance(def_v, bool))
+            )
             if type_mismatch or cur_v != def_v or values.get(cfg_field) is None:
                 f = valid_fields[cfg_field]
                 values[cfg_field] = _coerce_value(cur_v, getattr(base_cfg, cfg_field), cfg_field, f.type)

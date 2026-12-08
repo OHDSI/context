@@ -16,7 +16,7 @@ _LABEL_BREAK_RE = re.compile(r"[\t\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 from context.eval import _check_points, collision_rate, effective_rank, to_linear_features
 from context.methods import normalize_geometry
-from context.model import SUPPORTED_GEOMETRIES, _ScaledL2Norm, _mul_by_pos_float_safe, create_embedding, validate_product_spec
+from context.model import SUPPORTED_GEOMETRIES, _ScaledL2Norm, _mul_by_log_scale_safe, _mul_by_pos_float_safe, create_embedding, lorentz_logmap0, poincare_logmap0, validate_product_spec
 
 _COORDINATE_MODELS = {
     "euclidean": "euclidean",
@@ -162,6 +162,8 @@ def file_sha(path):
 
 def atomic_save(payload, path):
     path = Path(path)
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"Refusing to overwrite symlink or directory: {path}")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = None
     try:
@@ -179,6 +181,8 @@ def atomic_save(payload, path):
 
 def _atomic_write_text(path, content):
     path = Path(path)
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"Refusing to overwrite symlink or directory: {path}")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = None
     try:
@@ -226,6 +230,16 @@ def _validate_export(ids, values, info):
             raise ValueError("Curvature magnitude must be finite and positive") from error
         if not math.isfinite(curv_f) or curv_f <= 0:
             raise ValueError("Curvature magnitude must be finite and positive")
+    if "distance_scale" in info:
+        ds = info["distance_scale"]
+        if isinstance(ds, (bool, np.bool_)) or not isinstance(ds, (int, float, np.integer, np.floating)):
+            raise ValueError("distance_scale must be finite and positive")
+        try:
+            ds_f = float(ds)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("distance_scale must be finite and positive") from error
+        if not math.isfinite(ds_f) or ds_f <= 0:
+            raise ValueError("distance_scale must be finite and positive")
     for key in ("root_index", "graph_root_index"):
         row = info.get(key)
         if row is not None and (isinstance(row, (bool, np.bool_)) or not isinstance(row, int) or not 0 <= row < len(ids)):
@@ -426,9 +440,66 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
         scaled_r = _mul_by_pos_float_safe(_ScaledL2Norm.apply(pts_ball.double()), math.sqrt(float(info["curvature"])))
         manifest["max_scaled_radius"] = round(float(scaled_r.max().item()), 6) if len(scaled_r) else 0.0
         manifest["boundary_saturated_gt_0_99_frac"] = round(float((scaled_r > 0.99).double().mean().item()), 6) if len(scaled_r) else 0.0
-    # Downstream representation health diagnostics
+    # Downstream representation health diagnostics (scale-invariant across extreme float64 scales)
     if len(values) >= 2:
-        lin = to_linear_features(values.double(), model.geometry, info["curvature"], manifest)
+        vals_d = values.double()
+        if model.geometry == "euclidean":
+            if has_radius and vals_d.shape[1] >= 2:
+                c_d, r_d = vals_d[:, :-1], vals_d[:, -1:]
+                c_max = float(c_d.abs().max().item()) if c_d.numel() else 0.0
+                r_max = float(r_d.abs().max().item()) if r_d.numel() else 0.0
+                log_ds = math.log(float(info["distance_scale"]))
+                log_peaks = []
+                if c_max > 0.0 and math.isfinite(c_max):
+                    log_peaks.append(math.log(c_max) + log_ds)
+                if r_max > 0.0 and math.isfinite(r_max):
+                    log_peaks.append(math.log(r_max))
+                if log_peaks:
+                    lp = max(log_peaks)
+                    lin = torch.cat([
+                        _mul_by_log_scale_safe(c_d, log_ds - lp),
+                        _mul_by_log_scale_safe(r_d, -lp),
+                    ], dim=-1)
+                else:
+                    lin = vals_d
+            else:
+                lin = vals_d
+        elif model.geometry == "product":
+            c_d = vals_d[:, :-1] if has_radius else vals_d
+            r_d = vals_d[:, -1:] if has_radius else None
+            raw_parts = []
+            part_logs = []
+            log_peaks = []
+            for (s_b, e_b), bg_n, bc_f, bw_f in zip(
+                info["block_slices"], info["block_geoms"], info["block_curvatures"], info["block_weights"]
+            ):
+                blk = c_d[:, s_b:e_b]
+                if bg_n == "hyperbolic":
+                    part = poincare_logmap0(blk, curvature=float(bc_f))
+                elif bg_n == "lorentz":
+                    part = lorentz_logmap0(blk, curvature=float(bc_f))
+                else:
+                    part = blk
+                lw = 0.5 * math.log(float(bw_f))
+                raw_parts.append(part)
+                part_logs.append(lw)
+                p_max = float(part.abs().max().item()) if part.numel() else 0.0
+                if p_max > 0.0 and math.isfinite(p_max):
+                    log_peaks.append(math.log(p_max) + lw)
+            if r_d is not None:
+                r_max = float(r_d.abs().max().item()) if r_d.numel() else 0.0
+                if r_max > 0.0 and math.isfinite(r_max):
+                    log_peaks.append(math.log(r_max))
+            if log_peaks:
+                lp = max(log_peaks)
+                scaled_parts = [_mul_by_log_scale_safe(p, lw - lp) for p, lw in zip(raw_parts, part_logs)]
+                if r_d is not None:
+                    scaled_parts.append(_mul_by_log_scale_safe(r_d, -lp))
+                lin = torch.cat(scaled_parts, dim=-1)
+            else:
+                lin = torch.cat(raw_parts + ([r_d] if r_d is not None else []), dim=-1)
+        else:
+            lin = to_linear_features(vals_d, model.geometry, info["curvature"], manifest)
         erank, erank_ratio = effective_rank(lin)
         manifest["effective_rank"] = round(erank, 3)
         manifest["effective_rank_ratio"] = round(erank_ratio, 4)
@@ -460,7 +531,16 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
     output = folder / "embedding.pt"
     payload = {"format_version": 1, **info, "graph_root_index": graph_root_index, "epoch": epoch,
                "concept_ids": ids, "embeddings": values, "metadata": manifest}
-    with FileLock(folder / ".embedding.lock"):
+    lock_path = folder / ".embedding.lock"
+    if lock_path.is_symlink() or lock_path.is_dir():
+        raise ValueError(f"Refusing to use symlink or directory as lockfile: {lock_path}")
+    with FileLock(lock_path):
+        targets = [output, output.with_suffix(".json")]
+        if write_tsv:
+            targets.extend([folder / "vec.tsv", folder / "labels.tsv"])
+        for tgt in targets:
+            if tgt.is_symlink() or tgt.is_dir():
+                raise ValueError(f"Refusing to overwrite symlink or directory: {tgt}")
         fd_pt, tmp_pt_name = tempfile.mkstemp(prefix=".embedding.pt.", suffix=".tmp", dir=folder)
         tmp_pt = None
         try:

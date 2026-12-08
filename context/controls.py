@@ -114,9 +114,9 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
         isinstance(seed, (bool, np.bool_))
         or str(getattr(seed, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(seed, (int, np.integer))
-        or int(seed) < 0
+        or not (0 <= int(seed) < (1 << 63))
     ):
-        raise ValueError("Permutation seed must be a non-negative integer")
+        raise ValueError("Permutation seed must be a non-negative 64-bit integer")
     seed = int(seed)
     source, destination = Path(source), Path(destination)
     source_sha = file_sha(source)
@@ -229,7 +229,10 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
             raise ValueError(f"Could not read companion labels.tsv alongside {source}: {error}") from error
         labels = raw_labels.removesuffix("\n").split("\n") if raw_labels else []
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(destination.parent / ("." + destination.name + ".lock")):
+    lock_path = destination.parent / ("." + destination.name + ".lock")
+    if lock_path.is_symlink() or lock_path.is_dir():
+        raise ValueError(f"Refusing to use symlink or directory as lockfile: {lock_path}")
+    with FileLock(lock_path):
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(f"Choose a new destination for the permutation: {destination}")
         stage = Path(tempfile.mkdtemp(prefix=".context-permutation-", dir=destination.parent))

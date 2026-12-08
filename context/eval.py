@@ -211,11 +211,12 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
                     arr[need_round] = np.round(raw[need_round], decimals=decimals)
             elif decimals <= 324:
                 arr = raw.copy()
-                limit = 10.0 ** (15 - decimals)
+                # Exact float64 threshold 2^53 * 10^(-decimals) computed in two steps without underflow
+                s1 = 10.0 ** 150
+                s2 = 10.0 ** (decimals - 150)
+                limit = ((2.0 ** 53) / s1) / s2
                 need_round = np.isfinite(raw) & (np.abs(raw) < limit)
                 if need_round.any():
-                    s1 = 10.0 ** 150
-                    s2 = 10.0 ** (decimals - 150)
                     arr[need_round] = (np.round((raw[need_round] * s1) * s2) / s2) / s1
             else:
                 arr = raw.copy()

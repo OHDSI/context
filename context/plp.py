@@ -207,10 +207,21 @@ def _table_concepts(table, analysis_ids):
                     raise ValueError("covariateData requires covariateRef")
             else:
                 table = cov_data["covariateRef"]
+    _pl_panic = getattr(pl.exceptions, "PanicException", ())
     if not isinstance(table, pl.LazyFrame):
-        def _sanitize_plp_val(val, depth: int = 0):
+        def _check_pyarrow_decimal256(obj):
+            schema_a = getattr(obj, "schema", None)
+            if schema_a is not None and "decimal256" in str(schema_a).lower():
+                raise ValueError("PyArrow decimal256 columns are not supported in PLP tables")
+            tp_a = getattr(obj, "type", None)
+            if tp_a is not None and "decimal256" in str(tp_a).lower():
+                raise ValueError("PyArrow decimal256 values are not supported in PLP tables")
+
+        def _sanitize_plp_val(val, depth: int = 0, seen=None):
+            if seen is None:
+                seen = set()
             if depth > 32:
-                return val
+                raise ValueError("PLP table nesting depth exceeds maximum supported depth (32)")
             if isinstance(val, Decimal):
                 if val.is_nan() or val.is_infinite() or abs(val) >= Decimal("1e38"):
                     raise ValueError(f"Non-finite or out-of-range Decimal value in PLP table: {val!r}")
@@ -219,36 +230,71 @@ def _table_concepts(table, analysis_ids):
                 return val
             if isinstance(val, (pl.DataFrame, pl.Series, pl.LazyFrame)):
                 return val
+            if type(val).__module__.startswith("pyarrow"):
+                _check_pyarrow_decimal256(val)
+                return val
+            if type(val).__module__.startswith("pandas") or hasattr(val, "__dataframe__"):
+                return val
             if isinstance(val, np.ndarray):
                 if val.dtype == object:
                     if val.ndim > 1:
                         raise ValueError("Multi-dimensional object arrays are not supported in PLP tables")
-                    for item in val.flat:
-                        _sanitize_plp_val(item, depth + 1)
+                    vid = id(val)
+                    if vid in seen:
+                        raise ValueError("Cyclic container in PLP table")
+                    seen.add(vid)
+                    try:
+                        for item in val.flat:
+                            _sanitize_plp_val(item, depth + 1, seen)
+                    finally:
+                        seen.discard(vid)
                 return val
             if isinstance(val, Mapping):
-                out_m = {}
-                changed = False
-                for k, v in val.items():
-                    nv = _sanitize_plp_val(v, depth + 1)
-                    if nv is not v:
-                        changed = True
-                    out_m[k] = nv
-                return out_m if changed else val
+                vid = id(val)
+                if vid in seen:
+                    raise ValueError("Cyclic container in PLP table")
+                seen.add(vid)
+                try:
+                    out_m = {}
+                    changed = False
+                    for k, v in val.items():
+                        nv = _sanitize_plp_val(v, depth + 1, seen)
+                        if nv is not v:
+                            changed = True
+                        out_m[k] = nv
+                    return out_m if changed else val
+                finally:
+                    seen.discard(vid)
             if isinstance(val, (list, tuple)):
-                out_l = [_sanitize_plp_val(item, depth + 1) for item in val]
-                if any(a is not b for a, b in zip(out_l, val)):
-                    return type(val)(out_l)
-                return val
-            if hasattr(val, "__iter__") and not type(val).__module__.startswith(("pyarrow", "pandas")):
-                return [_sanitize_plp_val(item, depth + 1) for item in val]
+                vid = id(val)
+                if vid in seen:
+                    raise ValueError("Cyclic container in PLP table")
+                seen.add(vid)
+                try:
+                    out_l = [_sanitize_plp_val(item, depth + 1, seen) for item in val]
+                    if any(a is not b for a, b in zip(out_l, val)):
+                        if isinstance(val, tuple) and hasattr(val, "_fields"):
+                            return type(val)(*out_l)
+                        return type(val)(out_l)
+                    return val
+                finally:
+                    seen.discard(vid)
+            if hasattr(val, "__iter__"):
+                vid = id(val)
+                if vid in seen:
+                    raise ValueError("Cyclic container in PLP table")
+                seen.add(vid)
+                try:
+                    return [_sanitize_plp_val(item, depth + 1, seen) for item in val]
+                finally:
+                    seen.discard(vid)
             return val
 
-        if isinstance(table, (Mapping, list, tuple)):
+        if not isinstance(table, (pl.DataFrame, pl.Series)):
             table = _sanitize_plp_val(table)
         try:
             table = pl.DataFrame(table).lazy()
-        except (RuntimeError, OverflowError, TypeError) as error:
+        except (RuntimeError, OverflowError, TypeError, _pl_panic) as error:
             raise ValueError(f"Could not convert PLP table to DataFrame: {error}") from error
     schema = table.collect_schema()
     col_map = {name.casefold(): name for name in schema}
@@ -287,7 +333,11 @@ def _table_concepts(table, analysis_ids):
     expr = pl.col(concept_col).drop_nulls()
     if not isinstance(schema[concept_col], pl.Decimal):
         expr = expr.unique()
-    return _mapped_ids(table.select(expr).collect().to_series())
+    try:
+        series = table.select(expr).collect().to_series()
+    except _pl_panic as error:
+        raise ValueError(f"Could not evaluate PLP table: {error}") from error
+    return _mapped_ids(series)
 
 
 def _sources(data):

@@ -43,6 +43,7 @@ from context.model import (
     _check_curvature,
     _clamp_lowp_open_ball,
     _comp_dtype,
+    _mul_by_log_scale_safe,
     _poincare_overflow_rows,
     _poincare_u2_clamped,
     _unit_ball_distance,
@@ -281,15 +282,15 @@ def _geom_distance(u: torch.Tensor, v: torch.Tensor, geometry: str, curvature: f
         for (s, e), bg, bc, bw in zip(slices, bgeoms, bcurvs, bweights):
             ub, vb = u_c[..., s:e], v_c[..., s:e]
             log_w = math.log(alpha_m) + 0.5 * math.log(float(bw))
-            in_f64 = (-700.0 <= log_w <= 700.0)
-            w_eff = math.exp(log_w) if in_f64 else 0.0
             if bg == "lorentz":
-                terms.append(_mul_by_pos_float_safe(lorentz_distance(ub, vb, bc), w_eff) if in_f64 else _mul_by_pos_float_safe(_mul_by_pos_float_safe(lorentz_distance(ub, vb, bc), math.sqrt(float(bw))), alpha_m))
+                dk_u = lorentz_distance(ub, vb, bc, unit_scale=True)
+                terms.append(_mul_by_log_scale_safe(dk_u, log_w - 0.5 * math.log(float(bc))))
             elif bg == "hyperbolic":
-                terms.append(_mul_by_pos_float_safe(_poincare_distance(ub, vb, bc), w_eff) if in_f64 else _mul_by_pos_float_safe(_mul_by_pos_float_safe(_poincare_distance(ub, vb, bc), math.sqrt(float(bw))), alpha_m))
+                dk_u = _poincare_distance(ub, vb, bc, unit_scale=True)
+                terms.append(_mul_by_log_scale_safe(dk_u, log_w - 0.5 * math.log(float(bc))))
             else:
-                if in_f64:
-                    terms.append(_scaled_euc_dist(ub, vb, w_eff))
+                if -700.0 <= log_w <= 700.0:
+                    terms.append(_scaled_euc_dist(ub, vb, math.exp(log_w)))
                 else:
                     terms.append(_mul_by_pos_float_safe(_scaled_euc_dist(ub, vb, math.sqrt(float(bw))), alpha_m))
         return _cast_back_lowp(_weighted_hypot(terms), orig_dtype)
@@ -1180,7 +1181,7 @@ def _lhydra_init_coords(dataset, basis, dim, geometry, curvature, root, seed, *,
         slices, bgeoms, bcurvs, bweights = prod_spec
         alpha_m = _product_global_scale(prod_spec)
         curved_bws = [float(bw) for bg, bw in zip(bgeoms, bweights) if normalize_geometry(bg) in ("hyperbolic", "lorentz")]
-        ref_sw = math.sqrt(max(curved_bws)) if curved_bws else 1.0
+        ref_sw = math.sqrt(max(curved_bws)) if curved_bws else math.sqrt(max(float(bw) for bw in bweights))
         noise = np.empty(pts.shape, dtype=np.float32)
         for (s, e), bg, bc, bw in zip(slices, bgeoms, bcurvs, bweights):
             bg_n = normalize_geometry(bg)

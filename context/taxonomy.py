@@ -184,9 +184,10 @@ def _sql_execute(connection, sql_qmark, params=()):
             cur.close()
             raise
         return cur, True
-    if params:
-        return connection.execute(sql, params), False
-    return connection.execute(sql), False
+    cur = connection.execute(sql, params) if params else connection.execute(sql)
+    if isinstance(cur, sqlite3.Cursor):
+        cur.row_factory = None
+    return cur, False
 
 
 def _fetch_column_int64(cursor):

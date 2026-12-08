@@ -163,6 +163,21 @@ def walk_coordinates(dataset, args, stage):
     except ImportError as error:
         raise ImportError("Install the walks extra to use DeepWalk or node2vec: uv sync --extra walks") from error
     cfg = resolve_method_config(args)
+    if (
+        isinstance(args.seed, (bool, np.bool_)) or str(getattr(args.seed, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 32))
+    ):
+        raise ValueError(f"Walk seed must be a 32-bit non-negative integer, got {args.seed!r}")
+    if (
+        isinstance(args.checkpoint_interval, (bool, np.bool_)) or str(getattr(args.checkpoint_interval, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(args.checkpoint_interval, (int, np.integer)) or not (1 <= int(args.checkpoint_interval) < (1 << 63))
+    ):
+        raise ValueError(f"checkpoint_interval must be a positive integer, got {args.checkpoint_interval!r}")
+    if (
+        isinstance(args.embedding_dim, (bool, np.bool_)) or str(getattr(args.embedding_dim, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(args.embedding_dim, (int, np.integer)) or not (1 <= int(args.embedding_dim) < (1 << 31))
+    ):
+        raise ValueError(f"embedding_dim must be a positive 32-bit integer, got {args.embedding_dim!r}")
     adj = dataset.adjacency(False)
     rel_bundle = (
         load_extra_relationships(getattr(args, "extra_relationships", None), dataset.concept_ids, hub_cap=cfg.hub_cap, seed=args.seed)

@@ -138,6 +138,12 @@ def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
 
 
 def autoencoder_coordinates(dataset, args, stage):
+    if _is_bool(args.seed) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
+        raise ValueError(f"seed must be a non-negative 64-bit integer, got {args.seed!r}")
+    if _is_bool(args.checkpoint_interval) or not isinstance(args.checkpoint_interval, (int, np.integer)) or not (1 <= int(args.checkpoint_interval) < (1 << 63)):
+        raise ValueError(f"checkpoint_interval must be a positive integer, got {args.checkpoint_interval!r}")
+    if _is_bool(args.embedding_dim) or not isinstance(args.embedding_dim, (int, np.integer)) or int(args.embedding_dim) < 1:
+        raise ValueError(f"embedding_dim must be a positive integer, got {args.embedding_dim!r}")
     cfg = resolve_method_config(args, method="autoencoder")
     adjacency = dataset.adjacency(False)
     if not dataset.num_edges:

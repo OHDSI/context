@@ -128,10 +128,17 @@ def _permutation(source, output, graph, arm, geometry, source_sha, control, writ
     if directory.is_symlink():
         raise ValueError(f"Existing control directory cannot be a symlink: {directory}")
     if directory.exists():
+        sidecar = payload.with_suffix(".json")
+        if payload.is_symlink():
+            raise ValueError(f"Symlinked embedding payload in existing control directory: {directory}")
         if not payload.is_file():
             raise ValueError(f"Missing embedding payload in existing control directory: {directory}")
+        if sidecar.is_symlink():
+            raise ValueError(f"Symlinked embedding sidecar in existing control directory: {directory}")
         metadata = load_embedding(payload)["metadata"]
         perm_file = directory / "permutation.npy"
+        if perm_file.is_symlink():
+            raise ValueError(f"Symlinked permutation index file in existing control directory: {directory}")
         if not perm_file.is_file():
             raise ValueError(f"Missing permutation index file in existing control directory: {directory}")
         req_keys = ("source_sha256", "seed", "matching", "permutation_sha256", "rows_with_changed_vector")
@@ -231,7 +238,10 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
             raise ImportError("This panel uses walk methods. Install the walks extra with uv sync --extra walks.") from error
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    with FileLock(output / ".panel.lock"):
+    lock_path = output / ".panel.lock"
+    if lock_path.is_symlink() or lock_path.is_dir():
+        raise ValueError(f"Refusing to use symlink or directory as lockfile: {lock_path}")
+    with FileLock(lock_path):
         key = output / "panel.identity"
         panel_json = output / "panel.json"
         if panel_json.exists() or panel_json.is_symlink():
@@ -240,7 +250,7 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         if key.exists() or key.is_symlink():
             if key.is_symlink() or not key.is_file():
                 raise ValueError(f"Panel identity path is not a regular file: {key}")
-        elif any((output / name).exists() or (output / name).is_symlink() for name in (*arms, "panel.json")):
+        elif any((output / name).exists() or (output / name).is_symlink() for name in (*arms, "panel.json", "taxonomy.pkl")):
             raise ValueError("Use a new output directory or resume an existing identified panel")
         inputs = None
         extraction = None
@@ -266,6 +276,8 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
                               relationship_direction=relationship_direction, snomed_concepts=snomed_concepts)
             options = replace(first, **raw, **policy, concept_id_file=str(concept_ids) if concept_ids is not None else None)
             graph = output / "taxonomy.pkl"
+            if graph.is_symlink() or (graph.exists() and not graph.is_file()):
+                raise ValueError(f"Panel taxonomy cache path is not a regular file: {graph}")
             had_taxonomy = graph.exists() or graph.is_symlink()
             cached_graph = graph_for_run(options, graph)
             if not had_taxonomy:

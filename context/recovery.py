@@ -531,11 +531,15 @@ def completed_records(destination, identity):
     for name, expected in outputs.items():
         if not isinstance(name, str) or not name or "\x00" in name or not isinstance(expected, str):
             raise ValueError(f"Malformed output_sha256 entry in {summary}: {name!r}")
-        if Path(name).is_absolute():
+        rel = Path(name)
+        if rel.is_absolute() or ".." in rel.parts:
             raise ValueError(f"Invalid artifact path outside output directory: {name!r}")
-        raw_target = destination / name
-        if raw_target.is_symlink():
-            raise ValueError(f"Invalid symlinked artifact in output directory: {name!r}")
+        cur_p = destination
+        for part in rel.parts:
+            cur_p = cur_p / part
+            if cur_p.is_symlink():
+                raise ValueError(f"Invalid symlinked artifact or directory in output directory: {name!r}")
+        raw_target = cur_p
         target = raw_target.resolve()
         if target == dest_root or not target.is_relative_to(dest_root):
             raise ValueError(f"Invalid artifact path outside output directory: {name!r}")

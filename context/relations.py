@@ -95,6 +95,18 @@ def build_sibling_table(
     Excludes direct neighbors and (for DAGs) all multi-hop ancestors and descendants so true
     transitive-closure positives are never injected as false hard negatives.
     """
+    if (
+        isinstance(max_sibs, (bool, np.bool_)) or str(getattr(max_sibs, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(max_sibs, (int, np.integer)) or not (0 <= int(max_sibs) < (1 << 63))
+    ):
+        raise ValueError(f"max_sibs must be a non-negative 64-bit integer, got {max_sibs!r}")
+    if (
+        isinstance(seed, (bool, np.bool_)) or str(getattr(seed, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(seed, (int, np.integer)) or not (0 <= int(seed) < (1 << 63))
+    ):
+        raise ValueError(f"seed must be a non-negative 64-bit integer, got {seed!r}")
+    max_sibs = int(max_sibs)
+    seed = int(seed)
     n = dataset.num_nodes
     if n == 0 or max_sibs <= 0:
         return np.full((n, max(0, max_sibs)), -1, dtype=np.int32), np.zeros(n, dtype=np.int32)
