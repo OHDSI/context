@@ -1499,8 +1499,8 @@ def resolve_method_config(args: Any, method: str | None = None, *, validate: boo
             if getattr(cur_v, "ndim", 0) != 0:
                 raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) must be a scalar, got {cur_v!r}")
             cur_dtype = str(getattr(cur_v, "dtype", ""))
-            if isinstance(cur_v, complex) or "complex" in cur_dtype:
-                raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) cannot be complex: {cur_v!r}")
+            if isinstance(cur_v, complex) or "complex" in cur_dtype or "datetime" in cur_dtype or "timedelta" in cur_dtype:
+                raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) has unsupported type: {cur_v!r}")
             is_bool_cur = (
                 isinstance(cur_v, bool)
                 or cur_dtype in ("bool", "torch.bool")
@@ -1511,12 +1511,18 @@ def resolve_method_config(args: Any, method: str | None = None, *, validate: boo
                     f = valid_fields[cfg_field]
                     values[cfg_field] = _coerce_value(None, getattr(base_cfg, cfg_field), cfg_field, f.type)
                 continue
-            # Unwrap 0-D arrays/tensors safely after rejecting non-scalar / complex / bool
+            # Unwrap 0-D arrays/tensors safely after rejecting non-scalar / complex / bool / temporal
             if type(cur_v).__module__ == "numpy" and getattr(cur_v, "ndim", None) == 0:
                 unwrapped = cur_v.item()
-                if isinstance(unwrapped, complex):
-                    raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) cannot be complex: {cur_v!r}")
-                if isinstance(unwrapped, bool):
+                u_dt = str(getattr(unwrapped, "dtype", "")).lower()
+                u_cls = type(unwrapped).__name__.lower()
+                if (
+                    isinstance(unwrapped, complex)
+                    or "complex" in u_dt or "datetime" in u_dt or "timedelta" in u_dt
+                    or (type(unwrapped).__module__ == "numpy" and u_cls.startswith(("complex", "datetime", "timedelta")))
+                ):
+                    raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) has unsupported type: {cur_v!r}")
+                if isinstance(unwrapped, bool) or (type(unwrapped).__module__ == "numpy" and u_cls in ("bool", "bool_")):
                     is_bool_cur = True
                 cur_v = unwrapped
             elif hasattr(cur_v, "item") and cur_dtype.startswith("torch."):
@@ -1527,6 +1533,8 @@ def resolve_method_config(args: Any, method: str | None = None, *, validate: boo
                     is_bool_cur = True
                 cur_v = unwrapped
             elif not is_bool_cur and type(cur_v).__module__ == "numpy" and hasattr(cur_v, "dtype"):
+                if cur_v.dtype.kind in ("M", "m"):
+                    raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) has unsupported temporal type: {cur_v!r}")
                 if cur_v.dtype.kind in ("i", "u"):
                     cur_v = int(cur_v)
                 elif cur_v.dtype.kind == "f":
@@ -1534,7 +1542,7 @@ def resolve_method_config(args: Any, method: str | None = None, *, validate: boo
             type_mismatch = (
                 (is_bool_cur and not isinstance(def_v, bool))
                 or (isinstance(def_v, bool) and not is_bool_cur)
-                or (isinstance(cur_v, float) and isinstance(def_v, int) and not isinstance(def_v, bool))
+                or (isinstance(def_v, int) and not isinstance(def_v, bool) and not isinstance(cur_v, int))
             )
             if type_mismatch or cur_v != def_v or values.get(cfg_field) is None:
                 f = valid_fields[cfg_field]

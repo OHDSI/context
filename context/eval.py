@@ -1,3 +1,4 @@
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 import math
 
 import numpy as np
@@ -127,18 +128,18 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
         parts = []
         for (s, e), bg_n, bc, w_f in zip(slices, geoms, curvs, weights):
             blk = centers[:, s:e]
+            orig_dt = blk.dtype
+            comp_dt = _comp_dtype(orig_dt)
+            blk_c = _safe_upcast_lowp(blk).to(comp_dt)
             if bg_n == "hyperbolic":
-                part = poincare_logmap0(blk, curvature=bc)
+                part_c = poincare_logmap0(blk_c, curvature=bc)
             elif bg_n == "lorentz":
-                part = lorentz_logmap0(blk, curvature=bc)
+                part_c = lorentz_logmap0(blk_c, curvature=bc)
             else:
-                part = blk
-            if w_f == 1.0:
-                parts.append(part)
-            else:
-                orig_dt = part.dtype
-                comp_dt = _comp_dtype(orig_dt)
-                parts.append(_cast_back_lowp(_mul_by_pos_float_safe(_safe_upcast_lowp(part).to(comp_dt), math.sqrt(w_f)), orig_dt))
+                part_c = blk_c
+            if w_f != 1.0:
+                part_c = _mul_by_pos_float_safe(part_c, math.sqrt(w_f))
+            parts.append(_cast_back_lowp(part_c, orig_dt))
         proj = torch.cat(parts, dim=-1)
     else:
         ds_raw = meta.get("distance_scale", 1.0)
@@ -188,7 +189,7 @@ def effective_rank(embeddings: torch.Tensor) -> tuple[float, float]:
 
 def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
     """Return fraction of nodes sharing an identical rounded coordinate vector."""
-    if _is_bool(decimals) or not isinstance(decimals, (int, np.integer)):
+    if _is_bool(decimals) or isinstance(decimals, (np.timedelta64, np.datetime64)) or not isinstance(decimals, (int, np.integer)):
         raise ValueError("decimals must be an integer")
     decimals = int(decimals)
     t = embeddings.detach().cpu()
@@ -203,23 +204,32 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
     raw = t.double().numpy() if t.is_floating_point() else t.numpy()
     if np.issubdtype(raw.dtype, np.floating):
         if decimals > 0:
-            if decimals <= 300:
-                safe_max = min(2.0 ** 52, 10.0 ** (305 - decimals))
+            arr = raw.copy()
+            if decimals <= 22:
+                # 10**decimals is bit-exact in IEEE-754 float64; values >= 2^52 / 10^d already have ULP >= 10^(-d)
+                safe_max = (2.0 ** 52) / (10.0 ** decimals)
                 need_round = np.isfinite(raw) & (np.abs(raw) < safe_max)
-                arr = raw.copy()
                 if need_round.any():
                     arr[need_round] = np.round(raw[need_round], decimals=decimals)
             elif decimals <= 324:
-                arr = raw.copy()
-                # Exact float64 threshold 2^53 * 10^(-decimals) computed in two steps without underflow
-                s1 = 10.0 ** 150
-                s2 = 10.0 ** (decimals - 150)
-                limit = ((2.0 ** 53) / s1) / s2
+                # Only tiny values |x| < 2^52 * 10^(-d) have fractional digits at 10^(-d); use exact Decimal quantize
+                if decimals <= 300:
+                    limit = (2.0 ** 52) * (10.0 ** (-decimals))
+                else:
+                    s1 = 10.0 ** 150
+                    s2 = 10.0 ** (decimals - 150)
+                    limit = ((2.0 ** 52) / s1) / s2
                 need_round = np.isfinite(raw) & (np.abs(raw) < limit)
                 if need_round.any():
-                    arr[need_round] = (np.round((raw[need_round] * s1) * s2) / s2) / s1
-            else:
-                arr = raw.copy()
+                    q = Decimal(1).scaleb(-decimals)
+                    vals = raw[need_round]
+                    with localcontext() as ctx:
+                        ctx.prec = 64
+                        arr[need_round] = np.fromiter(
+                            (float(Decimal.from_float(float(v)).quantize(q, rounding=ROUND_HALF_EVEN)) for v in vals),
+                            dtype=np.float64,
+                            count=len(vals),
+                        )
         elif decimals < 0:
             neg_d = -decimals
             if neg_d > 308:
@@ -280,6 +290,7 @@ def evaluate_mean_rank_and_map(dataset, embeddings, num_nodes, batch_size=128, d
         raise ValueError(f"Unknown embedding geometry {geometry!r}")
     if (
         _is_bool(num_nodes) or _is_bool(batch_size)
+        or isinstance(num_nodes, (np.timedelta64, np.datetime64)) or isinstance(batch_size, (np.timedelta64, np.datetime64))
         or not isinstance(num_nodes, (int, np.integer)) or not isinstance(batch_size, (int, np.integer))
         or int(num_nodes) != len(embeddings) or int(num_nodes) != dataset.num_nodes or int(batch_size) < 1
     ):

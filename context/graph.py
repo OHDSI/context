@@ -136,7 +136,9 @@ class Graph:
                     raise ValueError(f"Expected scalar concept ID elements, got {x_ndim}-D element")
                 if hasattr(x, "item"):
                     x = x.item()
-            if isinstance(x, np.bool_):
+            if isinstance(x, (np.datetime64, np.timedelta64)):
+                pass
+            elif isinstance(x, np.bool_):
                 x = bool(x)
             elif isinstance(x, np.integer):
                 x = int(x)

@@ -33,14 +33,14 @@ def validate_settings(args):
     )
     if normalize_geometry(args.geometry) != "euclidean" or (not allow_gpu and str(args.device) != "cpu"):
         raise ValueError(f"{args.training_method} produces native Euclidean vectors on CPU. Use --geometry euclidean --device cpu.")
-    if _is_bool(args.embedding_dim) or not isinstance(args.embedding_dim, (int, np.integer)) or args.embedding_dim < 1:
+    if _is_bool(args.embedding_dim) or isinstance(args.embedding_dim, (np.timedelta64, np.datetime64)) or not isinstance(args.embedding_dim, (int, np.integer)) or args.embedding_dim < 1:
         raise ValueError("embedding_dim must be positive")
     if parent == "order" and cfg.mode == "vendrov" and (
-        _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1
+        _is_bool(args.batch_size) or isinstance(args.batch_size, (np.timedelta64, np.datetime64)) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1
     ):
         raise ValueError("order (mode=vendrov) requires a positive batch_size")
     if parent == "autoencoder" and cfg.decoder == "cosine_infonce" and (
-        _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1
+        _is_bool(args.batch_size) or isinstance(args.batch_size, (np.timedelta64, np.datetime64)) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1
     ):
         raise ValueError("autoencoder (decoder=cosine_infonce) requires a positive batch_size")
     if parent == "svd" and cfg.matrix in ("katz", "ppr") and args.embedding_dim < 2:
@@ -51,7 +51,7 @@ def validate_settings(args):
 
 
 def _validate_seed(seed) -> int:
-    if _is_bool(seed) or not isinstance(seed, (int, np.integer)) or not (0 <= int(seed) < (1 << 63)):
+    if _is_bool(seed) or isinstance(seed, (np.timedelta64, np.datetime64)) or not isinstance(seed, (int, np.integer)) or not (0 <= int(seed) < (1 << 63)):
         raise ValueError("seed must be a non-negative 64-bit integer")
     return int(seed)
 
@@ -198,7 +198,7 @@ def _vendrov_order_coordinates(dataset, args, cfg):
         opt = torch.optim.Adam([raw], lr=cfg.lr)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.epochs), eta_min=cfg.lr * 0.1)
         cap = 900_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
-        if _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1:
+        if _is_bool(args.batch_size) or isinstance(args.batch_size, (np.timedelta64, np.datetime64)) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1:
             raise ValueError("order (mode=vendrov) requires a positive batch_size")
         bs = min(args.batch_size, max(1, min(len(anc_all), cap) if cap > 0 else len(anc_all)))
 
@@ -518,6 +518,7 @@ def fit_classical(dataset, args, root, stage):
     ds64 = float(model.distance_scale)
     had_nonzero = False
     has_scaled_nonzero = False
+    max_abs_f32 = 0.0
     with torch.no_grad(), np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         for start in range(0, n, 32768):
             block = slice(start, start + 32768)
@@ -529,9 +530,13 @@ def fit_classical(dataset, args, root, stage):
                 raise ValueError("Coordinates exceed float32 range after applying euclidean_distance_scale")
             if np.any(scaled != 0.0):
                 has_scaled_nonzero = True
+                blk_max = float(np.max(np.abs(scaled)))
+                if blk_max > max_abs_f32:
+                    max_abs_f32 = blk_max
             model.coordinates()[block].copy_(torch.from_numpy(scaled))
-    if had_nonzero and not has_scaled_nonzero:
-        raise ValueError("Coordinates underflowed to zero after applying euclidean_distance_scale")
+    f32_tiny = float(np.finfo(np.float32).tiny)
+    if had_nonzero and (not has_scaled_nonzero or max_abs_f32 < f32_tiny):
+        raise ValueError("Coordinates underflowed to zero or subnormal range after applying euclidean_distance_scale")
     details.update(native_origin=origin.tolist(), numpy_version=np.__version__, scipy_version=scipy.__version__,
                    compute_device=str(args.device) if (parent == "order" and cfg.mode == "vendrov") or (parent == "autoencoder" and cfg.decoder == "cosine_infonce") else "cpu")
     return model.eval(), details

@@ -45,7 +45,7 @@ class GraphPartition:
 def split_edges(dataset, args):
     raw_vf = args.validation_fraction
     if (
-        isinstance(raw_vf, (bool, np.bool_))
+        isinstance(raw_vf, (bool, np.bool_, np.timedelta64, np.datetime64))
         or not isinstance(raw_vf, (int, float, np.integer, np.floating))
     ):
         raise ValueError("validation_fraction must lie strictly between 0 and 0.5")
@@ -74,7 +74,7 @@ def split_edges(dataset, args):
         raise ValueError(f"Unknown retrieval direction: {args.retrieval_direction!r}")
     split_seed = args.split_seed
     if (
-        isinstance(split_seed, (bool, np.bool_))
+        isinstance(split_seed, (bool, np.bool_, np.timedelta64, np.datetime64))
         or str(getattr(split_seed, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(split_seed, (int, np.integer))
         or int(split_seed) < 0

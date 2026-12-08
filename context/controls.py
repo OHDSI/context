@@ -38,7 +38,7 @@ def _unwrap_id(value):
         value = value.item()
     if isinstance(value, np.bool_):
         return bool(value)
-    if isinstance(value, np.integer):
+    if isinstance(value, np.integer) and not isinstance(value, np.timedelta64):
         return int(value)
     if isinstance(value, np.str_):
         return str(value)
@@ -111,7 +111,7 @@ def _degree_groups(source, graph_file, ids, metadata):
 
 def permute_embedding(source, destination, *, seed=1, matching="none", graph_file=None, observed_ids=None, strata=None, write_tsv=False):
     if (
-        isinstance(seed, (bool, np.bool_))
+        isinstance(seed, (bool, np.bool_, np.timedelta64, np.datetime64))
         or str(getattr(seed, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(seed, (int, np.integer))
         or not (0 <= int(seed) < (1 << 63))
@@ -163,6 +163,8 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
             groups = ext * span + (groups - groups.min())
     fixed = {row for row in (meta.get("root_index"), meta.get("graph_root_index")) if row is not None}
     if observed_ids is not None:
+        if isinstance(observed_ids, (str, bytes, bytearray, memoryview, Mapping)):
+            raise ValueError("observed_ids must be a 1-D sequence of concept IDs, not a string, bytes, or mapping")
         obs_ndim = getattr(observed_ids, "ndim", None)
         if obs_ndim is not None and obs_ndim != 1:
             raise ValueError(f"observed_ids must be a 1-D sequence, got {obs_ndim}-D input")
@@ -228,10 +230,14 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
         except (OSError, UnicodeDecodeError) as error:
             raise ValueError(f"Could not read companion labels.tsv alongside {source}: {error}") from error
         labels = raw_labels.removesuffix("\n").split("\n") if raw_labels else []
+    if not destination.name or destination.name in (".", ".."):
+        raise ValueError(f"Choose a valid non-empty destination directory name for the permutation: {destination}")
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"Choose a new destination for the permutation: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     lock_path = destination.parent / ("." + destination.name + ".lock")
-    if lock_path.is_symlink() or lock_path.is_dir():
-        raise ValueError(f"Refusing to use symlink or directory as lockfile: {lock_path}")
+    if lock_path.is_symlink() or (lock_path.exists() and not lock_path.is_file()):
+        raise ValueError(f"Refusing to use non-regular file as lockfile: {lock_path}")
     with FileLock(lock_path):
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(f"Choose a new destination for the permutation: {destination}")

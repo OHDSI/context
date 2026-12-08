@@ -28,12 +28,14 @@ def _integer_id(value, field):
     if getattr(value, "ndim", 0) != 0:
         raise ValueError(f"Invalid {field}")
     dtype_name = str(getattr(value, "dtype", ""))
-    if "bool" in dtype_name or "complex" in dtype_name:
+    if "bool" in dtype_name or "complex" in dtype_name or "datetime" in dtype_name or "timedelta" in dtype_name:
         raise ValueError(f"Expected a nonnegative integer for {field}")
     if isinstance(value, np.ndarray) and value.ndim == 0:
-        value = value.item()
+        value = value[()] if value.dtype.kind in ("M", "m") else value.item()
     elif hasattr(value, "item") and dtype_name.startswith("torch."):
         value = value.item()
+    if isinstance(value, (np.datetime64, np.timedelta64)):
+        raise ValueError(f"Expected a nonnegative integer for {field}")
     if isinstance(value, (bytes, bytearray)):
         try:
             value = value.decode("utf-8")
@@ -44,7 +46,7 @@ def _integer_id(value, field):
             value = Decimal(value)
         except InvalidOperation:
             raise ValueError(f"Invalid {field}") from None
-    if isinstance(value, (bool, np.bool_, complex, np.complexfloating)) or not isinstance(value, (Real, Decimal)):
+    if isinstance(value, (bool, np.bool_, complex, np.complexfloating, np.datetime64, np.timedelta64)) or not isinstance(value, (Real, Decimal)):
         raise ValueError(f"Expected a nonnegative integer for {field}")
     if isinstance(value, Decimal):
         if not value.is_finite() or value < 0 or value > Decimal((1 << 63) - 1):
@@ -352,14 +354,16 @@ def extract_plp_concepts(data, analysis_ids=None, root_concept_id=None, *, allow
     if analysis_ids is not None:
         aid_dtype = str(getattr(analysis_ids, "dtype", ""))
         if (
-            isinstance(analysis_ids, (bool, np.bool_, complex, np.complexfloating))
-            or "bool" in aid_dtype or "complex" in aid_dtype
+            isinstance(analysis_ids, (bool, np.bool_, complex, np.complexfloating, np.datetime64, np.timedelta64))
+            or "bool" in aid_dtype or "complex" in aid_dtype or "datetime" in aid_dtype or "timedelta" in aid_dtype
         ):
             raise ValueError(f"Expected an integer analysisId, got {analysis_ids!r}")
         if getattr(analysis_ids, "ndim", None) == 0:
             analysis_ids = [analysis_ids.item()]
         elif isinstance(analysis_ids, (Real, Decimal, str, bytes, bytearray)):
             analysis_ids = [analysis_ids]
+        elif not hasattr(analysis_ids, "__iter__"):
+            raise ValueError(f"Expected an integer or iterable of analysisIds, got {analysis_ids!r}")
         analysis_ids = tuple(sorted({_integer_id(i, "analysisId") for i in analysis_ids}))
     if root_concept_id is not None:
         root_concept_id = _integer_id(root_concept_id, "root concept ID")

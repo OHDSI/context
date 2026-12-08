@@ -378,7 +378,8 @@ class _PoincareProjectedAdam(torch.optim.Optimizer):
                     g_c = g_x.to(comp_dtype)
                     exp_avg = _ensure_state_tensor(state, "exp_avg", x_c.shape, comp_dtype, x_c.device)
                     exp_avg_sq = _ensure_state_tensor(state, "exp_avg_sq", (x_c.shape[0], 1), comp_dtype, x_c.device)
-                    u2 = safe_clamp_max((sqrt_c * poincare_project(x_c, c)).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
+                    x_proj = poincare_project(x_c, c)
+                    u2 = safe_clamp_max((sqrt_c * x_proj).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
                     inv_lambda = 0.5 * (1.0 - u2)
                     g_r_raw = inv_lambda * g_c
                     # Prevent inner_g = ||g_r_raw||^2 from overflowing float32 at huge gradients / c=1e38
@@ -398,9 +399,9 @@ class _PoincareProjectedAdam(torch.optim.Optimizer):
                     denom = (exp_avg_sq / bc2).sqrt().add_(eps)
                     direction = (exp_avg / bc1) / denom
                     if eff_lr != 0.0:
-                        x_new = poincare_expmap(x_c, direction, c, step_scale=-eff_lr)
+                        x_new = poincare_expmap(x_proj, direction, c, step_scale=-eff_lr)
                     else:
-                        x_new = poincare_project(x_c, c)
+                        x_new = x_proj
                     u2_new = safe_clamp_max((sqrt_c * x_new).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
                     inv_lambda_new = 0.5 * (1.0 - u2_new)
                     exp_avg.mul_(inv_lambda_new / inv_lambda)
@@ -682,7 +683,8 @@ _PoincareDiskAdam = _PoincareProjectedAdam
 
 def make_optimizer(model, args, rate):
     device = model.coordinates().device.type
-    sparse_capable = device in ("cpu", "cuda") and args.optimizer == "sgd" and model.geometry in ("hyperbolic", "euclidean")
+    is_cpu_f16 = device == "cpu" and model.coordinates().dtype == torch.float16
+    sparse_capable = device in ("cpu", "cuda") and not is_cpu_f16 and args.optimizer == "sgd" and model.geometry in ("hyperbolic", "euclidean")
     if args.sgd_updates == "sparse" and not sparse_capable:
         raise ValueError("Sparse row updates require SGD on CPU or CUDA for hyperbolic or euclidean geometry")
     sampled_rows = args.batch_size * (args.negative_samples + 2)
@@ -700,8 +702,8 @@ def make_optimizer(model, args, rate):
     is_lowp = model.coordinates().dtype in (torch.float16, torch.bfloat16)
     if model.geometry == "hyperbolic":
         c_val = float(model.curvature.item())
-        # On MPS, low-precision (float16/bfloat16), or high curvature c > 1, use float32-upcasted safe optimizers
-        if device == "mps" or is_lowp or c_val > 1.0:
+        # On MPS, low-precision (float16/bfloat16), high curvature c > 1, or tiny curvature c < 1e-12 (where hypll's c+1e-15 crushes valid balls), use safe optimizers
+        if device == "mps" or is_lowp or c_val > 1.0 or c_val < 1e-12:
             return (
                 _PoincareProjectedAdam(model, rate, has_radius_column=False, curvature_damp=True)
                 if args.optimizer == "adam"

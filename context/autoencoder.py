@@ -61,10 +61,25 @@ class ReconstructionPairs:
         return positives, np.column_stack(divmod(keys, self.n))
 
 
-def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
+def _parse_device(raw_device) -> torch.device:
+    if isinstance(raw_device, torch.device):
+        device = raw_device
+    elif isinstance(raw_device, str) and raw_device:
+        try:
+            device = torch.device(raw_device)
+        except (RuntimeError, TypeError, ValueError) as error:
+            raise ValueError(f"Invalid device {raw_device!r}: {error}") from error
+    else:
+        raise ValueError(f"Invalid device {raw_device!r}")
+    if device.type == "meta":
+        raise ValueError("device='meta' is not supported for graph autoencoder")
+    return device
+
+
+def _appnp_cosine_infonce(adjacency, dataset, args, cfg, seed_i: int, dim_i: int):
     """Repaired GAE: APPNP residual propagation + Cosine InfoNCE (supports CPU/MPS/CUDA)."""
-    device = torch.device(args.device)
-    n, d = dataset.num_nodes, args.embedding_dim
+    device = _parse_device(args.device)
+    n, d = dataset.num_nodes, dim_i
     deg = np.asarray(adjacency.sum(axis=1)).ravel().astype(np.float32)
     d_is = 1.0 / np.sqrt(np.maximum(deg, 1.0))
     a_norm = (sparse.diags(d_is) @ adjacency @ sparse.diags(d_is)).tocoo()
@@ -84,12 +99,12 @@ def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
             h = (1.0 - cfg.appnp_alpha) * agg + cfg.appnp_alpha * x
         return h
 
-    with scoped_torch_seed(args.seed, device):
+    with scoped_torch_seed(seed_i, device):
         base = nn.Parameter(torch.randn(n, d, device=device) * 0.1)
         lin1 = nn.Linear(d, d).to(device)
         opt = torch.optim.Adam([base] + list(lin1.parameters()), lr=cfg.lr)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.epochs), eta_min=cfg.lr * 0.1)
-        if _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1:
+        if _is_bool(args.batch_size) or isinstance(args.batch_size, (np.timedelta64, np.datetime64)) or not isinstance(args.batch_size, (int, np.integer)) or int(args.batch_size) < 1:
             raise ValueError("autoencoder (decoder=cosine_infonce) requires a positive batch_size")
         bs = min(max(64, int(args.batch_size)), len(e_src))
         n_neg = max(4, cfg.negatives)
@@ -138,20 +153,28 @@ def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
 
 
 def autoencoder_coordinates(dataset, args, stage):
-    if _is_bool(args.seed) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
+    from pathlib import Path
+    stage = Path(stage)
+    if stage.is_symlink() or not stage.is_dir():
+        raise ValueError(f"Autoencoder recovery stage is not a regular directory: {stage}")
+    _parse_device(args.device)
+    if _is_bool(args.seed) or isinstance(args.seed, (np.timedelta64, np.datetime64)) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
         raise ValueError(f"seed must be a non-negative 64-bit integer, got {args.seed!r}")
-    if _is_bool(args.checkpoint_interval) or not isinstance(args.checkpoint_interval, (int, np.integer)) or not (1 <= int(args.checkpoint_interval) < (1 << 63)):
+    if _is_bool(args.checkpoint_interval) or isinstance(args.checkpoint_interval, (np.timedelta64, np.datetime64)) or not isinstance(args.checkpoint_interval, (int, np.integer)) or not (1 <= int(args.checkpoint_interval) < (1 << 63)):
         raise ValueError(f"checkpoint_interval must be a positive integer, got {args.checkpoint_interval!r}")
-    if _is_bool(args.embedding_dim) or not isinstance(args.embedding_dim, (int, np.integer)) or int(args.embedding_dim) < 1:
+    if _is_bool(args.embedding_dim) or isinstance(args.embedding_dim, (np.timedelta64, np.datetime64)) or not isinstance(args.embedding_dim, (int, np.integer)) or int(args.embedding_dim) < 1:
         raise ValueError(f"embedding_dim must be a positive integer, got {args.embedding_dim!r}")
+    seed_i = int(args.seed)
+    ckpt_interval_i = int(args.checkpoint_interval)
+    dim_i = int(args.embedding_dim)
     cfg = resolve_method_config(args, method="autoencoder")
     adjacency = dataset.adjacency(False)
     if not dataset.num_edges:
-        return np.zeros((dataset.num_nodes, args.embedding_dim), dtype=np.float32), {
+        return np.zeros((dataset.num_nodes, dim_i), dtype=np.float32), {
             "algorithm": "graph autoencoder", "decoder": cfg.decoder, "epochs_completed": 0, "method_params": asdict(cfg)
         }
     if cfg.decoder == "cosine_infonce":
-        return _appnp_cosine_infonce(adjacency, dataset, args, cfg)
+        return _appnp_cosine_infonce(adjacency, dataset, args, cfg, seed_i, dim_i)
 
     pairs = ReconstructionPairs(adjacency)
     details = {"algorithm": "two-layer featureless GCN graph autoencoder", "decoder": "inner product",
@@ -160,12 +183,12 @@ def autoencoder_coordinates(dataset, args, stage):
                "negatives_per_positive": cfg.negatives, "learning_rate": cfg.lr, "epochs_completed": 0,
                "method_params": asdict(cfg)}
     if not len(pairs.positives):
-        return np.zeros((dataset.num_nodes, args.embedding_dim), dtype=np.float32), details
+        return np.zeros((dataset.num_nodes, dim_i), dtype=np.float32), details
     graph = normalized_graph(adjacency)
-    rng = np.random.default_rng(args.seed)
+    rng = np.random.default_rng(seed_i)
     with torch.random.fork_rng(devices=[]):
-        torch.random.default_generator.manual_seed(args.seed)
-        model = GraphAutoencoder(dataset.num_nodes, cfg.hidden, args.embedding_dim)
+        torch.random.default_generator.manual_seed(seed_i)
+        model = GraphAutoencoder(dataset.num_nodes, cfg.hidden, dim_i)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     checkpoint = stage / "progress.pt"
     ident_path = stage / "identity"
@@ -227,7 +250,7 @@ def autoencoder_coordinates(dataset, args, stage):
         optimizer.step()
         if not all(torch.isfinite(p).all() for p in model.parameters()):
             raise ValueError("Nonfinite graph autoencoder parameters after optimizer step")
-        if epoch == 1 or epoch == cfg.epochs or epoch % args.checkpoint_interval == 0:
+        if epoch == 1 or epoch == cfg.epochs or epoch % ckpt_interval_i == 0:
             with torch.no_grad():
                 if not torch.isfinite(model(graph)).all():
                     raise ValueError("Nonfinite graph autoencoder embeddings after optimizer step")

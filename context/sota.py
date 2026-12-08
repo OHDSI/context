@@ -46,6 +46,7 @@ from context.model import (
     _mul_by_log_scale_safe,
     _poincare_overflow_rows,
     _poincare_u2_clamped,
+    _raw_ball_distance,
     _unit_ball_distance,
     _is_bool,
     _is_complex,
@@ -114,10 +115,11 @@ def validate_sota_settings(args):
                 _check_curvature(bc, dtype=torch.float32)
     for int_f in ("epochs", "batch_size", "embedding_dim", "negative_samples"):
         v = getattr(args, int_f)
-        if _is_bool(v) or not isinstance(v, (int, np.integer)) or v < 1:
+        if _is_bool(v) or isinstance(v, (np.timedelta64, np.datetime64)) or not isinstance(v, (int, np.integer)) or v < 1:
             raise ValueError("epochs, batch_size, embedding_dim and negative_samples must be positive")
     if (
         _is_bool(args.learning_rate) or _is_complex(args.learning_rate)
+        or isinstance(args.learning_rate, (np.timedelta64, np.datetime64))
         or not isinstance(args.learning_rate, (int, float, np.integer, np.floating))
         or not math.isfinite(args.learning_rate) or not (0.0 < float(args.learning_rate) <= 1e35)
     ):
@@ -240,11 +242,14 @@ def _poincare_distance(u: torch.Tensor, v: torch.Tensor, c: float, *, unit_scale
     bad = non_fin | over
     u_c = torch.where(bad.unsqueeze(-1), torch.zeros_like(u_raw), u_raw)
     v_c = torch.where(bad.unsqueeze(-1), torch.zeros_like(v_raw), v_raw)
-    unit_chord = _scaled_euc_dist(u_c, v_c, sqrt_c)
     m_eps = 1e-12 if comp_dtype == torch.float64 else 1e-6
     du = safe_clamp_min(1.0 - _poincare_u2_clamped(u_c, c, 1.0 - m_eps, keepdim=False), m_eps)
     dv = safe_clamp_min(1.0 - _poincare_u2_clamped(v_c, c, 1.0 - m_eps, keepdim=False), m_eps)
-    out_clean = _unit_ball_distance(unit_chord, du, dv, c, unit_scale=unit_scale)
+    if (not unit_scale) and c < 1.0:
+        out_clean = _raw_ball_distance(_safe_l2(u_c, v_c), du, dv, c)
+    else:
+        unit_chord = _scaled_euc_dist(u_c, v_c, sqrt_c)
+        out_clean = _unit_ball_distance(unit_chord, du, dv, c, unit_scale=unit_scale)
     bad_val = torch.where(non_fin, torch.full_like(out_clean, torch.nan), torch.full_like(out_clean, torch.inf))
     out = _IsolateBadRows.apply(out_clean, bad_val, bad, non_fin, True, u_raw, v_raw)
     return _cast_back_lowp(out, orig_dtype)
@@ -283,11 +288,19 @@ def _geom_distance(u: torch.Tensor, v: torch.Tensor, geometry: str, curvature: f
             ub, vb = u_c[..., s:e], v_c[..., s:e]
             log_w = math.log(alpha_m) + 0.5 * math.log(float(bw))
             if bg == "lorentz":
-                dk_u = lorentz_distance(ub, vb, bc, unit_scale=True)
-                terms.append(_mul_by_log_scale_safe(dk_u, log_w - 0.5 * math.log(float(bc))))
+                if float(bc) >= 1.0:
+                    dk_u = lorentz_distance(ub, vb, bc, unit_scale=True)
+                    terms.append(_mul_by_log_scale_safe(dk_u, log_w - 0.5 * math.log(float(bc))))
+                else:
+                    dk = lorentz_distance(ub, vb, bc, unit_scale=False)
+                    terms.append(_mul_by_log_scale_safe(dk, log_w))
             elif bg == "hyperbolic":
-                dk_u = _poincare_distance(ub, vb, bc, unit_scale=True)
-                terms.append(_mul_by_log_scale_safe(dk_u, log_w - 0.5 * math.log(float(bc))))
+                if float(bc) >= 1.0:
+                    dk_u = _poincare_distance(ub, vb, bc, unit_scale=True)
+                    terms.append(_mul_by_log_scale_safe(dk_u, log_w - 0.5 * math.log(float(bc))))
+                else:
+                    dk = _poincare_distance(ub, vb, bc, unit_scale=False)
+                    terms.append(_mul_by_log_scale_safe(dk, log_w))
             else:
                 if -700.0 <= log_w <= 700.0:
                     terms.append(_scaled_euc_dist(ub, vb, math.exp(log_w)))
@@ -569,11 +582,13 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
     tl_s = torch.sqrt(inv_su_c.square() + u_s_sq)
     tr_s = torch.sqrt(inv_sv_c.square() + v_s_sq)
 
-    # Overflow-free log-based inner-ball half-aperture saturation (pi/2) with zero asin boundary grad blowup
+    # Overflow-free & cancellation-free inner-ball half-aperture saturation (pi/2) with zero asin boundary grad blowup
+    sin_aper_mid = (2.0 * aperture) * inv_su_c / safe_clamp_min(nu_s, tiny)
+    sin_aper_exp = torch.exp(safe_clamp_max(math.log(2.0 * aperture) - log_sc_ru, 30.0))
     sin_aper_raw = torch.where(
         zero_u_1,
         torch.full_like(nu_s, 2.0),
-        torch.exp(safe_clamp_max(math.log(2.0 * aperture) - log_sc_ru, 30.0)),
+        torch.where(mid_u, sin_aper_mid, sin_aper_exp),
     )
     clamped_aper = zero_u_1 | (sin_aper_raw >= (1.0 - eps))
     sin_aper_safe = torch.where(clamped_aper, torch.zeros_like(sin_aper_raw), sin_aper_raw)
@@ -648,7 +663,7 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
     tx_n = torch.sqrt(1.0 + u_n_sq)
     ty_n = torch.sqrt(1.0 + v_n_sq)
     ru_n = torch.where(zero_u_1 | (~both_near), torch.zeros_like(u_n_sq), _ScaledL2Norm.apply(u_n))
-    diff_c = p_cart - c_cart
+    diff_c = (u_n - v_n) if sqrt_c >= 1.0 else (p_cart - c_cart)
     sd_c = diff_c.detach().abs().amax(dim=-1, keepdim=True)
     bad_c = (~torch.isfinite(diff_c.detach())).any(dim=-1)
     nz_c = (sd_c > 0) & (~bad_c.unsqueeze(-1))
@@ -1879,8 +1894,8 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
                         vp = emb(torch.from_numpy(vp_np).to(device))
                         vc = emb(torch.from_numpy(vc_np).to(device))
                         vn = emb(torch.from_numpy(neg_np).to(device))
-                        dp = _geom_distance(vp, vc, geom, c) * math.sqrt(c)
-                        dn = _geom_distance(vp.unsqueeze(1).expand_as(vn), vn, geom, c) * math.sqrt(c)
+                        dp = _geom_distance(vp, vc, geom, c, unit_scale=True)
+                        dn = _geom_distance(vp.unsqueeze(1).expand_as(vn), vn, geom, c, unit_scale=True)
                         loss = loss + dist_w * safe_infonce_loss(torch.cat([-dp.unsqueeze(1), -dn], dim=1), float(cfg.temperature))
 
                 if cfg.stress_weight > 0 and lm_rows_t is not None and lm_hops_t is not None:
@@ -1888,7 +1903,7 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
                     ns = c_t[:bn]
                     lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
                     true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
-                    pred_d = _geom_distance(emb(ns), emb(lm_rows_t[lcol]), geom, c) * math.sqrt(c)
+                    pred_d = _geom_distance(emb(ns), emb(lm_rows_t[lcol]), geom, c, unit_scale=True)
                     loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / safe_clamp_min(true_d, 1.0)) ** 2).mean()
 
                 opt.zero_grad(set_to_none=True)
@@ -1994,8 +2009,8 @@ def _run_disks(dag, dataset, args, cfg, root, device):
 
                 zp, zc, zn0 = centers[p], centers[ch], centers[disk_neg]
                 rp, rc, rn0 = F.softplus(raw_r[p]) + 1e-4, F.softplus(raw_r[ch]) + 1e-4, F.softplus(raw_r[disk_neg]) + 1e-4
-                d_pc = _geom_distance(zp, zc, geom, c, dist_mult) * d_scale_c
-                d_pn0 = _geom_distance(zp, zn0, geom, c, dist_mult) * d_scale_c
+                d_pc = _geom_distance(zp, zc, geom, c, dist_mult, unit_scale=True)
+                d_pn0 = _geom_distance(zp, zn0, geom, c, dist_mult, unit_scale=True)
                 valid_dn = ((disk_neg != ch) & (disk_neg != p)).float()
                 neg_disk_term = (safe_clamp_min((rp - (d_pn0 + rn0)) + cfg.margin, 0.0) * valid_dn).sum() / safe_clamp_min(valid_dn.sum(), 1.0)
 
@@ -2006,7 +2021,7 @@ def _run_disks(dag, dataset, args, cfg, root, device):
                 )
                 if cfg.distance_weight > 0:
                     bad_neg = (negs == ch.unsqueeze(1)) | (negs == p.unsqueeze(1))
-                    d_negs = _geom_distance(zp.unsqueeze(1).expand_as(centers[negs]), centers[negs], geom, c, dist_mult) * d_scale_c
+                    d_negs = _geom_distance(zp.unsqueeze(1).expand_as(centers[negs]), centers[negs], geom, c, dist_mult, unit_scale=True)
                     wh = 1.0 / safe_clamp_min(h, 1.0)
                     loss_nce = (
                         safe_infonce_loss(torch.cat([-d_pc.unsqueeze(1), -d_negs], dim=1), float(cfg.temperature), bad_neg=bad_neg, reduction="none") * wh
@@ -2017,7 +2032,7 @@ def _run_disks(dag, dataset, args, cfg, root, device):
                     ns = ch[:bn]
                     lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
                     true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
-                    pred_d = _geom_distance(centers[ns], centers[lm_rows_t[lcol]], geom, c, dist_mult) * d_scale_c
+                    pred_d = _geom_distance(centers[ns], centers[lm_rows_t[lcol]], geom, c, dist_mult, unit_scale=True)
                     loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / safe_clamp_min(true_d, 1.0)) ** 2).mean()
 
                 opt.zero_grad(set_to_none=True)

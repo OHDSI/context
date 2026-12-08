@@ -162,25 +162,37 @@ def walk_coordinates(dataset, args, stage):
         from gensim.models import Word2Vec
     except ImportError as error:
         raise ImportError("Install the walks extra to use DeepWalk or node2vec: uv sync --extra walks") from error
+    stage = Path(stage)
+    if stage.is_symlink() or not stage.is_dir():
+        raise ValueError(f"Walk recovery stage is not a regular directory: {stage}")
     cfg = resolve_method_config(args)
     if (
-        isinstance(args.seed, (bool, np.bool_)) or str(getattr(args.seed, "dtype", "")) in ("bool", "torch.bool")
+        isinstance(args.seed, (bool, np.bool_, np.timedelta64, np.datetime64)) or str(getattr(args.seed, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 32))
     ):
         raise ValueError(f"Walk seed must be a 32-bit non-negative integer, got {args.seed!r}")
     if (
-        isinstance(args.checkpoint_interval, (bool, np.bool_)) or str(getattr(args.checkpoint_interval, "dtype", "")) in ("bool", "torch.bool")
+        isinstance(args.checkpoint_interval, (bool, np.bool_, np.timedelta64, np.datetime64)) or str(getattr(args.checkpoint_interval, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(args.checkpoint_interval, (int, np.integer)) or not (1 <= int(args.checkpoint_interval) < (1 << 63))
     ):
         raise ValueError(f"checkpoint_interval must be a positive integer, got {args.checkpoint_interval!r}")
     if (
-        isinstance(args.embedding_dim, (bool, np.bool_)) or str(getattr(args.embedding_dim, "dtype", "")) in ("bool", "torch.bool")
+        isinstance(args.embedding_dim, (bool, np.bool_, np.timedelta64, np.datetime64)) or str(getattr(args.embedding_dim, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(args.embedding_dim, (int, np.integer)) or not (1 <= int(args.embedding_dim) < (1 << 31))
     ):
         raise ValueError(f"embedding_dim must be a positive 32-bit integer, got {args.embedding_dim!r}")
+    if args.threads is not None and (
+        isinstance(args.threads, (bool, np.bool_, np.timedelta64, np.datetime64)) or str(getattr(args.threads, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(args.threads, (int, np.integer)) or not (1 <= int(args.threads) <= 4096)
+    ):
+        raise ValueError(f"threads must be None or an integer in [1, 4096], got {args.threads!r}")
+    seed_i = int(args.seed)
+    ckpt_interval_i = int(args.checkpoint_interval)
+    dim_i = int(args.embedding_dim)
+    workers_i = 1 if args.threads is None else int(args.threads)
     adj = dataset.adjacency(False)
     rel_bundle = (
-        load_extra_relationships(getattr(args, "extra_relationships", None), dataset.concept_ids, hub_cap=cfg.hub_cap, seed=args.seed)
+        load_extra_relationships(getattr(args, "extra_relationships", None), dataset.concept_ids, hub_cap=cfg.hub_cap, seed=seed_i)
         if cfg.include_relations else None
     )
     if rel_bundle is not None:
@@ -213,7 +225,7 @@ def walk_coordinates(dataset, args, stage):
         raise ValueError(f"walk negatives must lie in [0, 10000], got {neg_k!r}")
     if not (1 <= int(args.embedding_dim) < (1 << 31)):
         raise ValueError(f"embedding_dim must be a positive 32-bit integer, got {args.embedding_dim!r}")
-    result = np.zeros((dataset.num_nodes, args.embedding_dim), dtype=np.float32)
+    result = np.zeros((dataset.num_nodes, dim_i), dtype=np.float32)
     algo_name = (
         "OWL2Vec* heterogeneous walks"
         if (rel_bundle or lex_bundle)
@@ -234,7 +246,7 @@ def walk_coordinates(dataset, args, stage):
         "subsample": cfg.subsample,
         "has_extra_relations": rel_bundle is not None,
         "has_lexical_tokens": lex_bundle is not None,
-        "walk_workers": args.threads or 1,
+        "walk_workers": workers_i,
         "isolates_without_walks": dataset.num_nodes - len(corpus.active),
         "walk_epochs_completed": 0,
         "method_params": asdict(cfg),
@@ -284,7 +296,7 @@ def walk_coordinates(dataset, args, stage):
         min_alpha_val = getattr(model, "min_alpha", None)
 
         def _is_finite_real(val) -> bool:
-            if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+            if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(val, (int, float, np.integer, np.floating)):
                 return False
             try:
                 return math.isfinite(float(val))
@@ -296,8 +308,8 @@ def walk_coordinates(dataset, args, stage):
             type(corpus_count) is not int or not (1 <= corpus_count <= (1 << 53))
             or (corpus_total_words is not None and (type(corpus_total_words) is not int or not (0 <= corpus_total_words <= (1 << 53))))
             or type(getattr(wv, "vector_size", None)) is not int
-            or wv.vector_size != args.embedding_dim
-            or type(layer1_size) is not int or layer1_size != args.embedding_dim
+            or wv.vector_size != dim_i
+            or type(layer1_size) is not int or layer1_size != dim_i
             or type(batch_words) is not int or not (1 <= batch_words <= 10000)
             or not isinstance(getattr(model, "random", None), np.random.RandomState)
             or isinstance(cbow_mean, bool) or cbow_mean not in (0, 1)
@@ -310,7 +322,7 @@ def walk_coordinates(dataset, args, stage):
             or not _is_finite_real(total_train_time) or float(total_train_time) < 0.0
             or not isinstance(lifecycle_events, list)
             or not isinstance(wv_vecs, np.ndarray)
-            or wv_vecs.ndim != 2 or wv_vecs.shape != (vocab_n, args.embedding_dim)
+            or wv_vecs.ndim != 2 or wv_vecs.shape != (vocab_n, dim_i)
             or wv_vecs.dtype != np.float32
             or not wv_vecs.flags["C_CONTIGUOUS"]
             or not np.isfinite(wv_vecs).all()
@@ -354,7 +366,7 @@ def walk_coordinates(dataset, args, stage):
             points_exp = expandos.get("point") if isinstance(expandos, dict) else None
             if (
                 not isinstance(syn1, np.ndarray) or syn1.ndim != 2
-                or syn1.shape != (vocab_n, args.embedding_dim)
+                or syn1.shape != (vocab_n, dim_i)
                 or syn1.dtype != np.float32
                 or not syn1.flags["C_CONTIGUOUS"]
                 or not np.isfinite(syn1).all()
@@ -379,7 +391,7 @@ def walk_coordinates(dataset, args, stage):
             cum_table = getattr(model, "cum_table", None)
             if (
                 not isinstance(syn1neg, np.ndarray) or syn1neg.ndim != 2
-                or syn1neg.shape != (vocab_n, args.embedding_dim)
+                or syn1neg.shape != (vocab_n, dim_i)
                 or syn1neg.dtype != np.float32
                 or not syn1neg.flags["C_CONTIGUOUS"]
                 or not np.isfinite(syn1neg).all()
@@ -393,9 +405,9 @@ def walk_coordinates(dataset, args, stage):
         model.workers = settings["walk_workers"]
     else:
         model = Word2Vec(
-            vector_size=args.embedding_dim, window=cfg.window, min_count=1, sg=1,
-            hs=int(hs), negative=neg_k, sample=cfg.subsample, seed=args.seed,
-            workers=settings["walk_workers"], sorted_vocab=1,
+            vector_size=dim_i, window=cfg.window, min_count=1, sg=1,
+            hs=int(hs), negative=neg_k, sample=cfg.subsample, seed=seed_i,
+            workers=workers_i, sorted_vocab=1,
         )
         model.build_vocab(corpus)
         model.context_walk_epoch = 0
@@ -414,7 +426,7 @@ def walk_coordinates(dataset, args, stage):
         ):
             raise ValueError("Non-finite walk embeddings produced during training")
         model.context_walk_epoch = epoch
-        if epoch == 1 or epoch == cfg.epochs or epoch % args.checkpoint_interval == 0:
+        if epoch == 1 or epoch == cfg.epochs or epoch % ckpt_interval_i == 0:
             if checkpoint.is_symlink() or checkpoint.is_dir():
                 raise ValueError(f"Walk recovery checkpoint target is not a regular file: {checkpoint}")
             fd, tmp_name = tempfile.mkstemp(prefix=".walk.model.", suffix=".tmp", dir=stage)

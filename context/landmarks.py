@@ -12,7 +12,15 @@ from scipy.sparse.csgraph import connected_components, dijkstra
 
 from context.loss import safe_infonce_loss
 from context.methods import normalize_geometry, resolve_method_config, resolve_product_geometry
-from context.model import _div_by_pos_float_safe, _is_bool, _safe_l2, _weighted_hypot, create_embedding, lorentz_distance, poincare_project, safe_clamp_max, safe_clamp_min, scoped_torch_seed
+from context.model import _div_by_pos_float_safe, _is_bool, _mul_by_log_scale_safe, _safe_l2, _weighted_hypot, create_embedding, lorentz_distance, poincare_project, safe_clamp_max, safe_clamp_min, scoped_torch_seed
+
+
+def _is_int_scalar(v) -> bool:
+    return (
+        not _is_bool(v)
+        and not isinstance(v, (np.timedelta64, np.datetime64))
+        and isinstance(v, (int, np.integer))
+    )
 from context.optim import ManifoldAdam
 
 
@@ -40,11 +48,11 @@ class LandmarkDistances:
 
 def landmark_distances(dataset, root, count, seed):
     n = dataset.num_nodes
-    if _is_bool(count) or not isinstance(count, (int, np.integer)) or n == 0 or int(count) < 2:
+    if not _is_int_scalar(count) or n == 0 or int(count) < 2:
         raise ValueError("Landmark fitting requires a nonempty graph and a landmark budget of at least two")
     count = int(count)
     if root is not None:
-        if _is_bool(root) or not isinstance(root, (int, np.integer)) or not (0 <= int(root) < n):
+        if not _is_int_scalar(root) or not (0 <= int(root) < n):
             raise ValueError("Landmark root must be None or a valid integer node index")
         root = int(root)
     adjacency = dataset.adjacency(False)
@@ -60,7 +68,7 @@ def landmark_distances(dataset, root, count, seed):
         bridges = csr_matrix((np.ones(components, dtype=bool), (representatives, np.zeros(components, dtype=int))),
                              shape=(n, 1))
         adjacency = bmat([[adjacency, bridges], [bridges.T, None]], format="csr")
-    if _is_bool(seed) or not isinstance(seed, (int, np.integer)) or not (0 <= int(seed) < (1 << 63)):
+    if not _is_int_scalar(seed) or not (0 <= int(seed) < (1 << 63)):
         raise ValueError("Landmark seed must be a non-negative 64-bit integer")
     priority = np.random.default_rng(int(seed)).permutation(n)
     pivot = int(priority[0]) if root is None else root
@@ -150,7 +158,7 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
         if geom == "product"
         else None
     )
-    if _is_bool(args.seed) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
+    if not _is_int_scalar(args.seed) or not (0 <= int(args.seed) < (1 << 63)):
         raise ValueError("seed must be a non-negative 64-bit integer")
     seed_i = int(args.seed)
     alpha_m = _product_global_scale(prod_spec) if prod_spec is not None else 1.0
@@ -247,6 +255,11 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     anchor = model.root_concept_index
     dist_mult = float(getattr(model, "distance_scale", 1.0))
     prod_spec_dist = prod_spec
+    pure_euc_el = (
+        cfg.edge_length is not None
+        and (geom == "euclidean" or (geom == "product" and not curved_bws_p))
+    )
+    euc_el_log_scale = 0.0
     if flat_curved_single:
         el_f = float(cfg.edge_length)
         opt = ManifoldAdam(
@@ -279,7 +292,7 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
             if bg in ("hyperbolic", "lorentz") and (max_hops_ref * math.sqrt(float(bc)) * el_f < 1e-3):
                 opt_geoms.append("euclidean")
                 opt_curvs.append(0.0)
-                opt_bws.append(4.0 if bg == "hyperbolic" else 1.0)
+                opt_bws.append((4.0 if bg == "hyperbolic" else 1.0) * max(bw_n, float(bc) * el_f * el_f))
             else:
                 opt_geoms.append(bg)
                 opt_curvs.append(bc)
@@ -299,6 +312,40 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
             clip_grad_norm=2.0,
             euc_block_scale=1.0 / el_f,
         )
+    elif pure_euc_el:
+        el_f = float(cfg.edge_length)
+        if geom == "euclidean":
+            euc_el_log_scale = math.log(dist_mult) - math.log(el_f)
+            if abs(euc_el_log_scale) > math.log(1e35):
+                raise ValueError("euclidean_distance_scale / landmark_edge_length ratio exceeds float32 Hydra+ refinement dynamic range")
+            euc_opt_scale = math.exp(euc_el_log_scale)
+            opt_prod_euc = None
+        else:
+            if not (1e-35 <= el_f <= 1e35):
+                raise ValueError("landmark_edge_length must lie in [1e-35, 1e35] for float32 product Hydra+ refinement")
+            max_ebw = max(float(bw) for bw in model.block_weights)
+            log_max_ebw = math.log(max_ebw)
+            norm_bws_e = []
+            for bw in model.block_weights:
+                log_r = math.log(float(bw)) - log_max_ebw
+                if abs(log_r) > math.log(1e60):
+                    raise ValueError("Product block_weights span exceeds float32 Hydra+ refinement dynamic range")
+                norm_bws_e.append(math.exp(log_r))
+            prod_spec_dist = (model.block_slices, model.block_geoms, model.block_curvatures, norm_bws_e)
+            opt_prod_euc = prod_spec_dist
+            euc_opt_scale = 1.0 / el_f
+        opt = ManifoldAdam(
+            emb,
+            [dist_scale],
+            lr=cfg.refine_lr,
+            geometry=geom,
+            curvature=None,
+            prod_spec=opt_prod_euc,
+            riemannian_grad=False,
+            root_idx=anchor,
+            clip_grad_norm=2.0,
+            euc_block_scale=euc_opt_scale,
+        )
     else:
         euc_opt_scale = dist_mult if geom == "euclidean" else alpha_m
         opt = ManifoldAdam(
@@ -316,12 +363,12 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
             euc_block_scale=euc_opt_scale,
         )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.refine_epochs), eta_min=cfg.refine_lr * 0.1)
-    if _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1:
+    if not _is_int_scalar(args.batch_size) or int(args.batch_size) < 1:
         raise ValueError("batch_size must be a positive integer for landmark Hydra+ refinement")
-    if _is_bool(args.negative_samples) or not isinstance(args.negative_samples, (int, np.integer)) or int(args.negative_samples) < 1:
+    if not _is_int_scalar(args.negative_samples) or int(args.negative_samples) < 1:
         raise ValueError("negative_samples must be a positive integer for landmark Hydra+ refinement")
     n_neg = min(max(4, int(args.negative_samples)), max(4, n - 1))
-    bs = min(args.batch_size, len(src_np))
+    bs = min(int(args.batch_size), len(src_np))
 
     def _pair_dist(u_v, v_v):
         if flat_curved_single:
@@ -329,6 +376,12 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
             return _div_by_pos_float_safe(d, float(cfg.edge_length))
         if flat_curved_prod:
             d = _geom_distance(u_v, v_v, "product", 0.05, dist_mult, prod_spec=prod_spec_dist, unit_scale=False)
+            return _div_by_pos_float_safe(d, float(cfg.edge_length))
+        if pure_euc_el:
+            if geom == "euclidean":
+                d = _geom_distance(u_v, v_v, "euclidean", 0.05, 1.0, prod_spec=None, unit_scale=False)
+                return _mul_by_log_scale_safe(d, euc_el_log_scale)
+            d = _geom_distance(u_v, v_v, "product", 0.05, 1.0, prod_spec=prod_spec_dist, unit_scale=False)
             return _div_by_pos_float_safe(d, float(cfg.edge_length))
         return _geom_distance(u_v, v_v, geom, c or 0.05, dist_mult, prod_spec=prod_spec, unit_scale=True)
 
@@ -459,7 +512,7 @@ def _fit_single_block_landmark(basis, dim, geom, curvature, anchor, length, dist
 
 
 def fit_coordinates(basis, args, root, dataset=None):
-    if _is_bool(args.seed) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
+    if not _is_int_scalar(args.seed) or not (0 <= int(args.seed) < (1 << 63)):
         raise ValueError("seed must be a non-negative 64-bit integer")
     cfg = resolve_method_config(args, method="landmark")
     geom = normalize_geometry(args.geometry)

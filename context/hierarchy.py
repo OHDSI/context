@@ -12,13 +12,13 @@ def _parse_int_id(value, *, lo: int, hi: int) -> int:
     if getattr(value, "ndim", 0) != 0:
         raise ValueError(f"Expected a scalar integer concept ID, got {value!r}")
     dtype_name = str(getattr(value, "dtype", ""))
-    if "bool" in dtype_name or "complex" in dtype_name:
+    if "bool" in dtype_name or "complex" in dtype_name or "datetime" in dtype_name or "timedelta" in dtype_name:
         raise ValueError(f"Expected an integer concept ID, got {value!r}")
     if isinstance(value, np.ndarray) and value.ndim == 0:
-        value = value.item()
+        value = value[()] if value.dtype.kind in ("M", "m") else value.item()
     elif hasattr(value, "item") and dtype_name.startswith("torch."):
         value = value.item()
-    if isinstance(value, (bool, np.bool_, complex, np.complexfloating)):
+    if isinstance(value, (bool, np.bool_, complex, np.complexfloating, np.datetime64, np.timedelta64)):
         raise ValueError(f"Expected an integer concept ID, got {value!r}")
     try:
         number = int(value)
@@ -73,7 +73,18 @@ def _days_from_civil(year: int, month: int, day: int = 1) -> int:
 
 def _temporal_i64(arr):
     a = np.asarray(arr)
-    return a.astype(a.dtype.newbyteorder("="), copy=False).view(np.int64)
+    bo = a.dtype.byteorder
+    if bo in (">", "<"):
+        return a.view(np.dtype(f"{bo}i8")).astype(np.int64, copy=False)
+    return a.view(np.int64)
+
+
+def _is_uint64_dtype(dt) -> bool:
+    return dt.kind == "u" and dt.itemsize == 8
+
+
+def _is_plain_num(v) -> bool:
+    return isinstance(v, _NUM_TYPES) and not isinstance(v, (bool, np.bool_, np.timedelta64, np.datetime64))
 
 
 def _temporal_exact_key(val):
@@ -130,7 +141,7 @@ _POLARS_TEMPORAL_BOUNDS = {
     ("M", "us"): (-62135596800000000, 253402300799999999),
     ("M", "ns"): (-(1 << 63) + 1, (1 << 63) - 1),
     ("m", "ms"): (-999_999_999 * 86400 * 10**3, 999_999_999 * 86400 * 10**3),
-    ("m", "us"): (-999_999_999 * 86400 * 10**6, 999_999_999 * 86400 * 10**6),
+    ("m", "us"): (-(1 << 63) + 1, (1 << 63) - 1),
     ("m", "ns"): (-(1 << 63) + 1, (1 << 63) - 1),
 }
 
@@ -138,6 +149,8 @@ _POLARS_TEMPORAL_BOUNDS = {
 def _to_polars_id_col(name, arr):
     kind = arr.dtype.kind
     if kind not in ("M", "m"):
+        if kind in ("i", "u", "f") and arr.dtype.byteorder not in ("=", "|"):
+            return arr.astype(arr.dtype.newbyteorder("="), copy=False)
         return arr
     unit, count = np.datetime_data(arr.dtype)
     nat = arr.astype(arr.dtype.newbyteorder("="), copy=False)
@@ -196,9 +209,10 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                 raise ValueError("Taxonomy node IDs must not contain NaN")
             if isinstance(v, Decimal) and v.is_nan():
                 raise ValueError("Taxonomy node IDs must not contain NaN")
-            if isinstance(v, (np.datetime64, np.timedelta64)) and np.isnat(v):
-                raise ValueError("Taxonomy node IDs must not contain NaT")
-            if isinstance(v, np.integer):
+            if isinstance(v, (np.datetime64, np.timedelta64)):
+                if np.isnat(v):
+                    raise ValueError("Taxonomy node IDs must not contain NaT")
+            elif isinstance(v, np.integer):
                 v = int(v)
             elif isinstance(v, np.floating):
                 v = float(v)
@@ -244,7 +258,7 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             raise ValueError(f"Taxonomy node IDs must be mutually comparable: {error}") from error
     if root is not None:
         if valid_ids.dtype.kind in ("i", "u"):
-            if valid_ids.dtype == np.uint64:
+            if _is_uint64_dtype(valid_ids.dtype):
                 root = _parse_int_id(root, lo=-(1 << 63), hi=(1 << 64) - 1)
                 valid_cmp_r = valid_ids.astype(object)
                 root_row = int(valid_cmp_r.searchsorted(root))
@@ -271,8 +285,8 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                 expected_cls = type(valid_ids[0])
                 if isinstance(root, (bool, np.bool_)) and expected_cls is not bool:
                     raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
-                if isinstance(valid_ids[0], _NUM_TYPES) and expected_cls is not bool:
-                    if isinstance(root, _NUM_TYPES) and not isinstance(root, (bool, np.bool_)):
+                if _is_plain_num(valid_ids[0]):
+                    if _is_plain_num(root):
                         if (isinstance(root, (float, np.floating)) and math.isnan(float(root))) or (isinstance(root, Decimal) and root.is_nan()):
                             raise ValueError(f"Root {root!r} is absent from the taxonomy")
                         if isinstance(root, np.integer):
@@ -313,10 +327,10 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                     raise ValueError(f"Root {root!r} is absent from the taxonomy")
         elif valid_ids.dtype.kind == "f":
             r_dtype = str(getattr(root, "dtype", ""))
-            if "bool" in r_dtype:
+            if "bool" in r_dtype or "datetime" in r_dtype or "timedelta" in r_dtype:
                 raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
             root = _unwrap_scalar(root)
-            if isinstance(root, (bool, np.bool_)) or not isinstance(root, _NUM_TYPES):
+            if not _is_plain_num(root):
                 raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
             if (isinstance(root, (float, np.floating)) and math.isnan(float(root))) or (isinstance(root, Decimal) and root.is_nan()):
                 raise ValueError(f"Root {root!r} is absent from the taxonomy")
@@ -423,8 +437,8 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         or (
             valid_ids.dtype.kind in ("i", "u")
             and (
-                (valid_ids.dtype == np.uint64) != (parent_arr.dtype == np.uint64)
-                or (valid_ids.dtype == np.uint64) != (child_arr.dtype == np.uint64)
+                _is_uint64_dtype(valid_ids.dtype) != _is_uint64_dtype(parent_arr.dtype)
+                or _is_uint64_dtype(valid_ids.dtype) != _is_uint64_dtype(child_arr.dtype)
             )
         )
         or (valid_ids.dtype.kind not in ("i", "u") and (parent_arr.dtype.kind != valid_ids.dtype.kind or child_arr.dtype.kind != valid_ids.dtype.kind))
@@ -496,7 +510,7 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         if not hasattr(concept_ids, "__iter__"):
             raise ValueError(f"concept_ids must be an iterable of concept IDs, got {type(concept_ids).__name__}")
         if valid_ids.dtype.kind in ("i", "u"):
-            if valid_ids.dtype == np.uint64:
+            if _is_uint64_dtype(valid_ids.dtype):
                 raw_list = [_parse_int_id(x, lo=-(1 << 63), hi=(1 << 64) - 1) for x in concept_ids]
                 requested = np.unique(np.asarray(raw_list, dtype=object))
                 valid_cmp = valid_ids.astype(object)
@@ -511,11 +525,7 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             requested_count = len(requested)
         elif valid_ids.dtype.kind in ("U", "S", "O"):
             expected_cls = bytes if valid_ids.dtype.kind == "S" else (str if valid_ids.dtype.kind == "U" else None)
-            is_num_obj = (
-                expected_cls is None
-                and isinstance(valid_ids[0], _NUM_TYPES)
-                and type(valid_ids[0]) is not bool
-            )
+            is_num_obj = expected_cls is None and _is_plain_num(valid_ids[0])
             seen_typed = set()
             dedup_raw = []
             for raw_x in concept_ids:
@@ -529,8 +539,10 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                     x = raw_x.item()
                 else:
                     x = raw_x
-                # Canonicalize numpy scalar subclasses to native Python types for exact dedup & requested counting
-                if isinstance(x, np.bool_):
+                # Canonicalize numpy scalar subclasses to native Python types (preserving np.datetime64/np.timedelta64)
+                if isinstance(x, (np.datetime64, np.timedelta64)):
+                    pass
+                elif isinstance(x, np.bool_):
                     x = bool(x)
                 elif isinstance(x, np.integer):
                     x = int(x)
@@ -548,7 +560,7 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                             tkey = ("nat", type(x))
                         else:
                             tkey = ("temporal", _temporal_obj_key(x))
-                    elif is_num_obj and isinstance(x, _NUM_TYPES) and type(x) is not bool:
+                    elif is_num_obj and _is_plain_num(x):
                         tkey = ("num", x)
                     else:
                         tkey = (type(x) is bool, type(x), x)
@@ -586,7 +598,7 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                             matched_rows.add(row)
                         continue
                     if is_num_obj:
-                        if not isinstance(x, _NUM_TYPES) or isinstance(x, (bool, np.bool_)):
+                        if not _is_plain_num(x):
                             continue
                     elif not isinstance(x, elem_cls) or (elem_cls is not bool and isinstance(x, (bool, np.bool_))):
                         continue
@@ -605,10 +617,10 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             matched_rows = set()
             for raw_x in concept_ids:
                 x_dtype = str(getattr(raw_x, "dtype", ""))
-                if "bool" in x_dtype or "complex" in x_dtype:
+                if "bool" in x_dtype or "complex" in x_dtype or "datetime" in x_dtype or "timedelta" in x_dtype:
                     raise ValueError(f"Incompatible seed ID {raw_x!r} for taxonomy dtype {valid_ids.dtype}")
                 x = _unwrap_scalar(raw_x)
-                if isinstance(x, (bool, np.bool_, complex, np.complexfloating)) or not isinstance(x, _NUM_TYPES):
+                if not _is_plain_num(x):
                     raise ValueError(f"Incompatible seed ID {raw_x!r} for taxonomy dtype {valid_ids.dtype}")
                 if isinstance(x, np.integer):
                     x = int(x)

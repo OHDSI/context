@@ -205,8 +205,19 @@ def safe_minimum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _is_temporal(value) -> bool:
+    if isinstance(value, (np.timedelta64, np.datetime64)):
+        return True
+    dt = getattr(value, "dtype", None)
+    if getattr(dt, "kind", None) in ("m", "M"):
+        return True
+    if isinstance(value, np.ndarray) and value.ndim == 0 and isinstance(value.item(), (np.timedelta64, np.datetime64)):
+        return True
+    return False
+
+
 def _check_curvature(curvature, *, dtype: torch.dtype | None = None) -> float:
-    if curvature is None or _is_bool(curvature) or _is_complex(curvature) or getattr(curvature, "ndim", 0) != 0:
+    if curvature is None or _is_bool(curvature) or _is_complex(curvature) or _is_temporal(curvature) or getattr(curvature, "ndim", 0) != 0:
         raise ValueError("Curvature magnitude must be finite and positive")
     try:
         c = float(curvature)
@@ -376,8 +387,7 @@ def poincare_mobius_add(x: torch.Tensor, y: torch.Tensor, c: float) -> torch.Ten
     den_eps = 1e-30 if comp_dtype == torch.float64 else 1e-20
     denom_s = safe_clamp_min((mx * my) * inv_sc2 + s_sq_s, den_eps)
     term1 = _div_by_pos_float_safe(((mx * inv_sc) / denom_s) * s_s, sqrt_c)
-    big_xy = 1e140 if comp_dtype == torch.float64 else 1e15
-    both_out_cancel = over_unit & (mx.detach() <= 0.0) & (my.detach() <= 0.0) & (safe_xy > big_xy) & (s_sq_s.detach() <= den_eps)
+    both_out_cancel = over_unit & (mx.detach() <= 0.0) & (my.detach() <= 0.0) & (s_sq_s.detach() <= den_eps)
     ratio_t2 = torch.where(both_out_cancel, (s_sq_s / denom_s).detach(), s_sq_s / denom_s)
     term2 = ratio_t2 * x_c
     out_gen = term1 + term2
@@ -509,7 +519,10 @@ def validate_product_spec(block_slices, block_geoms, block_curvatures, block_wei
         if not isinstance(sl, (list, tuple)) or len(sl) != 2:
             raise ValueError(f"Invalid product block slice {sl!r}")
         s, e = sl
-        if _is_bool(s) or _is_bool(e) or not (isinstance(s, (int, np.integer)) and isinstance(e, (int, np.integer))):
+        if (
+            _is_bool(s) or _is_bool(e) or _is_temporal(s) or _is_temporal(e)
+            or not (isinstance(s, (int, np.integer)) and isinstance(e, (int, np.integer)))
+        ):
             raise ValueError(f"Product block slice {(s, e)!r} is out of bounds for width {coord_width}")
         s_i, e_i = int(s), int(e)
         if not (0 <= s_i < e_i <= coord_width):
@@ -525,7 +538,7 @@ def validate_product_spec(block_slices, block_geoms, block_curvatures, block_wei
             except ValueError as error:
                 raise ValueError(f"Product {bg_n} block curvature must be finite and positive ({error})") from error
         else:
-            if bc is None or _is_bool(bc) or _is_complex(bc) or getattr(bc, "ndim", 0) != 0:
+            if bc is None or _is_bool(bc) or _is_complex(bc) or _is_temporal(bc) or getattr(bc, "ndim", 0) != 0:
                 raise ValueError("Euclidean product block curvature must be 0.0")
             try:
                 bc_f = float(bc)
@@ -533,7 +546,7 @@ def validate_product_spec(block_slices, block_geoms, block_curvatures, block_wei
                 raise ValueError("Euclidean product block curvature must be 0.0") from error
             if not math.isfinite(bc_f) or bc_f != 0.0:
                 raise ValueError(f"Euclidean product block curvature must be 0.0, got {bc!r}")
-        if bw is None or _is_bool(bw) or _is_complex(bw) or getattr(bw, "ndim", 0) != 0:
+        if bw is None or _is_bool(bw) or _is_complex(bw) or _is_temporal(bw) or getattr(bw, "ndim", 0) != 0:
             raise ValueError("Product block weights must be finite and positive")
         try:
             bw_f = float(bw)
@@ -555,6 +568,19 @@ def validate_product_spec(block_slices, block_geoms, block_curvatures, block_wei
 def _ball_distance(chord, left_margin, right_margin, curvature):
     sqrt_c = curvature ** 0.5
     return (2 / sqrt_c) * torch.asinh(sqrt_c * chord / (left_margin.sqrt() * right_margin.sqrt()))
+
+
+def _raw_ball_distance(raw_chord, left_margin, right_margin, curvature):
+    """Exact Metal-FTZ-free Poincaré distance for c < 1.0 using unscaled chord ||x - y||."""
+    sqrt_c = curvature ** 0.5
+    denom = left_margin.sqrt() * right_margin.sqrt()
+    unit_chord = _mul_by_pos_float_safe(raw_chord, sqrt_c)
+    s_raw = unit_chord / denom
+    tiny_thr = 1e-8 if raw_chord.dtype == torch.float64 else 1e-4
+    is_tiny = s_raw.detach() < tiny_thr
+    d_tiny = 2.0 * (raw_chord / denom)
+    d_gen = _unit_ball_distance(torch.where(is_tiny, torch.zeros_like(unit_chord), unit_chord), left_margin, right_margin, curvature, unit_scale=False)
+    return torch.where(is_tiny, d_tiny, d_gen)
 
 
 def _unit_ball_distance(unit_chord, left_margin, right_margin, curvature, *, unit_scale: bool = False):
@@ -1009,10 +1035,8 @@ def _pairwise_sq_l2(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _pairwise_l2_unit(u_hat: torch.Tensor, v_hat: torch.Tensor) -> torch.Tensor:
-    """Exact eps-bias-free pairwise L2 norm between unit-scale vectors with NaN propagation."""
-    sq = safe_clamp_min(_pairwise_sq_l2(u_hat, v_hat), 0.0)
-    nz = (sq.detach() > 0) | torch.isnan(sq.detach())
-    return torch.where(nz, torch.sqrt(torch.where(nz, sq, torch.ones_like(sq))), torch.zeros_like(sq))
+    """Exact underflow- and Metal-FTZ-free pairwise L2 norm between unit-scale vectors with NaN propagation."""
+    return _pairwise_l2_scaled(u_hat, v_hat)
 
 
 def _pairwise_l2_scaled(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
@@ -1471,11 +1495,15 @@ def pairwise_distance(left, right, curvature=None, *, geometry=None, block_spec=
         pair_nan = non_fin_l[:, None] | non_fin_r[None, :]
         l_clean = torch.where(bad_l.unsqueeze(-1), torch.zeros_like(l_raw), l_raw)
         r_clean = torch.where(bad_r.unsqueeze(-1), torch.zeros_like(r_raw), r_raw)
-        unit_chord = _pairwise_scaled_l2(l_clean, r_clean, sqrt_c)
         m_eps = 1e-12 if comp_dtype == torch.float64 else 1e-6
         ml = safe_clamp_min(1.0 - _poincare_u2_clamped(l_clean, c, 1.0 - m_eps, keepdim=False), m_eps)
         mr = safe_clamp_min(1.0 - _poincare_u2_clamped(r_clean, c, 1.0 - m_eps, keepdim=False), m_eps)
-        out_clean = _unit_ball_distance(unit_chord, ml[:, None], mr[None, :], c, unit_scale=unit_scale)
+        if (not unit_scale) and c < 1.0:
+            raw_chord = _pairwise_l2(l_clean, r_clean)
+            out_clean = _raw_ball_distance(raw_chord, ml[:, None], mr[None, :], c)
+        else:
+            unit_chord = _pairwise_scaled_l2(l_clean, r_clean, sqrt_c)
+            out_clean = _unit_ball_distance(unit_chord, ml[:, None], mr[None, :], c, unit_scale=unit_scale)
         bad_val = torch.where(pair_nan, torch.full_like(out_clean, torch.nan), torch.full_like(out_clean, torch.inf))
         out = _IsolateBadPairs.apply(out_clean, bad_val, is_bad, pair_nan, l_raw, r_raw)
         return _cast_back_lowp(out, orig_dtype)
@@ -1495,10 +1523,13 @@ def pairwise_distance(left, right, curvature=None, *, geometry=None, block_spec=
         for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
             if bg == "euclidean":
                 terms.append(_pairwise_scaled_l2(l_c[:, s:e], r_c[:, s:e], math.sqrt(float(bw))))
-            else:
+            elif float(bc) >= 1.0:
                 dk_u = pairwise_distance(l_c[:, s:e], r_c[:, s:e], curvature=bc, geometry=bg, unit_scale=True)
                 log_eff = 0.5 * math.log(float(bw)) - 0.5 * math.log(float(bc))
                 terms.append(_mul_by_log_scale_safe(dk_u, log_eff))
+            else:
+                dk = pairwise_distance(l_c[:, s:e], r_c[:, s:e], curvature=bc, geometry=bg, unit_scale=False)
+                terms.append(_mul_by_log_scale_safe(dk, 0.5 * math.log(float(bw))))
         out = _weighted_hypot(terms)
         return _cast_back_lowp(out, orig_dtype)
     raise ValueError(f"Unknown embedding geometry {g!r}")
@@ -1533,8 +1564,12 @@ class _EdgeDistances:
                 log_sw = log_ws + 0.5 * math.log(float(bw))
                 if bg == "lorentz":
                     bc_f = _check_curvature(bc, dtype=comp_dtype)
-                    dk_u = lorentz_distance(lb, rb, bc_f, unit_scale=True)
-                    terms.append(_mul_by_log_scale_safe(dk_u, log_sw - 0.5 * math.log(bc_f)))
+                    if bc_f >= 1.0:
+                        dk_u = lorentz_distance(lb, rb, bc_f, unit_scale=True)
+                        terms.append(_mul_by_log_scale_safe(dk_u, log_sw - 0.5 * math.log(bc_f)))
+                    else:
+                        dk = lorentz_distance(lb, rb, bc_f, unit_scale=False)
+                        terms.append(_mul_by_log_scale_safe(dk, log_sw))
                 elif bg == "hyperbolic":
                     if lb.shape[-1] == 0:
                         dk_u = (lb + rb).sum(dim=-1)
@@ -1547,16 +1582,18 @@ class _EdgeDistances:
                         bad_b = non_fin_b | over_b
                         lb_c = torch.where(bad_b.unsqueeze(-1), torch.zeros_like(lb), lb)
                         rb_c = torch.where(bad_b.unsqueeze(-1), torch.zeros_like(rb), rb)
-                        dk_clean = _unit_ball_distance(
-                            _scaled_euc_dist(lb_c, rb_c, sqrt_bc),
-                            safe_clamp_min(1.0 - _poincare_u2_clamped(lb_c, bc_f, 1.0 - m_eps, keepdim=False), m_eps),
-                            safe_clamp_min(1.0 - _poincare_u2_clamped(rb_c, bc_f, 1.0 - m_eps, keepdim=False), m_eps),
-                            bc_f,
-                            unit_scale=True,
-                        )
-                        bad_val_b = torch.where(non_fin_b, torch.full_like(dk_clean, torch.nan), torch.full_like(dk_clean, torch.inf))
-                        dk_u = _IsolateBadRows.apply(dk_clean, bad_val_b, bad_b, non_fin_b, True, lb, rb)
-                        terms.append(_mul_by_log_scale_safe(dk_u, log_sw - 0.5 * math.log(bc_f)))
+                        ml_b = safe_clamp_min(1.0 - _poincare_u2_clamped(lb_c, bc_f, 1.0 - m_eps, keepdim=False), m_eps)
+                        mr_b = safe_clamp_min(1.0 - _poincare_u2_clamped(rb_c, bc_f, 1.0 - m_eps, keepdim=False), m_eps)
+                        if bc_f >= 1.0:
+                            dk_clean = _unit_ball_distance(_scaled_euc_dist(lb_c, rb_c, sqrt_bc), ml_b, mr_b, bc_f, unit_scale=True)
+                            bad_val_b = torch.where(non_fin_b, torch.full_like(dk_clean, torch.nan), torch.full_like(dk_clean, torch.inf))
+                            dk_u = _IsolateBadRows.apply(dk_clean, bad_val_b, bad_b, non_fin_b, True, lb, rb)
+                            terms.append(_mul_by_log_scale_safe(dk_u, log_sw - 0.5 * math.log(bc_f)))
+                        else:
+                            dk_clean = _raw_ball_distance(_safe_l2(lb_c, rb_c), ml_b, mr_b, bc_f)
+                            bad_val_b = torch.where(non_fin_b, torch.full_like(dk_clean, torch.nan), torch.full_like(dk_clean, torch.inf))
+                            dk_b = _IsolateBadRows.apply(dk_clean, bad_val_b, bad_b, non_fin_b, True, lb, rb)
+                            terms.append(_mul_by_log_scale_safe(dk_b, log_sw))
                 else:
                     if -700.0 <= log_sw <= 700.0:
                         terms.append(_scaled_euc_dist(lb, rb, math.exp(log_sw) if ws_f != 1.0 else math.sqrt(float(bw))))
@@ -1576,21 +1613,25 @@ class _EdgeDistances:
         bad_h = non_fin_h | over_h
         l_clean = torch.where(bad_h.unsqueeze(-1), torch.zeros_like(l_c), l_c)
         r_clean = torch.where(bad_h.unsqueeze(-1), torch.zeros_like(r_c), r_c)
-        out_clean = _unit_ball_distance(
-            _scaled_euc_dist(l_clean, r_clean, sqrt_c),
-            safe_clamp_min(1.0 - _poincare_u2_clamped(l_clean, c_f, 1.0 - m_eps, keepdim=False), m_eps),
-            safe_clamp_min(1.0 - _poincare_u2_clamped(r_clean, c_f, 1.0 - m_eps, keepdim=False), m_eps),
-            c_f,
-            unit_scale=unit_scale,
-        )
+        ml_h = safe_clamp_min(1.0 - _poincare_u2_clamped(l_clean, c_f, 1.0 - m_eps, keepdim=False), m_eps)
+        mr_h = safe_clamp_min(1.0 - _poincare_u2_clamped(r_clean, c_f, 1.0 - m_eps, keepdim=False), m_eps)
+        if (not unit_scale) and c_f < 1.0:
+            out_clean = _raw_ball_distance(_safe_l2(l_clean, r_clean), ml_h, mr_h, c_f)
+        else:
+            out_clean = _unit_ball_distance(_scaled_euc_dist(l_clean, r_clean, sqrt_c), ml_h, mr_h, c_f, unit_scale=unit_scale)
         bad_val_h = torch.where(non_fin_h, torch.full_like(out_clean, torch.nan), torch.full_like(out_clean, torch.inf))
         out = _IsolateBadRows.apply(out_clean, bad_val_h, bad_h, non_fin_h, True, l_c, r_c)
         return _cast_back_lowp(out, orig_dtype)
 
     def _lookup(self, indices):
+        w = self.coordinates()
+        if indices.numel() == 0:
+            # Avoid PyTorch 2.5 MPS embedding_dense_backward crash on empty index tensors while preserving autograd graph
+            out = w.new_zeros((*indices.shape, w.shape[-1]))
+            return out + (w[:1].sum() * 0.0) if (w.requires_grad and w.shape[0] > 0) else out
         has_radius = getattr(self, "has_radius_column", False)
         pad = None if has_radius else self.root_concept_index
-        points = F.embedding(indices, self.coordinates(), padding_idx=pad,
+        points = F.embedding(indices, w, padding_idx=pad,
                              sparse=getattr(self, "sparse_gradients", False))
         if self.root_concept_index is not None and (has_radius or points.device.type == "mps"):
             mask = (indices == self.root_concept_index).unsqueeze(-1)
@@ -1603,7 +1644,7 @@ class _EdgeDistances:
 
     def _anchor(self, root_concept_index):
         if root_concept_index is not None:
-            if _is_bool(root_concept_index) or not isinstance(root_concept_index, (int, np.integer)):
+            if _is_bool(root_concept_index) or _is_temporal(root_concept_index) or not isinstance(root_concept_index, (int, np.integer)):
                 raise ValueError("Root index must be an integer")
             root_concept_index = int(root_concept_index)
             if not 0 <= root_concept_index < self.num_embeddings:
@@ -1776,7 +1817,7 @@ class EuclideanEmbedding(_EdgeDistances, torch.nn.Embedding):
     curvature = None
 
     def __init__(self, num_embeddings, embedding_dim, root_concept_index=None, distance_scale=1.0, *, has_radius_column=False, dtype=None):
-        if _is_bool(distance_scale) or _is_complex(distance_scale) or distance_scale is None or getattr(distance_scale, "ndim", 0) != 0:
+        if _is_bool(distance_scale) or _is_complex(distance_scale) or _is_temporal(distance_scale) or distance_scale is None or getattr(distance_scale, "ndim", 0) != 0:
             raise ValueError("Euclidean distance scale must be finite and positive")
         try:
             ds_f = float(distance_scale)

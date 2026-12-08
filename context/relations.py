@@ -96,12 +96,12 @@ def build_sibling_table(
     transitive-closure positives are never injected as false hard negatives.
     """
     if (
-        isinstance(max_sibs, (bool, np.bool_)) or str(getattr(max_sibs, "dtype", "")) in ("bool", "torch.bool")
+        isinstance(max_sibs, (bool, np.bool_, np.timedelta64, np.datetime64)) or str(getattr(max_sibs, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(max_sibs, (int, np.integer)) or not (0 <= int(max_sibs) < (1 << 63))
     ):
         raise ValueError(f"max_sibs must be a non-negative 64-bit integer, got {max_sibs!r}")
     if (
-        isinstance(seed, (bool, np.bool_)) or str(getattr(seed, "dtype", "")) in ("bool", "torch.bool")
+        isinstance(seed, (bool, np.bool_, np.timedelta64, np.datetime64)) or str(getattr(seed, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(seed, (int, np.integer)) or not (0 <= int(seed) < (1 << 63))
     ):
         raise ValueError(f"seed must be a non-negative 64-bit integer, got {seed!r}")
@@ -232,9 +232,9 @@ def load_extra_relationships(
     """
     if not path:
         return None
-    if isinstance(hub_cap, (bool, np.bool_)) or not isinstance(hub_cap, (int, np.integer)) or int(hub_cap) < 1:
+    if isinstance(hub_cap, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(hub_cap, (int, np.integer)) or int(hub_cap) < 1:
         raise ValueError(f"hub_cap must be a positive integer, got {hub_cap!r}")
-    if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or not (0 <= int(seed) < (1 << 63)):
+    if isinstance(seed, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(seed, (int, np.integer)) or not (0 <= int(seed) < (1 << 63)):
         raise ValueError(f"seed must be an integer in [0, 2^63 - 1], got {seed!r}")
     hub_cap = int(hub_cap)
     seed = int(seed)
@@ -334,12 +334,12 @@ def load_lexical_tokens(
     if not path:
         return None
     if (
-        isinstance(min_count, (bool, np.bool_)) or str(getattr(min_count, "dtype", "")) in ("bool", "torch.bool")
+        isinstance(min_count, (bool, np.bool_, np.timedelta64, np.datetime64)) or str(getattr(min_count, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(min_count, (int, np.integer)) or not (1 <= int(min_count) < (1 << 63))
     ):
         raise ValueError(f"min_count must be a positive 64-bit integer, got {min_count!r}")
     if (
-        isinstance(max_vocab, (bool, np.bool_)) or str(getattr(max_vocab, "dtype", "")) in ("bool", "torch.bool")
+        isinstance(max_vocab, (bool, np.bool_, np.timedelta64, np.datetime64)) or str(getattr(max_vocab, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(max_vocab, (int, np.integer)) or not (1 <= int(max_vocab) < (1 << 63))
     ):
         raise ValueError(f"max_vocab must be a positive 64-bit integer, got {max_vocab!r}")

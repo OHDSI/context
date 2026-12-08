@@ -145,7 +145,7 @@ def _permutation(source, output, graph, arm, geometry, source_sha, control, writ
         if any(key not in metadata for key in req_keys):
             raise ValueError(f"Incomplete permutation metadata in existing control directory: {directory}")
         expected = (source_sha, seed, matching, file_sha(perm_file))
-        if tuple(metadata[key] for key in ("source_sha256", "seed", "matching", "permutation_sha256")) != expected:
+        if type(metadata["seed"]) is not int or tuple(metadata[key] for key in ("source_sha256", "seed", "matching", "permutation_sha256")) != expected:
             raise ValueError(f"Existing permutation differs from the requested source or settings: {directory}")
     else:
         metadata = permute_embedding(source, directory, matching=matching, seed=seed, graph_file=graph, write_tsv=write_tsv)
@@ -185,8 +185,8 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
     if synonyms_file is not None:
         _validate_path_arg(synonyms_file, "synonyms_file", must_be_file=True)
     if root is not None:
-        if isinstance(root, (bool, np.bool_)):
-            raise ValueError(f"root must be str or int, not bool ({root!r})")
+        if isinstance(root, (bool, np.bool_, np.timedelta64, np.datetime64)):
+            raise ValueError(f"root must be str or int, not {type(root).__name__} ({root!r})")
         if isinstance(root, np.integer):
             root = int(root)
         elif isinstance(root, np.str_):
@@ -239,8 +239,8 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     lock_path = output / ".panel.lock"
-    if lock_path.is_symlink() or lock_path.is_dir():
-        raise ValueError(f"Refusing to use symlink or directory as lockfile: {lock_path}")
+    if lock_path.is_symlink() or (lock_path.exists() and not lock_path.is_file()):
+        raise ValueError(f"Refusing to use non-regular file as lockfile: {lock_path}")
     with FileLock(lock_path):
         key = output / "panel.identity"
         panel_json = output / "panel.json"
@@ -250,6 +250,10 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         if key.exists() or key.is_symlink():
             if key.is_symlink() or not key.is_file():
                 raise ValueError(f"Panel identity path is not a regular file: {key}")
+            for arm_name in arms:
+                arm_path = output / arm_name
+                if arm_path.is_symlink() or (arm_path.exists() and not arm_path.is_dir()):
+                    raise ValueError(f"Panel arm directory is not a regular directory: {arm_path}")
         elif any((output / name).exists() or (output / name).is_symlink() for name in (*arms, "panel.json", "taxonomy.pkl")):
             raise ValueError("Use a new output directory or resume an existing identified panel")
         inputs = None
@@ -333,7 +337,19 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
                     fit_path = folder / "training.json"
                     if not fit_path.is_file():
                         raise ValueError(f"Training summary is not a regular file: {fit_path}")
-                    fit = json.loads(fit_path.read_text())
+                    try:
+                        fit = json.loads(fit_path.read_text())
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+                        raise ValueError(f"Corrupt training summary {fit_path}: {error}") from error
+                    if (
+                        not isinstance(fit, dict)
+                        or "graph_sha256" not in fit
+                        or "nodes" not in fit
+                        or not isinstance(fit.get("output_sha256"), dict)
+                        or "embedding.pt" not in fit["output_sha256"]
+                        or (opts.validation_fraction and "split_sha256" not in fit)
+                    ):
+                        raise ValueError(f"Malformed training summary {fit_path}: missing required keys")
                     if fit["graph_sha256"] != identity["graph_sha256"]:
                         raise ValueError("The input graph changed during preparation")
                     if opts.validation_fraction:

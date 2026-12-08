@@ -36,6 +36,7 @@ def refit(args, learning_rates, selection_identity):
     for rate in learning_rates:
         if (
             _is_bool(rate) or _is_complex(rate)
+            or isinstance(rate, (np.timedelta64, np.datetime64))
             or not isinstance(rate, (int, float, np.integer, np.floating))
         ):
             raise ValueError(f"Expected numeric learning rate, got {rate!r}")

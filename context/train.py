@@ -104,7 +104,7 @@ def build_graph(args):
 
 def _safe_finite_float(val):
     if (
-        isinstance(val, (bool, np.bool_, complex, np.complexfloating))
+        isinstance(val, (bool, np.bool_, complex, np.complexfloating, np.timedelta64, np.datetime64))
         or "bool" in str(getattr(val, "dtype", ""))
         or "complex" in str(getattr(val, "dtype", ""))
         or getattr(val, "ndim", 0) != 0
@@ -159,7 +159,7 @@ def _validate(args):
         "lr_reduce_patience", "early_stop_patience",
     ):
         val = getattr(args, int_field, None)
-        if not isinstance(val, (int, np.integer)):
+        if isinstance(val, (np.timedelta64, np.datetime64)) or not isinstance(val, (int, np.integer)):
             raise ValueError(f"{int_field} must be an integer, got {val!r}")
     for seed_field in ("seed", "query_seed", "split_seed"):
         sval = int(getattr(args, seed_field))
@@ -179,11 +179,15 @@ def _validate(args):
         raise ValueError(f"relationship_id must be a non-empty string, got {args.relationship_id!r}")
     rnl = getattr(args, "root_node_label", None)
     if rnl is not None:
-        if isinstance(rnl, (bool, np.bool_)) or str(getattr(rnl, "dtype", "")) in ("bool", "torch.bool") or not isinstance(rnl, (str, int, np.integer)):
+        if (
+            isinstance(rnl, (bool, np.bool_, np.timedelta64, np.datetime64))
+            or str(getattr(rnl, "dtype", "")) in ("bool", "torch.bool")
+            or not isinstance(rnl, (str, int, np.integer))
+        ):
             raise ValueError(f"root_node_label must be None, str, or int, got {rnl!r}")
         if isinstance(rnl, str) and "\x00" in rnl:
             raise ValueError("root_node_label must not contain NUL bytes")
-    if args.threads is not None and not isinstance(args.threads, (int, np.integer)):
+    if args.threads is not None and (isinstance(args.threads, (np.timedelta64, np.datetime64)) or not isinstance(args.threads, (int, np.integer))):
         raise ValueError(f"threads must be a positive integer, got {args.threads!r}")
     for float_field in ("validation_fraction", "learning_rate", "burn_in_lr_divisor", "lr_reduce_factor"):
         val = getattr(args, float_field, None)
@@ -206,7 +210,7 @@ def _validate(args):
         if type(default_v) is int and int_field_all != "burn_in_lr_divisor":
             ival = getattr(args, int_field_all, None)
             if (
-                isinstance(ival, (bool, np.bool_))
+                isinstance(ival, (bool, np.bool_, np.timedelta64, np.datetime64))
                 or str(getattr(ival, "dtype", "")) in ("bool", "torch.bool")
                 or getattr(ival, "ndim", 0) != 0
                 or not isinstance(ival, (int, np.integer))
@@ -216,7 +220,7 @@ def _validate(args):
     for opt_int in ("threads", "landmarks", "transitive_samples_per_epoch"):
         ival = getattr(args, opt_int, None)
         if ival is not None and (
-            isinstance(ival, (bool, np.bool_))
+            isinstance(ival, (bool, np.bool_, np.timedelta64, np.datetime64))
             or str(getattr(ival, "dtype", "")) in ("bool", "torch.bool")
             or getattr(ival, "ndim", 0) != 0
             or not isinstance(ival, (int, np.integer))
@@ -379,7 +383,7 @@ def _validate_sampled(args):
         raise ValueError("epochs, save_top, batch_size, embedding_dim and negative_samples must be positive")
     if (
         not isinstance(args.learning_rate, (int, float, np.integer, np.floating))
-        or isinstance(args.learning_rate, (bool, np.bool_))
+        or isinstance(args.learning_rate, (bool, np.bool_, np.timedelta64, np.datetime64))
         or not math.isfinite(args.learning_rate) or not (0.0 < float(args.learning_rate) <= 1e35)
     ):
         raise ValueError("learning_rate must be finite, positive, and <= 1e35")
@@ -387,7 +391,7 @@ def _validate_sampled(args):
         if (
             args.burn_in_epochs < 0
             or not isinstance(args.burn_in_lr_divisor, (int, float, np.integer, np.floating))
-            or isinstance(args.burn_in_lr_divisor, (bool, np.bool_))
+            or isinstance(args.burn_in_lr_divisor, (bool, np.bool_, np.timedelta64, np.datetime64))
             or not math.isfinite(args.burn_in_lr_divisor)
             or args.burn_in_lr_divisor <= 0
         ):
@@ -400,7 +404,7 @@ def _validate_sampled(args):
         raise ValueError("Invalid evaluation interval or patience")
     if (
         not isinstance(args.lr_reduce_factor, (int, float, np.integer, np.floating))
-        or isinstance(args.lr_reduce_factor, (bool, np.bool_))
+        or isinstance(args.lr_reduce_factor, (bool, np.bool_, np.timedelta64, np.datetime64))
         or not math.isfinite(args.lr_reduce_factor)
         or not 0 < args.lr_reduce_factor < 1
     ):
@@ -418,7 +422,7 @@ def _args_with_defaults(args):
             cleaned[k] = str(v)
         elif isinstance(v, np.bool_) and isinstance(defaults[k], bool):
             cleaned[k] = bool(v)
-        elif isinstance(v, np.integer) and not isinstance(v, (bool, np.bool_)):
+        elif isinstance(v, np.integer) and not isinstance(v, (bool, np.bool_, np.timedelta64, np.datetime64)):
             cleaned[k] = int(v)
         elif isinstance(v, np.floating) and not isinstance(v, (bool, np.bool_)):
             cleaned[k] = float(v)
@@ -566,12 +570,26 @@ def _train(args, fixed_rates=None, selection_identity=None):
         torch.set_num_threads(previous_threads)
 
 
+def _check_no_symlink_below(base: Path, target: Path) -> None:
+    """Reject any symlink component strictly below `base` down to `target` (preserving ancestor symlinks like /var)."""
+    rel = target.relative_to(base)
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to traverse or write through symlinked output path: {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise ValueError(f"Output path component is not a directory: {cur}")
+
+
 def _train_geometries(args, fixed_rates, selection_identity):
-    folder = Path(args.output_directory) / args.experiment_id
+    out_base = Path(args.output_directory)
+    folder = out_base / args.experiment_id
+    _check_no_symlink_below(out_base, folder)
     folder.mkdir(parents=True, exist_ok=True)
     lock_path = folder / ".context.lock"
-    if lock_path.is_symlink() or lock_path.is_dir():
-        raise ValueError(f"Refusing to use symlink or directory as lockfile: {lock_path}")
+    if lock_path.is_symlink() or (lock_path.exists() and not lock_path.is_file()):
+        raise ValueError(f"Refusing to use non-regular file as lockfile: {lock_path}")
     with FileLock(lock_path):
         graph_path = Path(args.graph_file) if args.graph_file else folder / "graph.pkl"
         graph = graph_for_run(args, graph_path)
@@ -618,6 +636,7 @@ def _train_geometries(args, fixed_rates, selection_identity):
         for geometry in geometries:
             settings = geometry_settings(args, geometry)
             destination = output_folder(settings, geometry)
+            _check_no_symlink_below(out_base, destination)
             destination.mkdir(parents=True, exist_ok=True)
             extra_id = {"selection": selection_identity, "labels": label_digest}
             if init_digest is not None:
@@ -804,8 +823,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
             loss.backward()
             w_prev = None
             euc_adam_scale = None
-            prod_euc_adam_scales = []
-            if args.optimizer == "adam" and model.geometry == "euclidean":
+            lor_adam_scale = None
+            prod_block_adam_scales = []
+            is_torch_adam = isinstance(optimizer, torch.optim.Adam)
+            if is_torch_adam and model.geometry == "euclidean":
                 ds_m = float(getattr(model, "distance_scale", 1.0))
                 if ds_m != 1.0 and model.coordinates().grad is not None:
                     with torch.no_grad():
@@ -824,19 +845,32 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                             model.coordinates().grad = g_c
                         else:
                             g.copy_(_div_by_pos_float_safe(_div_by_pos_float_safe(g, ds_m), ds_m))
-            elif args.optimizer == "adam" and model.geometry in ("lorentz", "product"):
+            elif is_torch_adam and model.geometry == "lorentz":
+                if model.coordinates().grad is not None:
+                    c_l = float(model.curvature.item())
+                    if c_l > 1.0:
+                        sc_l = math.sqrt(c_l)
+                        with torch.no_grad():
+                            w = model.coordinates()
+                            w.copy_(_mul_by_pos_float_safe(w, sc_l))
+                            w.grad.copy_(_div_by_pos_float_safe(w.grad, sc_l))
+                        lor_adam_scale = sc_l
                 w_prev = model.coordinates().detach().clone()
-                if model.geometry == "product" and model.coordinates().grad is not None:
+            elif is_torch_adam and model.geometry == "product":
+                if model.coordinates().grad is not None:
                     with torch.no_grad():
                         w = model.coordinates()
                         log_alpha_w = math.log(prod_alpha_w)
-                        for (s, e), bg, bw in zip(model.block_slices, model.block_geoms, model.block_weights):
+                        for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
                             if bg == "euclidean":
-                                sw = math.exp(log_alpha_w + 0.5 * math.log(float(bw)))
-                                if sw != 1.0:
-                                    w[:, s:e].copy_(_mul_by_pos_float_safe(w[:, s:e], sw))
-                                    w.grad[:, s:e].copy_(_div_by_pos_float_safe(w.grad[:, s:e], sw))
-                                    prod_euc_adam_scales.append((s, e, sw))
+                                sc_b = math.exp(log_alpha_w + 0.5 * math.log(float(bw)))
+                            else:
+                                sc_b = math.sqrt(float(bc))
+                            if sc_b != 1.0:
+                                w[:, s:e].copy_(_mul_by_pos_float_safe(w[:, s:e], sc_b))
+                                w.grad[:, s:e].copy_(_div_by_pos_float_safe(w.grad[:, s:e], sc_b))
+                            prod_block_adam_scales.append((s, e, bg, sc_b))
+                w_prev = model.coordinates().detach().clone()
             elif args.optimizer == "sgd" and model.geometry == "lorentz" and model.coordinates().grad is not None:
                 with torch.no_grad():
                     c_l = float(model.curvature.item())
@@ -877,27 +911,35 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                     w = model.coordinates()
                     c_l = float(model.curvature.item())
                     if w_prev is not None:
-                        lorentz_adam_post_step_(w, w_prev, c_l, max_scaled_norm=40.0, root_idx=model.root_concept_index, unit_invariant=False)
-                    else:
+                        if lor_adam_scale is not None:
+                            lorentz_adam_post_step_(w, w_prev, 1.0, max_scaled_norm=40.0, root_idx=model.root_concept_index, unit_invariant=True)
+                            w.copy_(_div_by_pos_float_safe(w, lor_adam_scale))
+                            if model.root_concept_index is not None:
+                                w[model.root_concept_index].zero_()
+                        else:
+                            lorentz_adam_post_step_(w, w_prev, c_l, max_scaled_norm=40.0, root_idx=model.root_concept_index, unit_invariant=False)
+                    elif args.optimizer == "sgd":
                         w.copy_(poincare_project(w, c_l, max_scaled=40.0))
                         if model.root_concept_index is not None:
                             w[model.root_concept_index].zero_()
             elif model.geometry == "product":
                 with torch.no_grad():
                     w = model.coordinates()
-                    for s, e, sw in prod_euc_adam_scales:
-                        w[:, s:e].copy_(_div_by_pos_float_safe(w[:, s:e], sw))
-                    for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
-                        blk = w[:, s:e]
-                        if bg == "hyperbolic":
-                            if w_prev is not None:
-                                poincare_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled=0.985, unit_invariant=True, riemannian_grad=cfg.riemannian_grad)
-                            else:
+                    if w_prev is not None:
+                        for s, e, bg, sc_b in prod_block_adam_scales:
+                            blk = w[:, s:e]
+                            if bg == "hyperbolic":
+                                poincare_adam_post_step_(blk, w_prev[:, s:e], 1.0, max_scaled=0.985, unit_invariant=True, riemannian_grad=cfg.riemannian_grad)
+                            elif bg == "lorentz":
+                                lorentz_adam_post_step_(blk, w_prev[:, s:e], 1.0, max_scaled_norm=40.0, unit_invariant=True)
+                            if sc_b != 1.0:
+                                blk.copy_(_div_by_pos_float_safe(blk, sc_b))
+                    elif args.optimizer == "sgd":
+                        for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                            blk = w[:, s:e]
+                            if bg == "hyperbolic":
                                 blk.copy_(poincare_project(blk, bc, max_scaled=0.985))
-                        elif bg == "lorentz":
-                            if w_prev is not None:
-                                lorentz_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled_norm=40.0, unit_invariant=True)
-                            else:
+                            elif bg == "lorentz":
                                 blk.copy_(poincare_project(blk, bc, max_scaled=40.0))
                     if model.root_concept_index is not None:
                         w[model.root_concept_index].zero_()
@@ -1091,7 +1133,7 @@ def _validate_checkpoint_inputs(args, epoch, average_loss):
     ):
         raise ValueError("model_file must be a safe filename")
     if (
-        isinstance(epoch, (bool, np.bool_))
+        isinstance(epoch, (bool, np.bool_, np.timedelta64, np.datetime64))
         or str(getattr(epoch, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(epoch, (int, np.integer))
         or int(epoch) < 1
@@ -1104,12 +1146,15 @@ def _validate_checkpoint_inputs(args, epoch, average_loss):
 
 
 def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epoch, *, kept=None, prune=True):
-    folder = Path(experiment_folder) / "models"
+    exp_dir = Path(experiment_folder)
+    if exp_dir.is_symlink() or (exp_dir.exists() and not exp_dir.is_dir()):
+        raise ValueError(f"Experiment folder is not a regular directory: {exp_dir}")
+    folder = exp_dir / "models"
     if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
         raise ValueError(f"Checkpoint models directory is not a regular directory: {folder}")
     epoch, average_loss = _validate_checkpoint_inputs(args, epoch, average_loss)
     if (
-        isinstance(args.save_top, (bool, np.bool_))
+        isinstance(args.save_top, (bool, np.bool_, np.timedelta64, np.datetime64))
         or str(getattr(args.save_top, "dtype", "")) in ("bool", "torch.bool")
         or not isinstance(args.save_top, (int, np.integer))
         or args.save_top < 1
@@ -1151,7 +1196,10 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
 
 
 def save_single_model(model, args, experiment_folder, epoch, average_loss, loss_per_epoch):
-    eval_folder = Path(experiment_folder) / "eval_models"
+    exp_dir = Path(experiment_folder)
+    if exp_dir.is_symlink() or (exp_dir.exists() and not exp_dir.is_dir()):
+        raise ValueError(f"Experiment folder is not a regular directory: {exp_dir}")
+    eval_folder = exp_dir / "eval_models"
     if eval_folder.is_symlink() or (eval_folder.exists() and not eval_folder.is_dir()):
         raise ValueError(f"Checkpoint eval_models directory is not a regular directory: {eval_folder}")
     epoch, average_loss = _validate_checkpoint_inputs(args, epoch, average_loss)
@@ -1167,9 +1215,11 @@ def save_single_model(model, args, experiment_folder, epoch, average_loss, loss_
 
 
 def _publish(stage, destination, model_file):
-    if Path(stage).is_symlink() or not Path(stage).is_dir():
+    stage = Path(stage)
+    destination = Path(destination)
+    if stage.is_symlink() or not stage.is_dir():
         raise ValueError(f"Stage directory is not a regular directory: {stage}")
-    if Path(destination).is_symlink() or not Path(destination).is_dir():
+    if destination.is_symlink() or not destination.is_dir():
         raise ValueError(f"Destination directory is not a regular directory: {destination}")
     # Phase 1: read-only validation of all stage & destination paths before any mutation
     dir_plan = []

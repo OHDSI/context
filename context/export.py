@@ -44,9 +44,20 @@ def metadata(model):
 
 
 def save_checkpoint(path, model, args, epoch, losses):
+    if (
+        isinstance(epoch, (bool, np.bool_, np.datetime64, np.timedelta64))
+        or str(getattr(epoch, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(epoch, (int, np.integer))
+        or int(epoch) < 0
+    ):
+        raise ValueError(f"Checkpoint epoch must be a non-negative integer, got {epoch!r}")
+    epoch = int(epoch)
+    if isinstance(losses, (str, bytes, bytearray, memoryview)) or not hasattr(losses, "__iter__"):
+        raise ValueError(f"Checkpoint losses must be an iterable of finite floats, got {type(losses).__name__}")
+    losses_seq = list(losses)
     clean_losses = []
-    for item in losses[:epoch]:
-        if isinstance(item, (bool, np.bool_)) or str(getattr(item, "dtype", "")) in ("bool", "torch.bool"):
+    for item in losses_seq[:epoch]:
+        if isinstance(item, (bool, np.bool_, np.datetime64, np.timedelta64)) or str(getattr(item, "dtype", "")) in ("bool", "torch.bool"):
             raise ValueError(f"Checkpoint loss entries must be numeric, got {item!r}")
         try:
             lv = float(item)
@@ -222,7 +233,7 @@ def _validate_export(ids, values, info):
     if (curvature is not None) != expects_curvature:
         raise ValueError("Curvature and embedding geometry disagree")
     if expects_curvature:
-        if isinstance(curvature, (bool, np.bool_)) or not isinstance(curvature, (int, float, np.integer, np.floating)):
+        if isinstance(curvature, (bool, np.bool_, np.datetime64, np.timedelta64)) or not isinstance(curvature, (int, float, np.integer, np.floating)):
             raise ValueError("Curvature magnitude must be finite and positive")
         try:
             curv_f = float(curvature)
@@ -232,7 +243,7 @@ def _validate_export(ids, values, info):
             raise ValueError("Curvature magnitude must be finite and positive")
     if "distance_scale" in info:
         ds = info["distance_scale"]
-        if isinstance(ds, (bool, np.bool_)) or not isinstance(ds, (int, float, np.integer, np.floating)):
+        if isinstance(ds, (bool, np.bool_, np.datetime64, np.timedelta64)) or not isinstance(ds, (int, float, np.integer, np.floating)):
             raise ValueError("distance_scale must be finite and positive")
         try:
             ds_f = float(ds)
@@ -342,7 +353,7 @@ def load_embedding(path, *, geometry=None, curvature=None):
     if req_geom is not None and info["geometry"] != req_geom:
         raise ValueError("Embedding geometry differs from the requested geometry")
     if curvature is not None:
-        if isinstance(curvature, (bool, np.bool_)) or not isinstance(curvature, (int, float, np.integer, np.floating)):
+        if isinstance(curvature, (bool, np.bool_, np.datetime64, np.timedelta64)) or not isinstance(curvature, (int, float, np.integer, np.floating)):
             raise ValueError("Requested curvature must be finite and positive")
         try:
             req_f64 = float(curvature)
@@ -352,7 +363,7 @@ def load_embedding(path, *, geometry=None, curvature=None):
             raise ValueError("Requested curvature must be finite and positive")
         saved_c = info["effective_curvature_magnitude"]
         if (
-            saved_c is None or isinstance(saved_c, (bool, np.bool_))
+            saved_c is None or isinstance(saved_c, (bool, np.bool_, np.datetime64, np.timedelta64))
             or not isinstance(saved_c, (int, float, np.integer, np.floating))
         ):
             raise ValueError("Embedding curvature differs from the requested curvature")
@@ -402,7 +413,7 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
         root_row = values[root, :-1] if has_radius else values[root]
         if torch.count_nonzero(root_row):
             raise ValueError("The anchored root moved")
-    if all(isinstance(i, Integral) and not isinstance(i, bool) for i in concept_ids):
+    if all(isinstance(i, Integral) and not isinstance(i, (bool, np.bool_, np.timedelta64, np.datetime64)) for i in concept_ids):
         if any(not (-(1 << 63) <= int(i) <= (1 << 63) - 1) for i in concept_ids):
             raise ValueError("Integer concept IDs must fit in signed 64-bit range")
         ids = torch.tensor([int(i) for i in concept_ids], dtype=torch.long)
@@ -532,8 +543,8 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
     payload = {"format_version": 1, **info, "graph_root_index": graph_root_index, "epoch": epoch,
                "concept_ids": ids, "embeddings": values, "metadata": manifest}
     lock_path = folder / ".embedding.lock"
-    if lock_path.is_symlink() or lock_path.is_dir():
-        raise ValueError(f"Refusing to use symlink or directory as lockfile: {lock_path}")
+    if lock_path.is_symlink() or (lock_path.exists() and not lock_path.is_file()):
+        raise ValueError(f"Refusing to use non-regular file as lockfile: {lock_path}")
     with FileLock(lock_path):
         targets = [output, output.with_suffix(".json")]
         if write_tsv:

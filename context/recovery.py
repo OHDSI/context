@@ -102,9 +102,10 @@ def save_progress(stage, model, optimizer, order, negatives, scheduler, stopper,
 
 def _validate_loaded_optimizer(optimizer, *, has_rad: bool = False, label: str = "recovery checkpoint") -> None:
     """Validate param_groups and state tensors of a loaded optimizer before `.step()` executes."""
-    from context.optim import RowWiseSGD, _PoincareProjectedAdam
+    from context.optim import ManifoldAdam, RowWiseSGD, _PoincareProjectedAdam
     from hypll.optim import RiemannianAdam, RiemannianSGD
 
+    is_manifold_adam = isinstance(optimizer, ManifoldAdam)
     is_proj_adam = isinstance(optimizer, _PoincareProjectedAdam)
     is_riem_adam = isinstance(optimizer, RiemannianAdam)
     is_riem_sgd = isinstance(optimizer, RiemannianSGD)
@@ -130,7 +131,7 @@ def _validate_loaded_optimizer(optimizer, *, has_rad: bool = False, label: str =
             req_g = ("lr", "betas", "eps", "weight_decay", "amsgrad")
         elif is_torch_sgd or is_riem_sgd:
             req_g = ("lr", "momentum", "dampening", "weight_decay", "nesterov")
-        elif is_proj_adam:
+        elif is_proj_adam or is_manifold_adam:
             req_g = ("lr", "betas", "eps")
         elif is_rowwise_sgd:
             req_g = ("lr",)
@@ -196,6 +197,47 @@ def _validate_loaded_optimizer(optimizer, *, has_rad: bool = False, label: str =
                 for rk in req_keys:
                     if rk not in st_d:
                         raise ValueError(f"Missing required optimizer state key {rk!r} in {label}")
+            elif is_manifold_adam:
+                is_plain_p = (
+                    p_obj is not optimizer._emb_param
+                    or len(p_shape) != 2
+                    or (optimizer._geometry == "euclidean" and optimizer._euc_block_scale == 1.0 and not optimizer._has_radius)
+                )
+                if is_plain_p:
+                    for rk in ("step", "exp_avg", "exp_avg_sq"):
+                        if rk not in st_d:
+                            raise ValueError(f"Missing required optimizer state key {rk!r} in {label}")
+                    expected_ma_shapes = {"exp_avg": (p_shape, False), "exp_avg_sq": (p_shape, True)}
+                else:
+                    if "step" not in st_d:
+                        raise ValueError(f"Missing required optimizer state key 'step' in {label}")
+                    ma_has_rad = optimizer._has_radius and p_shape[1] >= 1
+                    ma_coord_w = p_shape[1] - 1 if ma_has_rad else p_shape[1]
+                    ma_blocks = optimizer._blocks(ma_coord_w) if ma_coord_w > 0 else []
+                    expected_ma_shapes = {}
+                    for b_idx, ((s_b, e_b), _, _, _) in enumerate(ma_blocks):
+                        if e_b > s_b:
+                            blk_sh = (p_shape[0], e_b - s_b)
+                            expected_ma_shapes[f"m_{b_idx}"] = (blk_sh, False)
+                            expected_ma_shapes[f"v_{b_idx}"] = (blk_sh, True)
+                    if ma_has_rad:
+                        expected_ma_shapes["r_exp_avg"] = ((p_shape[0], 1), False)
+                        expected_ma_shapes["r_exp_avg_sq"] = ((p_shape[0], 1), True)
+                    for rk in expected_ma_shapes:
+                        if rk not in st_d:
+                            raise ValueError(f"Missing required ManifoldAdam state key {rk!r} in {label}")
+                for ma_k, (ma_sh, nonneg) in expected_ma_shapes.items():
+                    sv_ma = st_d[ma_k]
+                    if (
+                        not isinstance(sv_ma, torch.Tensor)
+                        or sv_ma.layout != torch.strided
+                        or not sv_ma.is_contiguous()
+                        or not sv_ma.is_floating_point()
+                        or not torch.isfinite(sv_ma).all()
+                        or tuple(sv_ma.shape) != ma_sh
+                        or (nonneg and (sv_ma < 0).any())
+                    ):
+                        raise ValueError(f"Invalid ManifoldAdam state tensor {ma_k!r} in {label}")
             elif is_proj_adam:
                 req_keys = (
                     ("step", "exp_avg", "exp_avg_sq", "r_exp_avg", "r_exp_avg_sq")
@@ -252,7 +294,8 @@ def _validate_loaded_optimizer(optimizer, *, has_rad: bool = False, label: str =
 
 
 def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
-    if Path(stage).is_symlink() or not Path(stage).is_dir():
+    stage = Path(stage)
+    if stage.is_symlink() or not stage.is_dir():
         raise ValueError(f"Recovery stage is not a regular directory: {stage}")
     prog_path = stage / "progress.pt"
     if prog_path.is_symlink() or not prog_path.is_file():
@@ -509,6 +552,9 @@ def publish_file(source, destination):
 
 
 def completed_records(destination, identity):
+    destination = Path(destination)
+    if destination.is_symlink():
+        raise ValueError(f"Output directory cannot be a symlink: {destination}")
     summary = destination / "training.json"
     if summary.is_symlink() or (summary.exists() and not summary.is_file()):
         raise ValueError(f"Training summary is not a regular file: {summary}")
