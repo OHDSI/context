@@ -98,15 +98,18 @@ def safe_infonce_loss(
 ) -> torch.Tensor:
     """Overflow-safe InfoNCE cross-entropy (positive at column 0) with exact -inf negative masking."""
     t = _check_temperature(temperature)
+    comp = _safe_upcast_lowp(scores)
+    half_cap = 1e299 if comp.dtype == torch.float64 else 1e29
+    comp = _clamp_finite(comp, -half_cap, half_cap)
     if bad_neg is not None:
-        neg_scores = scores[:, 1:].masked_fill(bad_neg, -torch.inf)
-        scores = torch.cat([scores[:, :1], neg_scores], dim=1)
-        is_neg_inf = torch.isneginf(scores)
-        valid_max = scores.max(dim=-1, keepdim=True).values.detach()
-        shifted = scores - valid_max
+        neg_scores = comp[:, 1:].masked_fill(bad_neg, -torch.inf)
+        comp = torch.cat([comp[:, :1], neg_scores], dim=1)
+        is_neg_inf = comp == -torch.inf
+        valid_max = comp.max(dim=-1, keepdim=True).values.detach()
+        shifted = comp - valid_max
         scaled = _scale_shifted(torch.where(is_neg_inf, torch.zeros_like(shifted), shifted), t)
         scaled = scaled.masked_fill(is_neg_inf, -torch.inf)
     else:
-        valid_max = scores.max(dim=-1, keepdim=True).values.detach()
-        scaled = _scale_shifted(scores - valid_max, t)
-    return F.cross_entropy(scaled, torch.zeros(len(scores), dtype=torch.long, device=scores.device), reduction=reduction)
+        valid_max = comp.max(dim=-1, keepdim=True).values.detach()
+        scaled = _scale_shifted(comp - valid_max, t)
+    return F.cross_entropy(scaled, torch.zeros(len(comp), dtype=torch.long, device=comp.device), reduction=reduction)

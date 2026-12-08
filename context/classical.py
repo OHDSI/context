@@ -217,14 +217,16 @@ def _vendrov_order_coordinates(dataset, args, cfg):
                         hids = sib_table_t[p.unsqueeze(1), slot].long()
                         negs[:, :n_hard] = torch.where(has.unsqueeze(1), hids, negs[:, :n_hard])
                 ep_v, ec_v, en_v = F.softplus(raw[p]), F.softplus(raw[ch]), F.softplus(raw[negs])
-                e_pos = (F.relu(ep_v - ec_v) ** 2).sum(dim=-1)
-                e_rev = (F.relu(ec_v - ep_v) ** 2).sum(dim=-1)
-                e_neg = (F.relu(ep_v.unsqueeze(1) - en_v) ** 2).sum(dim=-1)
+                e_pos = (safe_clamp_min(ep_v - ec_v, 0.0) ** 2).sum(dim=-1)
+                e_rev = (safe_clamp_min(ec_v - ep_v, 0.0) ** 2).sum(dim=-1)
+                e_neg = (safe_clamp_min(ep_v.unsqueeze(1) - en_v, 0.0) ** 2).sum(dim=-1)
                 valid_neg = ((negs != ch.unsqueeze(1)) & (negs != p.unsqueeze(1))).float()
-                neg_loss = (F.relu(cfg.margin - e_neg) * valid_neg).sum() / safe_clamp_min(valid_neg.sum(), 1.0)
-                loss = e_pos.mean() + 0.5 * F.relu(cfg.margin - e_rev).mean() + neg_loss
+                neg_loss = (safe_clamp_min(cfg.margin - e_neg, 0.0) * valid_neg).sum() / safe_clamp_min(valid_neg.sum(), 1.0)
+                loss = e_pos.mean() + 0.5 * safe_clamp_min(cfg.margin - e_rev, 0.0).mean() + neg_loss
                 if cfg.local_pull_weight > 0:
                     loss = loss + cfg.local_pull_weight * ((ep_v - ec_v) ** 2).sum(dim=-1).mean()
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("Non-finite Vendrov order loss")
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_([raw], 2.0)

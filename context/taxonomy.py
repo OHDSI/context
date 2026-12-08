@@ -33,12 +33,22 @@ def omop_taxonomy(concept_file, relationship_file, concept_ids, root, scope, voc
     concepts = _scan(concept_file).filter(active)
     if root is not None:
         root = integer_id(root)
-    if not vocabulary_id:
+    if vocabulary_id is not None:
+        if not isinstance(vocabulary_id, str) or not vocabulary_id.strip():
+            raise ValueError("vocabulary_id must be a non-empty string")
+    else:
         candidates = concepts if root is None else concepts.filter(
             pl.col("concept_id").str.strip_chars().cast(pl.Int64, strict=False) == root
         )
         try:
-            vocabularies = candidates.select("vocabulary_id").drop_nulls().unique().collect()["vocabulary_id"].to_list()
+            vocabularies = (
+                candidates.select("vocabulary_id")
+                .drop_nulls()
+                .filter(pl.col("vocabulary_id").str.strip_chars() != "")
+                .unique()
+                .collect()["vocabulary_id"]
+                .to_list()
+            )
         except pl.exceptions.PolarsError as error:
             raise ValueError(f"Could not read OMOP concepts from {concept_file}: {error}") from error
         if len(vocabularies) != 1:

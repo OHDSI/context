@@ -1,3 +1,5 @@
+from decimal import Decimal
+import math
 from pathlib import Path
 
 import numpy as np
@@ -66,8 +68,29 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
     valid_ids = np.asarray(valid_ids)
     if valid_ids.ndim != 1 or not len(valid_ids):
         raise ValueError("The taxonomy requires a non-empty 1-D array of eligible node IDs")
+    if valid_ids.dtype.kind in ("b", "c"):
+        raise ValueError(f"Taxonomy node IDs must not have {valid_ids.dtype} dtype")
     if valid_ids.dtype.kind == "f" and np.isnan(valid_ids).any():
         raise ValueError("Taxonomy node IDs must not contain NaN")
+    if valid_ids.dtype.kind == "O":
+        canon_valid = []
+        for raw_v in valid_ids:
+            v = _unwrap_scalar(raw_v)
+            if v is None or isinstance(v, (bool, np.bool_)):
+                raise ValueError(f"Taxonomy node IDs must not contain None or bool: {v!r}")
+            if isinstance(v, (float, np.floating)) and math.isnan(float(v)):
+                raise ValueError("Taxonomy node IDs must not contain NaN")
+            if isinstance(v, Decimal) and v.is_nan():
+                raise ValueError("Taxonomy node IDs must not contain NaN")
+            if isinstance(v, np.integer):
+                v = int(v)
+            elif isinstance(v, np.str_):
+                v = str(v)
+            elif isinstance(v, np.bytes_):
+                v = bytes(v)
+            canon_valid.append(v)
+        valid_ids = np.empty(len(canon_valid), dtype=object)
+        valid_ids[:] = canon_valid
     try:
         if len(valid_ids) > 1 and np.any(valid_ids[:-1] >= valid_ids[1:]):
             valid_ids = np.unique(valid_ids)
@@ -145,20 +168,65 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
     child_arr = np.asarray(child_ids)
     if parent_arr.ndim != 1 or child_arr.ndim != 1 or len(parent_arr) != len(child_arr):
         raise ValueError("parent_ids and child_ids must be 1-D arrays of equal length")
-    # Prevent NumPy mixed uint64/int64 searchsorted silent float64 promotion (loses >2^53 precision)
-    if (
-        valid_ids.dtype.kind in ("i", "u")
-        and (
-            (parent_arr.dtype.kind in ("i", "u") and (valid_ids.dtype == np.uint64) != (parent_arr.dtype == np.uint64))
-            or (child_arr.dtype.kind in ("i", "u") and (valid_ids.dtype == np.uint64) != (child_arr.dtype == np.uint64))
+    if not len(parent_arr) or parent_arr.dtype.kind in ("b", "c") or child_arr.dtype.kind in ("b", "c"):
+        parent_rows = np.empty(len(parent_arr), dtype=np.int64)
+        child_rows = np.empty(len(child_arr), dtype=np.int64)
+        eligible_edge = np.zeros(len(parent_arr), dtype=bool)
+    elif (
+        valid_ids.dtype.kind == "O"
+        or parent_arr.dtype.kind == "O"
+        or child_arr.dtype.kind == "O"
+        or (valid_ids.dtype.kind in ("i", "u") and (parent_arr.dtype.kind == "f" or child_arr.dtype.kind == "f"))
+        or (valid_ids.dtype.kind == "f" and (parent_arr.dtype.kind in ("i", "u") or child_arr.dtype.kind in ("i", "u")))
+        or (
+            valid_ids.dtype.kind in ("i", "u")
+            and (
+                (parent_arr.dtype.kind in ("i", "u") and (valid_ids.dtype == np.uint64) != (parent_arr.dtype == np.uint64))
+                or (child_arr.dtype.kind in ("i", "u") and (valid_ids.dtype == np.uint64) != (child_arr.dtype == np.uint64))
+            )
         )
+        or (valid_ids.dtype.kind in ("U", "S") and (parent_arr.dtype.kind != valid_ids.dtype.kind or child_arr.dtype.kind != valid_ids.dtype.kind))
     ):
-        v_edge = valid_ids.astype(object)
-        p_edge = parent_arr.astype(object)
-        c_edge = child_arr.astype(object)
-        parent_rows = v_edge.searchsorted(p_edge).clip(max=len(v_edge) - 1)
-        child_rows = v_edge.searchsorted(c_edge).clip(max=len(v_edge) - 1)
-        eligible_edge = (v_edge[parent_rows] == p_edge) & (v_edge[child_rows] == c_edge)
+        # Exact Python-level type-safe & precision-safe matching (avoids int64/float64 >2^53 collisions, bool coercion & object None TypeError)
+        def _edge_key(x):
+            if isinstance(x, np.ndarray) and x.ndim == 0:
+                x = x.item()
+            if isinstance(x, (bool, np.bool_)) or isinstance(x, (complex, np.complexfloating)) or x is None:
+                return None
+            if isinstance(x, np.integer):
+                x = int(x)
+            elif isinstance(x, np.floating):
+                x = float(x)
+            elif isinstance(x, np.str_):
+                x = str(x)
+            elif isinstance(x, np.bytes_):
+                x = bytes(x)
+            if isinstance(x, float) and math.isnan(x):
+                return None
+            return x
+
+        v_map = {}
+        for idx_v, val_v in enumerate(valid_ids.tolist()):
+            kv = _edge_key(val_v)
+            if kv is not None:
+                v_map[kv] = idx_v
+        p_rows_list = []
+        c_rows_list = []
+        for pv, cv in zip(parent_arr.tolist(), child_arr.tolist()):
+            kp, kc = _edge_key(pv), _edge_key(cv)
+            if kp is None or kc is None:
+                continue
+            try:
+                rp = v_map.get(kp)
+                rc = v_map.get(kc)
+            except TypeError:
+                continue
+            if rp is not None and rc is not None:
+                p_rows_list.append(rp)
+                c_rows_list.append(rc)
+        parent_rows = np.asarray(p_rows_list, dtype=np.int64)
+        child_rows = np.asarray(c_rows_list, dtype=np.int64)
+        eligible_edge = np.ones(len(parent_rows), dtype=bool)
     else:
         parent_rows = valid_ids.searchsorted(parent_arr).clip(max=len(valid_ids) - 1)
         child_rows = valid_ids.searchsorted(child_arr).clip(max=len(valid_ids) - 1)
@@ -208,7 +276,10 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                 elif isinstance(x, np.bytes_):
                     x = bytes(x)
                 try:
-                    tkey = (type(x) is bool, type(x), x)
+                    if (isinstance(x, (float, np.floating)) and math.isnan(float(x))) or (isinstance(x, Decimal) and x.is_nan()):
+                        tkey = ("nan",)
+                    else:
+                        tkey = (type(x) is bool, type(x), x)
                     if tkey in seen_typed:
                         continue
                     seen_typed.add(tkey)

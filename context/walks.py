@@ -239,28 +239,53 @@ def walk_coordinates(dataset, args, stage):
             or model.wv.vector_size != args.embedding_dim
             or not isinstance(wv_vecs, np.ndarray)
             or wv_vecs.ndim != 2 or wv_vecs.shape != (vocab_n, args.embedding_dim)
-            or not np.issubdtype(wv_vecs.dtype, np.floating)
+            or wv_vecs.dtype != np.float32
+            or not wv_vecs.flags["C_CONTIGUOUS"]
             or not np.isfinite(wv_vecs).all()
+            or getattr(model, "sg", None) != 1
+            or type(getattr(model, "window", None)) is not int
+            or model.window != cfg.window or model.window < 1
             or getattr(model, "hs", None) != int(hs)
             or getattr(model, "negative", None) != neg_k
         ):
             raise ValueError(f"Incompatible or uninitialized walk recovery checkpoint: {checkpoint}")
+        expected_tokens = {f"N{int(i)}" for i in corpus.active}
+        if lex_sentences:
+            expected_tokens.update(s[0] for s in lex_sentences if s)
+        if expected_tokens and not any(tok in model.wv for tok in expected_tokens):
+            raise ValueError(f"Walk recovery checkpoint vocabulary does not match current graph: {checkpoint}")
         if int(hs):
             syn1 = getattr(model, "syn1", None)
+            expandos = getattr(model.wv, "expandos", None)
             if (
                 not isinstance(syn1, np.ndarray) or syn1.ndim != 2
                 or syn1.shape != (vocab_n, args.embedding_dim)
-                or not np.issubdtype(syn1.dtype, np.floating)
+                or syn1.dtype != np.float32
+                or not syn1.flags["C_CONTIGUOUS"]
                 or not np.isfinite(syn1).all()
+                or not isinstance(expandos, dict)
+                or "code" not in expandos or "point" not in expandos
+                or len(expandos["code"]) != vocab_n or len(expandos["point"]) != vocab_n
             ):
                 raise ValueError(f"Corrupt hierarchical-softmax weights in walk recovery checkpoint: {checkpoint}")
+            for pt_arr, cd_arr in zip(expandos["point"], expandos["code"]):
+                if (
+                    not isinstance(pt_arr, np.ndarray) or not isinstance(cd_arr, np.ndarray)
+                    or pt_arr.ndim != 1 or cd_arr.ndim != 1 or len(pt_arr) != len(cd_arr)
+                    or (len(pt_arr) and (int(pt_arr.min()) < 0 or int(pt_arr.max()) >= vocab_n))
+                ):
+                    raise ValueError(f"Corrupt Huffman tree metadata in walk recovery checkpoint: {checkpoint}")
         if neg_k > 0:
             syn1neg = getattr(model, "syn1neg", None)
+            cum_table = getattr(model, "cum_table", None)
             if (
                 not isinstance(syn1neg, np.ndarray) or syn1neg.ndim != 2
                 or syn1neg.shape != (vocab_n, args.embedding_dim)
-                or not np.issubdtype(syn1neg.dtype, np.floating)
+                or syn1neg.dtype != np.float32
+                or not syn1neg.flags["C_CONTIGUOUS"]
                 or not np.isfinite(syn1neg).all()
+                or not isinstance(cum_table, np.ndarray) or cum_table.ndim != 1
+                or len(cum_table) != vocab_n or cum_table.dtype != np.uint32
             ):
                 raise ValueError(f"Corrupt negative-sampling weights in walk recovery checkpoint: {checkpoint}")
     else:

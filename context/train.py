@@ -440,11 +440,10 @@ def train(args):
         print(format_methods_table())
         return []
     if args.refit_from is not None:
-        if not isinstance(args.refit_from, (str, Path)) or "\x00" in str(args.refit_from):
-            raise ValueError(f"refit_from must be a path string or None, got {args.refit_from!r}")
-        if str(args.refit_from):
-            from context.refit import refit_selected
-            return refit_selected(args.refit_from, args)["evaluation_records"]
+        if not isinstance(args.refit_from, (str, Path)) or "\x00" in str(args.refit_from) or not str(args.refit_from).strip():
+            raise ValueError(f"refit_from must be a non-empty path string or None, got {args.refit_from!r}")
+        from context.refit import refit_selected
+        return refit_selected(args.refit_from, args)["evaluation_records"]
     return _train(args)
 
 
@@ -691,7 +690,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                     w = model.coordinates()
                     c_l = float(model.curvature.item())
                     if w_prev is not None:
-                        lorentz_adam_post_step_(w, w_prev, c_l, max_scaled_norm=40.0, root_idx=model.root_concept_index)
+                        lorentz_adam_post_step_(w, w_prev, c_l, max_scaled_norm=40.0, root_idx=model.root_concept_index, unit_invariant=False)
                     else:
                         w.copy_(poincare_project(w, c_l, max_scaled=40.0))
                         if model.root_concept_index is not None:
@@ -702,13 +701,13 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                     for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
                         blk = w[:, s:e]
                         if bg == "hyperbolic":
-                            if w_prev is not None and cfg.riemannian_grad:
-                                poincare_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled=0.985)
+                            if w_prev is not None:
+                                poincare_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled=0.985, unit_invariant=False, riemannian_grad=cfg.riemannian_grad)
                             else:
                                 blk.copy_(poincare_project(blk, bc, max_scaled=0.985))
                         elif bg == "lorentz":
                             if w_prev is not None:
-                                lorentz_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled_norm=40.0)
+                                lorentz_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled_norm=40.0, unit_invariant=False)
                             else:
                                 blk.copy_(poincare_project(blk, bc, max_scaled=40.0))
                     if model.root_concept_index is not None:
@@ -865,6 +864,13 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
     folder = Path(experiment_folder) / "models"
     if args.save_top < 1:
         raise ValueError("save_top must be positive")
+    if (
+        isinstance(average_loss, (bool, np.bool_))
+        or not isinstance(average_loss, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(average_loss))
+    ):
+        raise ValueError(f"average_loss must be finite, got {average_loss!r}")
+    average_loss = float(average_loss)
     if kept is None:
         kept = []
         tail = "-" + args.model_file
@@ -882,12 +888,12 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
     if len(kept) >= args.save_top and average_loss >= kept[-1][0]:
         return
     save_checkpoint(path, model, args, epoch, loss_per_epoch)
-    kept.append((float(average_loss), epoch, path))
+    kept.append((average_loss, epoch, path))
     kept.sort()
     while len(kept) > args.save_top:
         obsolete = kept.pop()[2]
         if prune:
-            obsolete.unlink()
+            obsolete.unlink(missing_ok=True)
 
 
 def save_single_model(model, args, experiment_folder, epoch, average_loss, loss_per_epoch):

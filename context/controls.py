@@ -1,5 +1,7 @@
 import argparse
+from decimal import Decimal
 import json
+import math
 from pathlib import Path
 import shutil
 import tempfile
@@ -25,26 +27,63 @@ def _companion_file(source: Path, filename: str) -> Path:
     return resolved if resolved.is_file() else direct
 
 
+def _unwrap_id(value):
+    if isinstance(value, torch.Tensor) and value.ndim == 0:
+        value = value.item()
+    elif isinstance(value, np.ndarray) and value.ndim == 0:
+        value = value.item()
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.str_):
+        return str(value)
+    if isinstance(value, np.bytes_):
+        return bytes(value)
+    return value
+
+
+def _is_nan_value(value) -> bool:
+    if isinstance(value, (float, np.floating)):
+        return math.isnan(float(value))
+    if isinstance(value, Decimal):
+        return value.is_nan()
+    return False
+
+
 def _degree_groups(source, graph_file, ids, metadata):
     if graph_file is None or file_sha(graph_file) != metadata.get("graph_sha256"):
         raise ValueError("Degree matching requires the same graph file that generated the source embedding")
     summary_path = _companion_file(source, "training.json")
     try:
         summary = json.loads(summary_path.read_text())
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError(f"Degree matching requires a readable training.json alongside {source}: {error}") from error
+    if not isinstance(summary, dict) or not isinstance(summary.get("settings"), dict):
+        raise ValueError(f"Malformed training.json alongside {source}: missing settings object")
+    name = summary["settings"].get("graph_id")
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"Malformed training.json alongside {source}: missing graph_id")
     graph = Graph.load(graph_file)
-    name = summary["settings"]["graph_id"]
-    dataset = GraphEdges(graph.select(name), directed=True)
+    try:
+        selected_graph = graph.select(name)
+    except KeyError as error:
+        raise ValueError(f"Graph {graph_file} does not contain graph_id {name!r}") from error
+    dataset = GraphEdges(selected_graph, directed=True)
     if dataset.concept_ids != ids:
         raise ValueError("Graph and source embedding have different concept rows")
     edges = dataset.edges_list.numpy()
     if metadata.get("training_scope") == "held_out_edge_selection":
         path = _companion_file(source, "partitions.npz")
-        if file_sha(path) != metadata.get("split_sha256"):
-            raise ValueError("Source edge partition checksum mismatch")
-        with np.load(path, allow_pickle=False) as saved:
-            edges = saved["train"]
+        try:
+            if file_sha(path) != metadata.get("split_sha256"):
+                raise ValueError("Source edge partition checksum mismatch")
+            with np.load(path, allow_pickle=False) as saved:
+                if "train" not in saved:
+                    raise ValueError(f"Malformed partitions.npz alongside {source}: missing 'train' array")
+                edges = saved["train"]
+        except (OSError, KeyError, ValueError) as error:
+            raise ValueError(f"Invalid or unreadable edge partitions alongside {source}: {error}") from error
     incoming = np.bincount(edges[:, 1], minlength=len(ids))
     outgoing_bin = np.floor(np.log2(1 + np.bincount(edges[:, 0], minlength=len(ids)))).astype(np.int64)
     return incoming * (outgoing_bin.max() + 1) + outgoing_bin
@@ -72,7 +111,11 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
         raw_vals = [strata.get(cid, None) for cid in ids]
         codes, lookup = [], {}
         for val in raw_vals:
-            skey = (isinstance(val, (bool, np.bool_)), val)
+            val_u = _unwrap_id(val)
+            if _is_nan_value(val_u):
+                skey = ("nan",)
+            else:
+                skey = ("val", isinstance(val_u, bool), val_u)
             code = lookup.get(skey)
             if code is None:
                 code = len(lookup)
@@ -84,8 +127,15 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
             groups = ext * span + (groups - groups.min())
     fixed = {row for row in (meta.get("root_index"), meta.get("graph_root_index")) if row is not None}
     if observed_ids is not None:
-        obs_set = set(observed_ids)
-        eligible = np.array([i for i, cid in enumerate(ids) if i not in fixed and cid in obs_set], dtype=np.int64)
+        raw_obs = observed_ids.detach().cpu().tolist() if isinstance(observed_ids, torch.Tensor) else observed_ids
+        obs_set = set()
+        for item in raw_obs:
+            u_item = _unwrap_id(item)
+            obs_set.add((isinstance(u_item, bool), u_item))
+        eligible = np.array(
+            [i for i, cid in enumerate(ids) if i not in fixed and (isinstance(cid, bool), cid) in obs_set],
+            dtype=np.int64,
+        )
     else:
         eligible = np.flatnonzero(~np.isin(np.arange(len(ids)), sorted(fixed)))
     order = eligible[np.argsort(groups[eligible], kind="stable")]

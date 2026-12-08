@@ -209,7 +209,15 @@ def load_extra_relationships(
             "(concept_id_1, relationship_id, concept_id_2) columns"
         )
 
-    id_to_idx = {str(cid): i for i, cid in enumerate(concept_ids)}
+    raw_cids = (
+        concept_ids.detach().cpu().tolist()
+        if (hasattr(concept_ids, "detach") and hasattr(concept_ids, "cpu") and hasattr(concept_ids, "tolist"))
+        else concept_ids
+    )
+    id_to_idx = {
+        str(cid.item() if (hasattr(cid, "ndim") and getattr(cid, "ndim", 1) == 0 and hasattr(cid, "item")) else cid): i
+        for i, cid in enumerate(raw_cids)
+    }
     role_to_id: Dict[str, int] = {}
     attr_to_id: Dict[Tuple[str, str], int] = {}
     raw_triples: List[Tuple[int, int, int]] = []
@@ -299,7 +307,15 @@ def load_lexical_tokens(
             "(text/concept_name/concept_synonym_name/label/name)"
         )
 
-    id_to_idx = {str(cid): i for i, cid in enumerate(concept_ids)}
+    raw_cids = (
+        concept_ids.detach().cpu().tolist()
+        if (hasattr(concept_ids, "detach") and hasattr(concept_ids, "cpu") and hasattr(concept_ids, "tolist"))
+        else concept_ids
+    )
+    id_to_idx = {
+        str(cid.item() if (hasattr(cid, "ndim") and getattr(cid, "ndim", 1) == 0 and hasattr(cid, "item")) else cid): i
+        for i, cid in enumerate(raw_cids)
+    }
     per_node: Dict[int, List[str]] = defaultdict(list)
     for cid, txt in df.select(id_col, txt_col).iter_rows():
         if cid is None or txt is None:

@@ -113,11 +113,15 @@ def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_([base] + list(lin1.parameters()), 2.0)
                 opt.step()
+                if not all(torch.isfinite(p).all() for p in [base] + list(lin1.parameters())):
+                    raise ValueError("Nonfinite APPNP graph autoencoder parameters after optimizer step")
             sched.step()
 
     with torch.no_grad():
         h0 = base + 0.3 * F.gelu(lin1(base))
         values = _safe_l2_normalize(propagate(h0)).cpu().numpy().astype(np.float32)
+    if not np.isfinite(values).all():
+        raise ValueError("Nonfinite APPNP graph autoencoder embeddings")
     details = {
         "algorithm": "APPNP residual graph autoencoder",
         "decoder": "cosine_infonce",
@@ -172,18 +176,48 @@ def autoencoder_coordinates(dataset, args, stage):
         ep_val = saved["epoch"]
         if type(ep_val) is not int or not (0 <= ep_val <= cfg.epochs):
             raise ValueError(f"Malformed autoencoder recovery checkpoint: {checkpoint}")
+        if not isinstance(saved["model"], dict) or not isinstance(saved["optimizer"], dict):
+            raise ValueError(f"Malformed autoencoder recovery checkpoint: {checkpoint}")
+        for v_m in saved["model"].values():
+            if not isinstance(v_m, torch.Tensor) or v_m.is_complex() or v_m.dtype == torch.bool or not torch.isfinite(v_m).all():
+                raise ValueError(f"Invalid model tensor in autoencoder checkpoint: {checkpoint}")
         try:
             model.load_state_dict(saved["model"])
             optimizer.load_state_dict(saved["optimizer"])
             rng.bit_generator.state = saved["rng"]
         except Exception as error:
             raise ValueError(f"Corrupt autoencoder recovery checkpoint: {checkpoint}") from error
-        if not all(torch.isfinite(p).all() for p in model.parameters()):
+        if not all(torch.isfinite(p).all() for p in list(model.parameters()) + list(model.buffers())):
             raise ValueError(f"Non-finite model parameters in autoencoder checkpoint: {checkpoint}")
         for grp in optimizer.param_groups:
             lr_g = grp.get("lr")
             if isinstance(lr_g, (bool, np.bool_)) or not isinstance(lr_g, (int, float, np.integer, np.floating)) or not math.isfinite(float(lr_g)) or float(lr_g) <= 0:
                 raise ValueError(f"Invalid optimizer learning rate in autoencoder checkpoint: {checkpoint}")
+            betas_g = grp.get("betas")
+            if not isinstance(betas_g, (tuple, list)) or len(betas_g) != 2 or any(
+                isinstance(b, (bool, np.bool_)) or not isinstance(b, (int, float, np.integer, np.floating))
+                or not math.isfinite(float(b)) or not (0.0 <= float(b) < 1.0)
+                for b in betas_g
+            ):
+                raise ValueError(f"Invalid optimizer betas in autoencoder checkpoint: {checkpoint}")
+            eps_g = grp.get("eps")
+            if isinstance(eps_g, (bool, np.bool_)) or not isinstance(eps_g, (int, float, np.integer, np.floating)) or not math.isfinite(float(eps_g)) or float(eps_g) < 0:
+                raise ValueError(f"Invalid optimizer eps in autoencoder checkpoint: {checkpoint}")
+        for p_obj, st_d in optimizer.state.items():
+            if not isinstance(st_d, dict):
+                raise ValueError(f"Malformed optimizer state in autoencoder checkpoint: {checkpoint}")
+            for sk, sv in st_d.items():
+                if isinstance(sv, torch.Tensor):
+                    if sv.is_complex() or sv.dtype == torch.bool or not torch.isfinite(sv).all():
+                        raise ValueError(f"Invalid optimizer state tensor {sk!r} in autoencoder checkpoint: {checkpoint}")
+                    if sk in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq") and tuple(sv.shape) != tuple(p_obj.shape):
+                        raise ValueError(f"Optimizer state tensor {sk!r} shape mismatch in autoencoder checkpoint: {checkpoint}")
+                    if sk in ("exp_avg_sq", "max_exp_avg_sq") and (sv < 0).any():
+                        raise ValueError(f"Negative second moment {sk!r} in autoencoder checkpoint: {checkpoint}")
+                    if sk == "step" and (sv.ndim != 0 or float(sv.item()) < 0):
+                        raise ValueError(f"Invalid optimizer step in autoencoder checkpoint: {checkpoint}")
+                elif sk == "step" and (isinstance(sv, (bool, np.bool_)) or not isinstance(sv, (int, float, np.integer, np.floating)) or not math.isfinite(float(sv)) or float(sv) < 0):
+                    raise ValueError(f"Invalid optimizer step in autoencoder checkpoint: {checkpoint}")
         completed = ep_val
     for epoch in range(completed + 1, cfg.epochs + 1):
         positives, negatives = pairs.draw(rng, cfg.edge_budget, cfg.negatives)
@@ -199,10 +233,17 @@ def autoencoder_coordinates(dataset, args, stage):
             raise ValueError("Nonfinite graph reconstruction loss")
         loss.backward()
         optimizer.step()
+        if not all(torch.isfinite(p).all() for p in model.parameters()):
+            raise ValueError("Nonfinite graph autoencoder parameters after optimizer step")
         if epoch == 1 or epoch == cfg.epochs or epoch % args.checkpoint_interval == 0:
+            with torch.no_grad():
+                if not torch.isfinite(model(graph)).all():
+                    raise ValueError("Nonfinite graph autoencoder embeddings after optimizer step")
             atomic_save({"identity": stage_identity, "epoch": epoch, "model": model.state_dict(),
                          "optimizer": optimizer.state_dict(), "rng": rng.bit_generator.state}, checkpoint)
     with torch.no_grad():
         values = model(graph).numpy()
+    if not np.isfinite(values).all():
+        raise ValueError("Nonfinite graph autoencoder embeddings")
     details["epochs_completed"] = cfg.epochs
     return values, details

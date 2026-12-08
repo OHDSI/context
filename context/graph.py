@@ -115,8 +115,27 @@ class Graph:
             nx.draw_networkx_edge_labels(nx_graph, pos, edge_labels=edge_data)
         plt.show()
 
+    @staticmethod
+    def _unwrap_id_sequence(items):
+        if hasattr(items, "detach") and hasattr(items, "cpu") and hasattr(items, "tolist"):
+            items = items.detach().cpu().tolist()
+        out = []
+        for x in items:
+            if hasattr(x, "ndim") and getattr(x, "ndim", 1) == 0 and hasattr(x, "item"):
+                x = x.item()
+            if isinstance(x, np.bool_):
+                x = bool(x)
+            elif isinstance(x, np.integer):
+                x = int(x)
+            elif isinstance(x, np.str_):
+                x = str(x)
+            elif isinstance(x, np.bytes_):
+                x = bytes(x)
+            out.append(x)
+        return out
+
     def selective_subgraph(self, concept_ids, name="selective"):
-        concepts = set(concept_ids)
+        concepts = set(self._unwrap_id_sequence(concept_ids))
         graph = self.full_graph
         selected = rx.PyDiGraph(multigraph=False)
         rows = {index: selected.add_node(graph[index]) for index in graph.node_indices() if graph[index] in concepts}
@@ -140,7 +159,7 @@ class Graph:
 
     def ancestral_subgraph(self, nodes, name="ancestral"):
         lookup = {self.full_graph[i]: i for i in self.full_graph.node_indexes()}
-        selected = {lookup[n] for n in nodes if n in lookup}
+        selected = {lookup[n] for n in self._unwrap_id_sequence(nodes) if n in lookup}
         frontier = list(selected)
         while frontier:
             child = frontier.pop()
@@ -285,17 +304,31 @@ class Graph:
 
     @staticmethod
     def _unpack_graph(data):
+        if not isinstance(data, dict) or "nodes" not in data:
+            raise ValueError("Malformed graph block: missing nodes")
+        nodes = data["nodes"]
         graph = rx.PyDiGraph()
-        graph.add_nodes_from(data["nodes"])
+        graph.add_nodes_from(nodes)
+        n_nodes = len(nodes)
         if "endpoints" in data:
-            sources, targets = data["endpoints"].T
-            values = repeat(data["edge_value"]) if "edge_value" in data else data["edge_values"]
+            endpoints = np.asarray(data["endpoints"])
+            if endpoints.ndim != 2 or endpoints.shape[1] != 2:
+                raise ValueError("Malformed graph block: endpoints must have shape (m, 2)")
+            if len(endpoints) and (endpoints.min() < 0 or endpoints.max() >= n_nodes):
+                raise ValueError("Malformed graph block: endpoint index out of range")
+            sources, targets = endpoints.T
+            if "edge_value" in data:
+                values = repeat(data["edge_value"])
+            else:
+                values = data["edge_values"]
+                if len(values) != len(sources):
+                    raise ValueError(f"Malformed graph block: edge_values length ({len(values)}) != endpoints ({len(sources)})")
             for start in range(0, len(sources), 65536):
                 stop = start + 65536
                 payloads = values if "edge_value" in data else values[start:stop]
                 graph.add_edges_from(list(zip(sources[start:stop].tolist(), targets[start:stop].tolist(), payloads)))
         else:
-            rows = {node: index for index, node in enumerate(data["nodes"])}
+            rows = {node: index for index, node in enumerate(nodes)}
             edges = ((rows[source], rows[target], value) for source, target, value in data["edges"])
             while batch := list(islice(edges, 65536)):
                 graph.add_edges_from(batch)
@@ -324,6 +357,6 @@ class Graph:
             instance.full_graph = cls._unpack_graph(data["full_graph"])
             instance.subgraph = {name: instance.full_graph.copy() if graph is None else cls._unpack_graph(graph)
                                  for name, graph in data["subgraphs"].items()}
-        except (KeyError, TypeError, ValueError, AttributeError) as error:
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
             raise ValueError(f"Malformed graph structure in {file_path}: {error}") from error
         return instance

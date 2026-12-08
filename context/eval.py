@@ -86,6 +86,10 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
     else:
         c = 1.0
     has_radius = meta.get("representation_format") == "disk_center_plus_radius"
+    if not isinstance(embeddings, torch.Tensor) or embeddings.ndim != 2 or embeddings.is_complex() or embeddings.dtype == torch.bool:
+        raise ValueError("Expected a 2-D real numeric embedding tensor")
+    if has_radius and embeddings.shape[1] < 2:
+        raise ValueError("Disk representation requires at least 2 columns (center + radius)")
     centers, radii = (embeddings[:, :-1], embeddings[:, -1:]) if has_radius else (embeddings, None)
     if g == "hyperbolic":
         proj = poincare_logmap0(centers, curvature=c)
@@ -122,6 +126,8 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
 
 def effective_rank(embeddings: torch.Tensor) -> tuple[float, float]:
     """Return Roy & Vetterli (2007) effective rank and normalized ratio (erank / dim) in [0, 1]."""
+    if embeddings.is_complex() or embeddings.dtype == torch.bool:
+        raise ValueError(f"Expected real numeric embedding coordinates, got dtype {embeddings.dtype}")
     if embeddings.ndim != 2 or embeddings.shape[0] < 2 or embeddings.shape[1] == 0:
         return 0.0, 0.0
     x = embeddings.detach().cpu().to(dtype=torch.float64)
@@ -148,6 +154,8 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
         raise ValueError("decimals must be an integer")
     decimals = int(decimals)
     t = embeddings.detach().cpu()
+    if t.is_complex() or t.dtype == torch.bool:
+        raise ValueError(f"Expected real numeric embedding coordinates, got dtype {t.dtype}")
     if t.ndim != 2:
         raise ValueError("Expected a 2-D embedding matrix")
     if len(t) == 0:
@@ -197,6 +205,8 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
 
 
 def fast_average_precision(y_true, y_score):
+    if y_true.ndim != 1 or y_score.ndim != 1 or y_true.shape != y_score.shape:
+        raise ValueError("y_true and y_score must be 1-D tensors with matching lengths")
     if torch.isnan(y_score).any():
         raise ValueError("y_score must not contain NaN values")
     scores, order = y_score.sort(descending=True)

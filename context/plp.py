@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import lzma
 import math
 import shutil
 import sqlite3
@@ -85,10 +86,23 @@ def _query_concepts(connection, analysis_ids):
     concepts = set()
     with _cursor(connection) as cursor:
         is_sqlite = isinstance(connection, sqlite3.Connection)
+        duck_float_filter = False
         if analysis_ids is not None and isinstance(connection, duckdb.DuckDBPyConnection):
             analysis_type = cursor.execute("SELECT analysisId FROM covariateRef LIMIT 0").description[0][1]
+            if analysis_type.id == "boolean":
+                return set()
             if analysis_type.id in {"enum", "varchar"}:
                 analysis_ids = tuple(map(str, analysis_ids))
+            elif analysis_type.id == "float":
+                analysis_ids = tuple(i for i in analysis_ids if abs(i) <= (1 << 63) - 1 and int(np.float32(i)) == i)
+                if not analysis_ids:
+                    return set()
+                duck_float_filter = True
+            elif analysis_type.id == "double":
+                analysis_ids = tuple(i for i in analysis_ids if abs(i) <= (1 << 63) - 1 and int(float(i)) == i)
+                if not analysis_ids:
+                    return set()
+                duck_float_filter = True
         batch_size = 250 if is_sqlite else 500
         groups = [None] if analysis_ids is None else (tuple(batched(analysis_ids, batch_size)) or [()])
         for group in groups:
@@ -100,7 +114,10 @@ def _query_concepts(connection, analysis_ids):
                 else:
                     params = group
                 placeholders = ",".join("?" for _ in params) or "NULL"
-                sql += f" AND analysisId IN ({placeholders})"
+                if duck_float_filter:
+                    sql += f" AND isfinite(analysisId) AND analysisId = floor(analysisId) AND CAST(analysisId AS BIGINT) IN ({placeholders})"
+                else:
+                    sql += f" AND analysisId IN ({placeholders})"
             cursor.execute(sql, params)
             while rows := cursor.fetchmany(4096):
                 concepts.update(_mapped_ids(row[0] for row in rows))
@@ -150,7 +167,7 @@ def _file_concepts(source, analysis_ids):
             try:
                 with archive.open(databases[0]) as member, database.open("wb") as target:
                     shutil.copyfileobj(member, target, length=1024 * 1024)
-            except (zlib.error, RuntimeError, NotImplementedError, BadZipFile, EOFError) as error:
+            except (zlib.error, lzma.LZMAError, RuntimeError, NotImplementedError, BadZipFile, EOFError) as error:
                 raise ValueError(f"Corrupt or unsupported Andromeda archive {path}: {error}") from error
             return _read_database(database, _engine(database), analysis_ids)
 
@@ -185,9 +202,15 @@ def _table_concepts(table, analysis_ids):
             analysis = analysis.cast(pl.String)
             analysis_ids = [str(i) for i in analysis_ids]
             table = table.filter(analysis.is_in(analysis_ids))
-        elif col_dtype.is_float() and any(i > (1 << 53) for i in analysis_ids):
-            # Avoid Float64 precision collision above 2^53 (where 2^53 + 1 rounds to 2^53)
-            exact_f = [i for i in analysis_ids if int(float(i)) == i]
+        elif col_dtype.is_float() and (
+            any(abs(i) > (1 << 53) for i in analysis_ids)
+            or (col_dtype == pl.Float32 and any(abs(i) > (1 << 24) for i in analysis_ids))
+        ):
+            # Avoid Float32 (>2^24) / Float64 (>2^53) precision collision
+            if col_dtype == pl.Float32:
+                exact_f = [i for i in analysis_ids if int(np.float32(i)) == i]
+            else:
+                exact_f = [i for i in analysis_ids if int(float(i)) == i]
             if not exact_f:
                 return set()
             table = table.filter((analysis.is_finite()) & (analysis == analysis.floor()) & (analysis.cast(pl.Int64, strict=False).is_in(exact_f)))

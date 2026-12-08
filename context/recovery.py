@@ -110,9 +110,39 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
     if saved["identity"] != expected_identity:
         raise ValueError("Recovery checkpoint belongs to another run")
     try:
+        from context.eval import _check_points
+
+        expected_c = float(model.curvature.item()) if getattr(model, "curvature", None) is not None else None
+        if not isinstance(saved["model"], dict) or not isinstance(saved["optimizer"], dict):
+            raise ValueError("Malformed model or optimizer payload in recovery checkpoint")
+        for mk, mv in saved["model"].items():
+            if not isinstance(mv, torch.Tensor) or mv.is_complex() or mv.dtype == torch.bool or not torch.isfinite(mv).all():
+                raise ValueError(f"Invalid model tensor {mk!r} in recovery checkpoint")
         model.load_state_dict(saved["model"])
-        if not all(torch.isfinite(getattr(p, "tensor", p)).all() for p in model.parameters()):
-            raise ValueError("Non-finite model parameters in recovery checkpoint")
+        for p_or_b in list(model.parameters()) + list(model.buffers()):
+            raw_t = getattr(p_or_b, "tensor", p_or_b)
+            if raw_t.is_complex() or raw_t.dtype == torch.bool or not torch.isfinite(raw_t).all():
+                raise ValueError("Non-finite or invalid model parameters/buffers in recovery checkpoint")
+        if expected_c is not None:
+            loaded_c = float(model.curvature.item())
+            if not math.isfinite(loaded_c) or loaded_c <= 0 or not math.isclose(loaded_c, expected_c, rel_tol=1e-6, abs_tol=0.0):
+                raise ValueError(f"Model curvature drift/corruption in recovery checkpoint: {loaded_c!r} vs {expected_c!r}")
+        coords_r = model.coordinates().detach()
+        has_rad = bool(getattr(model, "has_radius_column", False))
+        if model.geometry in ("hyperbolic", "lorentz"):
+            _check_points(coords_r, float(model.curvature.item()), geometry=model.geometry, has_radius_column=has_rad)
+        elif model.geometry == "product":
+            blk_coords = coords_r[:, :-1] if has_rad else coords_r
+            if has_rad and (coords_r[:, -1] <= 0).any():
+                raise ValueError("Non-positive disk radii in recovery checkpoint")
+            for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                if bg in ("hyperbolic", "lorentz"):
+                    _check_points(blk_coords[:, s:e], float(bc), geometry=bg)
+        root_idx = getattr(model, "root_concept_index", None)
+        if root_idx is not None:
+            r_row = coords_r[root_idx, :-1] if has_rad else coords_r[root_idx]
+            if torch.count_nonzero(r_row):
+                raise ValueError("Anchored root coordinate moved in recovery checkpoint")
         optimizer.load_state_dict(saved["optimizer"])
         for grp in optimizer.param_groups:
             lr_g = grp.get("lr")
@@ -123,6 +153,42 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
                 or float(lr_g) <= 0.0
             ):
                 raise ValueError(f"Invalid optimizer learning rate {lr_g!r} in recovery checkpoint")
+            if "betas" in grp:
+                betas_g = grp["betas"]
+                if not isinstance(betas_g, (tuple, list)) or len(betas_g) != 2 or any(
+                    isinstance(b, bool) or not isinstance(b, (int, float)) or not math.isfinite(float(b)) or not (0.0 <= float(b) < 1.0)
+                    for b in betas_g
+                ):
+                    raise ValueError(f"Invalid optimizer betas {betas_g!r} in recovery checkpoint")
+            if "eps" in grp:
+                eps_g = grp["eps"]
+                if isinstance(eps_g, bool) or not isinstance(eps_g, (int, float)) or not math.isfinite(float(eps_g)) or float(eps_g) < 0.0:
+                    raise ValueError(f"Invalid optimizer eps {eps_g!r} in recovery checkpoint")
+        for p_obj, st_d in optimizer.state.items():
+            if not isinstance(st_d, dict):
+                raise ValueError("Malformed optimizer state entry in recovery checkpoint")
+            p_t = getattr(p_obj, "tensor", p_obj)
+            p_shape = tuple(p_t.shape)
+            rad_shape = (p_shape[0], p_shape[1] - 1) if (has_rad and len(p_shape) == 2 and p_shape[1] >= 2) else p_shape
+            row_shape = (p_shape[0], 1) if len(p_shape) == 2 else p_shape
+            for sk, sv in st_d.items():
+                if isinstance(sv, torch.Tensor):
+                    if sv.is_complex() or sv.dtype == torch.bool or not torch.isfinite(sv).all():
+                        raise ValueError(f"Invalid optimizer state tensor {sk!r} in recovery checkpoint")
+                    if sk in ("exp_avg", "momentum_buffer") and tuple(sv.shape) not in (p_shape, rad_shape):
+                        raise ValueError(f"Optimizer state tensor {sk!r} shape mismatch in recovery checkpoint")
+                    if sk in ("exp_avg_sq", "max_exp_avg_sq"):
+                        if tuple(sv.shape) not in (p_shape, rad_shape, row_shape) or (sv < 0).any():
+                            raise ValueError(f"Invalid optimizer second moment {sk!r} in recovery checkpoint")
+                    if sk in ("r_exp_avg", "r_exp_avg_sq"):
+                        if tuple(sv.shape) != row_shape or (sk == "r_exp_avg_sq" and (sv < 0).any()):
+                            raise ValueError(f"Invalid optimizer disk state {sk!r} in recovery checkpoint")
+                    if sk == "step" and (sv.ndim != 0 or float(sv.item()) < 0):
+                        raise ValueError("Invalid optimizer step tensor in recovery checkpoint")
+                elif sk == "step" and (
+                    isinstance(sv, bool) or not isinstance(sv, (int, float)) or not math.isfinite(float(sv)) or float(sv) < 0
+                ):
+                    raise ValueError("Invalid optimizer step value in recovery checkpoint")
         sched_state = saved["scheduler"]
         if not isinstance(sched_state, dict):
             raise TypeError("scheduler state must be a dict")
@@ -191,9 +257,10 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         stopper_state = saved["stopper"]
         if not isinstance(stopper_state, dict):
             raise TypeError("stopper state must be a dict")
-        for k in ("patience", "counter"):
-            if k not in stopper_state or type(stopper_state[k]) is not int or stopper_state[k] < 0:
-                raise TypeError(f"stopper field {k!r} must be a non-negative int")
+        if "patience" not in stopper_state or type(stopper_state["patience"]) is not int or stopper_state["patience"] < 1:
+            raise TypeError("stopper field 'patience' must be a positive int")
+        if "counter" not in stopper_state or type(stopper_state["counter"]) is not int or stopper_state["counter"] < 0:
+            raise TypeError("stopper field 'counter' must be a non-negative int")
         if (
             "tolerance" not in stopper_state or isinstance(stopper_state["tolerance"], bool)
             or not isinstance(stopper_state["tolerance"], (int, float))
@@ -217,11 +284,11 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         raise ValueError("Corrupt recovery checkpoint state")
     models_root = (stage / "models").resolve()
 
-    def _safe_kept_entry(item) -> bool:
+    def _safe_kept_entry(item, max_epoch: int) -> bool:
         if not (
             isinstance(item, (list, tuple)) and len(item) == 3
             and not isinstance(item[0], bool) and isinstance(item[0], (int, float)) and math.isfinite(float(item[0]))
-            and type(item[1]) is int and item[1] >= 1
+            and type(item[1]) is int and 1 <= item[1] <= max_epoch
             and isinstance(item[2], str) and item[2]
             and item[2] not in (".", "..")
             and "/" not in item[2] and "\\" not in item[2] and "\x00" not in item[2]
@@ -234,29 +301,31 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         except (OSError, RuntimeError):
             return False
 
+    n_losses = len(st["losses"]) if isinstance(st["losses"], list) else 0
     if (
         type(st["burn_completed"]) is not int or st["burn_completed"] < 0
         or type(st["done"]) is not bool
         or not isinstance(st["losses"], list)
         or not all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x)) for x in st["losses"])
         or not isinstance(st["rates"], list)
-        or len(st["rates"]) != len(st["losses"])
+        or len(st["rates"]) != n_losses
         or not all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x)) and float(x) > 0 for x in st["rates"])
         or not isinstance(st["records"], list)
         or not all(
             isinstance(r, dict)
-            and "epoch" in r and (r["epoch"] is None or (type(r["epoch"]) is int and 1 <= r["epoch"] <= max(1, len(st["losses"]))))
+            and "epoch" in r and (r["epoch"] is None or (type(r["epoch"]) is int and 1 <= r["epoch"] <= n_losses))
             and "loss" in r and not isinstance(r["loss"], bool) and isinstance(r["loss"], (int, float)) and math.isfinite(float(r["loss"]))
             for r in st["records"]
         )
         or not isinstance(st["kept"], list)
-        or not all(_safe_kept_entry(item) for item in st["kept"])
+        or not all(_safe_kept_entry(item, n_losses) for item in st["kept"])
+        or any(float(st["kept"][i][0]) > float(st["kept"][i + 1][0]) for i in range(len(st["kept"]) - 1))
         or (
             isinstance(st["best_validation"], bool)
             or not isinstance(st["best_validation"], (int, float))
             or not math.isfinite(float(st["best_validation"]))
         )
-        or (st["best_epoch"] is not None and (type(st["best_epoch"]) is not int or not (1 <= st["best_epoch"] <= len(st["losses"]))))
+        or (st["best_epoch"] is not None and (type(st["best_epoch"]) is not int or not (1 <= st["best_epoch"] <= n_losses)))
         or (st["done"] and (not st["losses"] or (not st["kept"] and st["best_epoch"] is None)))
     ):
         raise ValueError("Corrupt recovery checkpoint state")

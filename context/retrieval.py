@@ -142,9 +142,16 @@ def _lorentz_delta_np(left, right, c, tl=None, tr=None):
     return 2.0 * (s * s)
 
 
+def _euclidean_cdist(left, right):
+    scale = max(float(np.max(np.abs(left))) if left.size else 0.0, float(np.max(np.abs(right))) if right.size else 0.0)
+    if np.isfinite(scale) and (scale > 1e140 or (0.0 < scale < 1e-140)):
+        return cdist(left / scale, right / scale, metric="euclidean") * scale
+    return cdist(left, right, metric="euclidean")
+
+
 def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block_spec=None):
     if geometry == "euclidean":
-        return cdist(left, right, metric="sqeuclidean")
+        return _euclidean_cdist(left, right)
     if geometry == "hyperbolic":
         sc = np.sqrt(float(curvature))
         scores = cdist(left * sc, right * sc, metric="sqeuclidean")
@@ -153,29 +160,36 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
         return _lorentz_sinh_half_np(left, right, float(curvature), left_meta, right_meta)
     if geometry == "product":
         slices, geoms, curvs, weights = block_spec
-        sq_tot = np.zeros((len(left), len(right)), dtype=np.float64)
+        terms = []
         for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
             bg_n = normalize_geometry(bg)
             lb, rb = left[:, s:e], right[:, s:e]
             if bg_n == "euclidean":
-                dk2 = cdist(lb, rb, metric="sqeuclidean")
+                dk = _euclidean_cdist(lb, rb)
             elif bg_n == "hyperbolic":
                 c = float(bc)
                 sc = np.sqrt(c)
                 lu, ru = lb * sc, rb * sc
-                ml = 1.0 - np.einsum("ij,ij->i", lu, lu)
-                mr = 1.0 - np.einsum("ij,ij->i", ru, ru)
+                ml = np.maximum(1.0 - np.einsum("ij,ij->i", lu, lu), 1e-15)
+                mr = np.maximum(1.0 - np.einsum("ij,ij->i", ru, ru), 1e-15)
                 chord = cdist(lu, ru, metric="euclidean")
                 dk = (2.0 / sc) * np.arcsinh(chord / (np.sqrt(ml)[:, None] * np.sqrt(mr)[None, :]))
-                dk2 = dk * dk
             else:  # lorentz
                 c = float(bc)
                 sc = np.sqrt(c)
                 s_val = _lorentz_sinh_half_np(lb, rb, c)
                 dk = (2.0 / sc) * np.arcsinh(s_val)
-                dk2 = dk * dk
-            sq_tot += float(bw) * dk2
-        return sq_tot
+            terms.append(np.sqrt(float(bw)) * dk)
+        if len(terms) == 1:
+            return terms[0]
+        m = np.maximum.reduce(terms)
+        nz = m > 0
+        safe_m = np.where(nz, m, 1.0)
+        sq_s = np.zeros_like(m)
+        for t in terms:
+            r = np.where(nz, t / safe_m, 0.0)
+            sq_s += r * r
+        return np.where(nz, safe_m * np.sqrt(sq_s), 0.0)
     raise ValueError(f"Unknown geometry {geometry!r}")
 
 

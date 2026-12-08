@@ -1,6 +1,8 @@
 
 class EarlyStopper:
     def __init__(self, patience: int = 5):
+        if type(patience) is not int or patience < 1:
+            raise ValueError("EarlyStopper patience must be a positive integer")
         self.patience = patience
         self.best_loss = float('inf')
         self.counter = 0

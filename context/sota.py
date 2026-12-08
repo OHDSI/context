@@ -42,7 +42,9 @@ from context.model import (
     _comp_dtype,
     _is_bool,
     _is_complex,
+    _safe_l2,
     _safe_upcast_lowp,
+    _weighted_hypot,
     create_embedding,
     lorentz_distance,
     lorentz_to_poincare,
@@ -51,10 +53,12 @@ from context.model import (
     safe_clamp,
     safe_clamp_max,
     safe_clamp_min,
+    safe_maximum,
+    safe_minimum,
     scoped_torch_seed,
     validate_product_spec,
 )
-from context.optim import lorentz_adam_post_step_, poincare_adam_post_step_
+from context.optim import ManifoldAdam, lorentz_adam_post_step_, poincare_adam_post_step_
 from context.relations import (
     build_sibling_table,
     compute_dag_depth_and_ic,
@@ -146,22 +150,25 @@ def _poincare_distance(u: torch.Tensor, v: torch.Tensor, c: float) -> torch.Tens
     sqrt_c = math.sqrt(c)
     uu = sqrt_c * _safe_upcast_lowp(u).to(comp_dtype)
     vv = sqrt_c * _safe_upcast_lowp(v).to(comp_dtype)
-    eps = 1e-24 if comp_dtype == torch.float64 else 1e-12
-    unit_chord = torch.sqrt(torch.sum((uu - vv) ** 2, dim=-1) + eps)
-    du = safe_clamp_min(1.0 - torch.sum(uu * uu, dim=-1), 1e-6)
-    dv = safe_clamp_min(1.0 - torch.sum(vv * vv, dim=-1), 1e-6)
+    unit_chord = _safe_l2(uu, vv)
+    m_eps = 1e-12 if comp_dtype == torch.float64 else 1e-6
+    du = safe_clamp_min(1.0 - torch.sum(uu * uu, dim=-1), m_eps)
+    dv = safe_clamp_min(1.0 - torch.sum(vv * vv, dim=-1), m_eps)
     out = (2.0 / sqrt_c) * torch.asinh(unit_chord / torch.sqrt(du * dv))
     return _cast_back_lowp(out, orig_dtype)
 
 
 def _geom_distance(u: torch.Tensor, v: torch.Tensor, geometry: str, curvature: float = 0.05,
-                   distance_scale: float = 1.0, prod_spec=None) -> torch.Tensor:
+                   distance_scale: float = 1.0, prod_spec=None, *, unit_scale: bool = False) -> torch.Tensor:
     g = normalize_geometry(geometry)
     if g == "hyperbolic":
         c = _check_curvature(curvature)
-        return _poincare_distance(u, v, c)
+        d = _poincare_distance(u, v, c)
+        return d * math.sqrt(c) if unit_scale else d
     if g == "lorentz":
-        return lorentz_distance(u, v, curvature)
+        c = _check_curvature(curvature)
+        d = lorentz_distance(u, v, c)
+        return d * math.sqrt(c) if unit_scale else d
     if g == "product":
         if prod_spec is None or not isinstance(prod_spec, (list, tuple)) or len(prod_spec) != 4:
             raise ValueError("Product geometry requires prod_spec=(slices, geoms, curvs, weights)")
@@ -170,31 +177,28 @@ def _geom_distance(u: torch.Tensor, v: torch.Tensor, geometry: str, curvature: f
         u_c = _safe_upcast_lowp(u).to(comp_dtype)
         v_c = _safe_upcast_lowp(v).to(comp_dtype)
         slices, bgeoms, bcurvs, bweights = validate_product_spec(*prod_spec, u_c.shape[-1], dtype=comp_dtype)
-        sq = torch.zeros(u_c.shape[:-1], dtype=comp_dtype, device=u_c.device)
-        eps_e = 1e-24 if comp_dtype == torch.float64 else 1e-12
+        terms = []
         for (s, e), bg, bc, bw in zip(slices, bgeoms, bcurvs, bweights):
             ub, vb = u_c[..., s:e], v_c[..., s:e]
             if bg == "lorentz":
                 dk = lorentz_distance(ub, vb, bc)
+                if unit_scale:
+                    dk = dk * math.sqrt(float(bc))
             elif bg == "hyperbolic":
                 dk = _poincare_distance(ub, vb, bc)
+                if unit_scale:
+                    dk = dk * math.sqrt(float(bc))
             else:
-                dk = torch.sqrt(torch.sum((ub - vb) ** 2, dim=-1) + eps_e)
-            sq = sq + float(bw) * (dk * dk)
-        if torch.is_grad_enabled():
-            eps = 1e-24 if comp_dtype == torch.float64 else 1e-14
-            out = torch.sqrt(safe_clamp_min(sq, 0.0) + eps)
-        else:
-            out = torch.sqrt(safe_clamp_min(sq, 0.0))
-        return _cast_back_lowp(out, orig_dtype)
+                dk = _safe_l2(ub, vb)
+            terms.append(math.sqrt(float(bw)) * dk)
+        return _cast_back_lowp(_weighted_hypot(terms), orig_dtype)
     if g == "euclidean":
         ds = _check_distance_scale(distance_scale)
         orig_dtype = torch.result_type(u, v)
         comp_dtype = _comp_dtype(orig_dtype)
         u_c = _safe_upcast_lowp(u).to(comp_dtype)
         v_c = _safe_upcast_lowp(v).to(comp_dtype)
-        eps_e = 1e-24 if comp_dtype == torch.float64 else 1e-12
-        d_e = torch.sqrt(torch.sum((u_c - v_c) ** 2, dim=-1) + eps_e)
+        d_e = _safe_l2(u_c, v_c)
         out = d_e if ds == 1.0 else d_e * ds
         return _cast_back_lowp(out, orig_dtype)
     raise ValueError(f"Unsupported geometry {geometry!r}")
@@ -246,20 +250,14 @@ def _step_geom_adam_(
     g = normalize_geometry(geometry)
     with torch.no_grad():
         if g == "hyperbolic" and curvature is not None:
-            if riemannian_grad:
-                poincare_adam_post_step_(weight, prev, float(curvature), max_scaled=0.985, root_idx=anchor)
-            else:
-                _project_ball_(weight, float(curvature), 0.985, anchor)
+            poincare_adam_post_step_(weight, prev, float(curvature), max_scaled=0.985, root_idx=anchor, riemannian_grad=riemannian_grad)
         elif g == "lorentz" and curvature is not None:
             lorentz_adam_post_step_(weight, prev, float(curvature), max_scaled_norm=max_lorentz_scaled, root_idx=anchor)
         elif g == "product" and prod_spec is not None:
             slices, bgeoms, bcurvs, _ = prod_spec
             for (s, e), bg, bc in zip(slices, bgeoms, bcurvs):
                 if bg == "hyperbolic":
-                    if riemannian_grad:
-                        poincare_adam_post_step_(weight[:, s:e], prev[:, s:e], float(bc), max_scaled=0.985)
-                    else:
-                        weight[:, s:e].copy_(poincare_project(weight[:, s:e], float(bc), max_scaled=0.985))
+                    poincare_adam_post_step_(weight[:, s:e], prev[:, s:e], float(bc), max_scaled=0.985, riemannian_grad=riemannian_grad)
                 elif bg == "lorentz":
                     lorentz_adam_post_step_(weight[:, s:e], prev[:, s:e], float(bc), max_scaled_norm=max_lorentz_scaled)
             if anchor is not None:
@@ -334,15 +332,25 @@ def cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.
         torch.full_like(sin_psi_raw, math.pi / 2.0),
         torch.asin(safe_clamp(sin_psi_safe, eps, 1.0 - eps)),
     )
-    dot = torch.sum(zp * zc, dim=-1)
-    dot_hat = torch.sum(zp_hat * zc, dim=-1)
-    diff_norm = torch.sqrt(safe_clamp_min(torch.sum((zp - zc) ** 2, dim=-1), eps_sq))
-    num_hat = dot_hat * (1.0 + zp_sq) - zp_norm * (1.0 + zc_sq)
-    den_hat = diff_norm * torch.sqrt(safe_clamp_min(1.0 + zp_sq * zc_sq - 2.0 * dot, eps_sq))
+    # Cancellation-free algebraic identities:
+    #   <p_hat, c>(1+|p|^2) - |p|(1+|c|^2) == <c - p, p_hat>(1 - |p|^2) - |p|*|c - p|^2
+    #   1 + |p|^2|c|^2 - 2<p, c>           == (1 - |p|^2)(1 - |c|^2) + |c - p|^2
+    diff = zc - zp
+    diff_norm = _safe_l2(zc, zp)
+    diff_sq = torch.sum(diff * diff, dim=-1)
+    d_par = torch.sum(diff * zp_hat, dim=-1)
+    one_m_p = safe_clamp_min(1.0 - zp_sq, 0.0)
+    one_m_c = safe_clamp_min(1.0 - zc_sq, 0.0)
+    num_hat = d_par * one_m_p - zp_norm * diff_sq
+    rad_sq = one_m_p * one_m_c + diff_sq
+    nz_rad = (rad_sq.detach() > 0) | torch.isnan(rad_sq.detach())
+    den_hat = diff_norm * torch.where(nz_rad, torch.sqrt(torch.where(nz_rad, rad_sq, torch.ones_like(rad_sq))), torch.zeros_like(rad_sq))
+    nz_den = (den_hat.detach() > tiny) | torch.isnan(den_hat.detach())
+    cos_raw = torch.where(nz_den, num_hat / torch.where(nz_den, den_hat, torch.ones_like(den_hat)), torch.zeros_like(num_hat))
     if torch.is_grad_enabled():
-        xi = torch.acos(safe_clamp(num_hat / safe_clamp_min(den_hat, eps_sq), -1.0 + eps, 1.0 - eps))
+        xi = torch.acos(safe_clamp(cos_raw, -1.0 + eps, 1.0 - eps))
     else:
-        xi = torch.acos(safe_clamp(num_hat / safe_clamp_min(den_hat, eps_sq), -1.0, 1.0))
+        xi = torch.acos(safe_clamp(cos_raw, -1.0, 1.0))
     out = safe_clamp_min(xi - psi, 0.0)
     return _cast_back_lowp(out, orig_dtype)
 
@@ -365,10 +373,9 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
     sqrt_c = math.sqrt(c)
     inv_c = 1.0 / c
     eps = 1e-12 if comp_dtype == torch.float64 else 1e-6
-    eps_sq = 1e-24 if comp_dtype == torch.float64 else 1e-14
     tiny = float(torch.finfo(comp_dtype).tiny)
 
-    # Full dynamic amax scaling (handles both ||p||=1e-20 and ||p||=2e38 with zero overflow or floor distortion)
+    # Full dynamic amax scaling (handles both ||p||=1e-20 and ||p||=3e38 with zero overflow or floor distortion)
     su_raw = parent.abs().amax(dim=-1, keepdim=True)
     sv_raw = child.abs().amax(dim=-1, keepdim=True)
     zero_u = su_raw <= tiny
@@ -379,16 +386,10 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
     c_s = child / sv
     p_s_nz = torch.where(zero_u, torch.ones_like(p_s), p_s)
     c_s_nz = torch.where(zero_v, torch.ones_like(c_s), c_s)
-    u_s_sq_nz = p_s_nz.square().sum(dim=-1)
-    v_s_sq_nz = c_s_nz.square().sum(dim=-1)
-    u_s_sq = torch.where(zero_u.squeeze(-1), torch.zeros_like(u_s_sq_nz), p_s.square().sum(dim=-1))
-    v_s_sq = torch.where(zero_v.squeeze(-1), torch.zeros_like(v_s_sq_nz), c_s.square().sum(dim=-1))
-    nu_s = torch.sqrt(u_s_sq_nz)
-    nv_s = torch.sqrt(v_s_sq_nz)
+    nu_s = torch.sqrt(p_s_nz.square().sum(dim=-1))
+    nv_s = torch.sqrt(c_s_nz.square().sum(dim=-1))
     su_1 = su.squeeze(-1)
     sv_1 = sv.squeeze(-1)
-    ru = torch.where(zero_u.squeeze(-1), torch.zeros_like(nu_s), nu_s * su_1)
-    rv = torch.where(zero_v.squeeze(-1), torch.zeros_like(nv_s), nv_s * sv_1)
     p_hat = torch.where(zero_u, torch.zeros_like(p_s), p_s / nu_s.unsqueeze(-1))
     c_hat = torch.where(zero_v, torch.zeros_like(c_s), c_s / nv_s.unsqueeze(-1))
 
@@ -400,11 +401,16 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
     c_sb = child / sv_big.unsqueeze(-1)
     tl_s = torch.sqrt((inv_c * inv_sub) * inv_sub + p_sb.square().sum(dim=-1))
     tr_s = torch.sqrt((inv_c * inv_svb) * inv_svb + c_sb.square().sum(dim=-1))
-    tx = su_big * tl_s
-    ty = sv_big * tr_s
+    ru_sb_raw = torch.where(zero_u.squeeze(-1), torch.zeros_like(nu_s), nu_s * (su_1 * inv_sub))
+    rv_sb_raw = torch.where(zero_v.squeeze(-1), torch.zeros_like(nv_s), nv_s * (sv_1 * inv_svb))
 
-    # Exact inner-ball half-aperture saturation (pi/2) with zero asin boundary grad blowup
-    sin_aper_raw = 2.0 * aperture / safe_clamp_min(sqrt_c * ru, tiny)
+    # Overflow-free log-based inner-ball half-aperture saturation (pi/2) with zero asin boundary grad blowup
+    log_sc_ru = math.log(sqrt_c) + torch.log(su_1) + torch.log(safe_clamp_min(nu_s, tiny))
+    sin_aper_raw = torch.where(
+        zero_u.squeeze(-1),
+        torch.full_like(nu_s, 2.0),
+        torch.exp(safe_clamp_max(math.log(2.0 * aperture) - log_sc_ru, 30.0)),
+    )
     clamped_aper = zero_u.squeeze(-1) | (sin_aper_raw >= (1.0 - eps))
     sin_aper_safe = torch.where(clamped_aper, torch.zeros_like(sin_aper_raw), sin_aper_raw)
     aper = torch.where(
@@ -413,50 +419,70 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
         torch.asin(safe_clamp(sin_aper_safe, -1.0 + eps, 1.0 - eps)),
     )
 
-    # 3-regime cancellation- and overflow-free delta and cosine with branch input masking
+    # 3-regime cancellation-, overflow-, underflow-, and eps_sq-bias-free delta and cosine
     thresh_r = 0.1 / sqrt_c
-    far_u = (~zero_u.squeeze(-1)) & ((sqrt_c * ru.detach()) > 0.1)
-    far_v = (~zero_v.squeeze(-1)) & ((sqrt_c * rv.detach()) > 0.1)
+    far_u = (~zero_u.squeeze(-1)) & (log_sc_ru.detach() > math.log(0.1))
+    log_sc_rv = math.log(sqrt_c) + torch.log(sv_1) + torch.log(safe_clamp_min(nv_s, tiny))
+    far_v = (~zero_v.squeeze(-1)) & (log_sc_rv.detach() > math.log(0.1))
     use_polar = far_u & far_v
     both_near = (~far_u) & (~far_v)
-    mixed = (~use_polar) & (~both_near)
 
-    # (A) Polar regime (both far): scaled a_s/b_s & log-scaled ang_scale -> overflow-free even at r=2e38, c=1e8
-    ru_sb = torch.where(far_u, ru / su_big, torch.full_like(su_big, thresh_r) * inv_sub)
-    rv_sb = torch.where(far_v, rv / sv_big, torch.full_like(sv_big, thresh_r) * inv_svb)
-    a_s = tl_s + ru_sb
-    b_s = tr_s + rv_sb
-    m_sv = torch.maximum(su_big, sv_big).detach()
-    au = (su_big / m_sv) * a_s
-    bv = (sv_big / m_sv) * b_s
-    s_rad = (au - bv) / (2.0 * torch.sqrt(au) * torch.sqrt(bv))
-    log_ang = math.log(0.5 * sqrt_c) + 0.5 * (
+    # (A) Polar regime (both far): exact log-space radial sinh & angular norm, zero overflow/underflow/eps_sq bias
+    ru_sb = torch.where(far_u, ru_sb_raw, torch.full_like(su_big, thresh_r) * inv_sub)
+    rv_sb = torch.where(far_v, rv_sb_raw, torch.full_like(sv_big, thresh_r) * inv_svb)
+    a_s = safe_clamp_min(tl_s + ru_sb, tiny)
+    b_s = safe_clamp_min(tr_s + rv_sb, tiny)
+    log_au = torch.log(su_big) + torch.log(a_s)
+    log_bv = torch.log(sv_big) + torch.log(b_s)
+    half_diff = 0.5 * (log_au - log_bv)
+    ang_unit = _safe_l2(p_hat, c_hat)
+    log_ang_pref = math.log(0.5 * sqrt_c) + 0.5 * (
         torch.log(su_big) + torch.log(safe_clamp_min(ru_sb, tiny))
         + torch.log(sv_big) + torch.log(safe_clamp_min(rv_sb, tiny))
     )
-    log_k = safe_clamp_min(log_ang - 10.0, 0.0).detach()
-    s_rad_k = s_rad * torch.exp(-log_k)
-    ang_scale_k = torch.exp(log_ang - log_k)
-    s_ang_vec_k = ang_scale_k.unsqueeze(-1) * (p_hat - c_hat)
-    scale_pk = safe_clamp_min(torch.maximum(s_rad_k.abs(), s_ang_vec_k.abs().amax(dim=-1)), 1.0).detach()
-    inv_sp = torch.exp(-log_k) / scale_pk
-    s_rad_s = s_rad_k / scale_pk
-    s_ang_s = s_ang_vec_k / scale_pk.unsqueeze(-1)
-    s_ang_sq_s = s_ang_s.square().sum(dim=-1)
-    half_delta_s = s_rad_s.square() + s_ang_sq_s
+    ang_nz = (ang_unit.detach() > tiny) | torch.isnan(ang_unit.detach())
+    safe_ang = torch.where(ang_nz, ang_unit, torch.ones_like(ang_unit))
+    log_ang_exact = torch.where(
+        ang_nz,
+        log_ang_pref + torch.log(safe_ang),
+        torch.full_like(log_ang_pref, -1e30),
+    )
+    log_k = safe_clamp_min(safe_maximum(half_diff.detach().abs(), log_ang_exact.detach()) - 10.0, 0.0).detach()
+    use_exp_rad = log_k > 0
+    s_rad_small = torch.sinh(torch.where(use_exp_rad, torch.zeros_like(half_diff), half_diff))
+    s_rad_exp = 0.5 * (
+        torch.exp(safe_clamp_max(half_diff - log_k, 30.0))
+        - torch.exp(safe_clamp_max(-half_diff - log_k, 30.0))
+    )
+    s_rad_k = torch.where(use_exp_rad, s_rad_exp, s_rad_small)
+    s_ang_k = torch.where(ang_nz, torch.exp(safe_clamp_max(log_ang_exact - log_k, 30.0)), torch.zeros_like(log_ang_pref))
+    scale_pk = safe_maximum(s_rad_k.abs(), s_ang_k).detach()
+    nz_p = (scale_pk > 0) | torch.isnan(scale_pk)
+    safe_spk = torch.where(nz_p, scale_pk, torch.ones_like(scale_pk))
+    s_rad_s = torch.where(nz_p, s_rad_k / safe_spk, torch.zeros_like(s_rad_k))
+    s_ang_s = torch.where(nz_p, s_ang_k / safe_spk, torch.zeros_like(s_ang_k))
+    s_ang_sq_s = s_ang_s.square()
+    half_delta_s = torch.where(nz_p, s_rad_s.square() + s_ang_sq_s, torch.ones_like(s_rad_s))
+    log_inv_sp = -log_k - torch.log(safe_spk)
+    # Factor out m_i = max(1, inv_sp) so rad_hyp & den stay O(1) without overflow or eps_sq bias
+    log_m_i = safe_clamp_min(log_inv_sp, 0.0).detach()
+    a_mi = torch.exp(-log_m_i)
+    b_mi = torch.exp(safe_clamp_max(log_inv_sp - log_m_i, 30.0))
     tx_over_ru = tl_s / safe_clamp_min(ru_sb, tiny)
-    rad_hyp = torch.sqrt(s_rad_s.square() + inv_sp.square() + (eps_sq if torch.is_grad_enabled() else 0.0))
-    cos_num_polar_s = -s_rad_s * rad_hyp - tx_over_ru * s_ang_sq_s
+    rad_hyp_m = _weighted_hypot([a_mi * s_rad_s, b_mi])
+    cos_num_polar_m = -s_rad_s * rad_hyp_m - (tx_over_ru * a_mi) * s_ang_sq_s
+    den_polar_m = torch.sqrt(half_delta_s) * torch.sqrt((a_mi * a_mi) * half_delta_s + b_mi.square())
+    ratio_polar = torch.where(nz_p, cos_num_polar_m / den_polar_m, torch.zeros_like(cos_num_polar_m))
     if torch.is_grad_enabled():
-        den_polar_s = torch.sqrt(half_delta_s * (half_delta_s + inv_sp.square()) + eps_sq)
-        cos_val_polar = safe_clamp(cos_num_polar_s / den_polar_s, -1.0 + eps, 1.0 - eps)
+        cos_val_polar = safe_clamp(ratio_polar, -1.0 + eps, 1.0 - eps)
     else:
-        den_polar_s = safe_clamp_min(torch.sqrt(half_delta_s * (half_delta_s + inv_sp.square())), eps_sq)
-        cos_val_polar = safe_clamp(cos_num_polar_s / den_polar_s, -1.0, 1.0)
+        cos_val_polar = safe_clamp(ratio_polar, -1.0, 1.0)
 
-    # (B) Near-origin & (C) Mixed regimes: exact unit-direction identity c*(tx*<p_hat, c> - ru*ty), zero squaring overflow!
+    # (B) Near-origin & (C) Mixed regimes: keep far operand normalized (p_sb, tl_s) so su_big*tl_s never overflows
     zero_p = torch.zeros_like(parent)
     zero_c = torch.zeros_like(child)
+    near_u = ~far_u
+    near_v = ~far_v
     p_cart = torch.where(both_near.unsqueeze(-1), parent, zero_p)
     c_cart = torch.where(both_near.unsqueeze(-1), child, zero_c)
     u_sq_cart = p_cart.square().sum(dim=-1)
@@ -466,37 +492,42 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
     dt_cart = (u_sq_cart - v_sq_cart) / (tx_cart + ty_cart)
     delta_cart = safe_clamp_min(0.5 * c * ((p_cart - c_cart).square().sum(dim=-1) - dt_cart.square()), 0.0)
 
-    # Mixed scaling by sm = max(su_big, sv_big): divides the far vector/time by sm so c*tx*ty never overflows
-    sm = safe_clamp_min(torch.maximum(su_big, sv_big), 1.0).detach()
-    u_big_m = su_big >= sv_big
-    p_dir = torch.where(mixed.unsqueeze(-1), torch.where(u_big_m.unsqueeze(-1), parent / sm.unsqueeze(-1), parent), zero_p)
-    c_dir = torch.where(mixed.unsqueeze(-1), torch.where(u_big_m.unsqueeze(-1), child, child / sm.unsqueeze(-1)), zero_c)
-    tx_dir = torch.where(mixed, torch.where(u_big_m, tx / sm, tx), torch.zeros_like(tx))
-    ty_dir = torch.where(mixed, torch.where(u_big_m, ty, ty / sm), torch.zeros_like(ty))
-    inv_sm = torch.where(mixed, 1.0 / sm, torch.ones_like(sm))
-    delta_dir_s = safe_clamp_min(c * (tx_dir * ty_dir - (p_dir * c_dir).sum(dim=-1)) - inv_sm, 0.0)
+    sm = torch.where(far_u, su_big, sv_big).detach()
+    inv_sm = torch.where(both_near, torch.ones_like(sm), 1.0 / sm)
+    pn = torch.where(near_u.unsqueeze(-1), parent, zero_p)
+    cn = torch.where(near_v.unsqueeze(-1), child, zero_c)
+    tln = torch.where(near_u, su_big * tl_s, torch.zeros_like(tl_s))
+    trn = torch.where(near_v, sv_big * tr_s, torch.zeros_like(tr_s))
+    pf_s = torch.where(far_u.unsqueeze(-1), p_sb, zero_p)
+    cf_s = torch.where(far_v.unsqueeze(-1), c_sb, zero_c)
+    tlf_s = torch.where(far_u, tl_s, torch.zeros_like(tl_s))
+    trf_s = torch.where(far_v, tr_s, torch.zeros_like(tr_s))
+    prod_t_m = tlf_s * trn + tln * trf_s
+    dot_m = (pf_s * cn).sum(dim=-1) + (pn * cf_s).sum(dim=-1)
+    delta_dir_s = safe_clamp_min(c * (prod_t_m - dot_m) - inv_sm, 0.0)
 
-    # Numerator scaled by same factor (1 for both_near, 1/sm for mixed)
+    # Exact unit-direction numerator c*(tx*<p_hat, c> - ru*ty) scaled by 1 (both_near) or 1/sm (mixed)
     p_hat_oth = torch.where((~use_polar).unsqueeze(-1), p_hat, zero_p)
-    c_oth_s = torch.where(both_near.unsqueeze(-1), c_cart, c_dir)
-    tx_oth_s = torch.where(both_near, tx_cart, tx_dir)
-    ty_oth_s = torch.where(both_near, ty_cart, ty_dir)
-    ru_oth_s = torch.where(both_near, torch.where(both_near, ru, torch.zeros_like(ru)), torch.where(u_big_m, ru / sm, ru))
+    ru_near = torch.where(near_u, ru_sb_raw * su_big, torch.zeros_like(ru_sb_raw))
+    c_oth_s = torch.where(both_near.unsqueeze(-1), c_cart, torch.where(far_u.unsqueeze(-1), cn, cf_s))
+    tx_oth_s = torch.where(both_near, tx_cart, torch.where(far_u, tlf_s, tln))
+    ty_oth_s = torch.where(both_near, ty_cart, torch.where(far_u, trn, trf_s))
+    ru_oth_s = torch.where(both_near, ru_near, torch.where(far_u, ru_sb_raw, ru_near))
     cos_num_other_s = c * (tx_oth_s * (p_hat_oth * c_oth_s).sum(dim=-1) - ru_oth_s * ty_oth_s)
     delta_other_s = torch.where(both_near, delta_cart, delta_dir_s)
-    inv_scale_o = torch.where(both_near, torch.ones_like(sm), inv_sm)
 
     big_thresh = 1e14 if comp_dtype == torch.float64 else 1e7
-    is_big = delta_other_s > (big_thresh * inv_scale_o)
-    d_small = torch.where(is_big, torch.zeros_like(delta_other_s), delta_other_s)
+    is_big = delta_other_s > (big_thresh * inv_sm)
+    u_small = torch.where(is_big, torch.zeros_like(delta_other_s), delta_other_s / inv_sm)
+    nz_u = (u_small.detach() > 0) | torch.isnan(u_small.detach())
+    safe_u = torch.where(nz_u, u_small, torch.ones_like(u_small))
+    den_small = inv_sm * torch.where(nz_u, torch.sqrt(safe_u * (safe_u + 2.0)), torch.ones_like(u_small))
+    den_other_s = torch.where(is_big, delta_other_s + inv_sm, den_small)
+    ratio_other = torch.where(is_big | nz_u, cos_num_other_s / den_other_s, torch.zeros_like(cos_num_other_s))
     if torch.is_grad_enabled():
-        den_small = torch.sqrt(d_small * (d_small + 2.0 * inv_scale_o) + eps_sq)
-        den_other_s = torch.where(is_big, delta_other_s + inv_scale_o, den_small)
-        cos_val_other = safe_clamp(cos_num_other_s / den_other_s, -1.0 + eps, 1.0 - eps)
+        cos_val_other = safe_clamp(ratio_other, -1.0 + eps, 1.0 - eps)
     else:
-        den_small = safe_clamp_min(torch.sqrt(d_small * (d_small + 2.0 * inv_scale_o)), eps_sq)
-        den_other_s = torch.where(is_big, delta_other_s + inv_scale_o, den_small)
-        cos_val_other = safe_clamp(cos_num_other_s / den_other_s, -1.0, 1.0)
+        cos_val_other = safe_clamp(ratio_other, -1.0, 1.0)
     cos_val = torch.where(use_polar, cos_val_polar, cos_val_other)
     ext = torch.acos(cos_val)
     out = safe_clamp_min(ext - aper, 0.0)
@@ -535,50 +566,60 @@ def _cone_inner_radius(aperture: float) -> float:
 
 def _project_cones_(weight: torch.Tensor, c: float, r_min: float, r_max: float = 0.985, root_idx: int | None = None):
     with torch.no_grad():
+        orig_dtype = weight.dtype
+        w_c = _safe_upcast_lowp(weight)
         s = math.sqrt(c)
-        min_n, max_n = r_min / s, r_max / s
-        tiny = float(torch.finfo(weight.dtype).tiny) * 16.0
-        scale_w = weight.abs().amax(dim=-1, keepdim=True)
+        eff_rmax = float(r_max)
+        if orig_dtype in (torch.float16, torch.bfloat16) and eff_rmax < 1.0:
+            eff_rmax = min(eff_rmax, 1.0 - 2.0 * float(torch.finfo(orig_dtype).eps))
+        min_n, max_n = r_min / s, eff_rmax / s
+        tiny = float(torch.finfo(w_c.dtype).tiny) * 16.0
+        scale_w = w_c.abs().amax(dim=-1, keepdim=True)
         is_zero = scale_w <= tiny
-        safe_sw = torch.where(is_zero, torch.ones_like(scale_w), scale_w)
-        norms = torch.where(is_zero, torch.zeros_like(scale_w), torch.linalg.vector_norm(weight / safe_sw, dim=-1, keepdim=True) * safe_sw)
         if is_zero.any():
-            fallback = torch.zeros_like(weight)
+            fallback = torch.zeros_like(w_c)
             fallback[:, 0] = min_n
-            weight.copy_(torch.where(is_zero, fallback, weight))
-            scale_w = weight.abs().amax(dim=-1, keepdim=True)
-            safe_sw = safe_clamp_min(scale_w, tiny)
-            norms = torch.linalg.vector_norm(weight / safe_sw, dim=-1, keepdim=True) * safe_sw
-        safe = safe_clamp_min(norms, tiny)
-        scale = torch.where(norms > max_n, max_n / safe, torch.where(norms < min_n, min_n / safe, torch.ones_like(norms)))
-        weight.mul_(scale)
+            w_c = torch.where(is_zero, fallback, w_c)
+            scale_w = w_c.abs().amax(dim=-1, keepdim=True)
+        safe_sw = safe_clamp_min(scale_w, tiny)
+        x_s = w_c / safe_sw
+        n_s = torch.linalg.vector_norm(x_s, dim=-1, keepdim=True)
+        too_big = (n_s * safe_sw > max_n) if max_n >= 1.0 else (n_s > max_n / safe_sw)
+        too_small = (n_s * safe_sw < min_n) if min_n >= 1.0 else (n_s < min_n / safe_sw)
+        out = torch.where(too_big, (max_n / n_s) * x_s, torch.where(too_small, (min_n / n_s) * x_s, w_c))
         if root_idx is not None:
-            v = weight[root_idx]
+            v = out[root_idx]
             sv = v.abs().amax()
             if float(sv.item()) <= tiny:
                 v.zero_()
                 v[0] = min_n
             else:
-                vn = torch.linalg.vector_norm(v / sv) * sv
-                v.mul_(min_n / safe_clamp_min(vn, tiny))
+                v_s = v / sv
+                vn_s = torch.linalg.vector_norm(v_s)
+                out[root_idx] = (min_n / safe_clamp_min(vn_s, tiny)) * v_s
+        weight.copy_(_cast_back_lowp(out, orig_dtype))
 
 
 def _project_lorentz_cones_(weight: torch.Tensor, r_lo: float, max_norm: float):
-    """Ensure every Lorentz cone point lies in [r_lo, max_norm], replacing zero vectors cleanly."""
+    """Ensure every Lorentz cone point lies in [r_lo, max_norm], replacing zero vectors cleanly without overflow."""
     with torch.no_grad():
-        tiny = float(torch.finfo(weight.dtype).tiny) * 16.0
-        scale_w = weight.abs().amax(dim=-1, keepdim=True)
+        orig_dtype = weight.dtype
+        w_c = _safe_upcast_lowp(weight)
+        tiny = float(torch.finfo(w_c.dtype).tiny) * 16.0
+        scale_w = w_c.abs().amax(dim=-1, keepdim=True)
         is_zero = scale_w <= tiny
         if is_zero.any():
-            fallback = torch.zeros_like(weight)
+            fallback = torch.zeros_like(w_c)
             fallback[:, 0] = r_lo
-            weight.copy_(torch.where(is_zero, fallback, weight))
-            scale_w = weight.abs().amax(dim=-1, keepdim=True)
+            w_c = torch.where(is_zero, fallback, w_c)
+            scale_w = w_c.abs().amax(dim=-1, keepdim=True)
         safe_sw = safe_clamp_min(scale_w, tiny)
-        norms = torch.linalg.vector_norm(weight / safe_sw, dim=-1, keepdim=True) * safe_sw
-        safe = safe_clamp_min(norms, tiny)
-        scale = torch.where(norms < r_lo, r_lo / safe, torch.where(norms > max_norm, max_norm / safe, torch.ones_like(norms)))
-        weight.mul_(scale)
+        x_s = w_c / safe_sw
+        n_s = torch.linalg.vector_norm(x_s, dim=-1, keepdim=True)
+        too_big = (n_s * safe_sw > max_norm) if max_norm >= 1.0 else (n_s > max_norm / safe_sw)
+        too_small = (n_s * safe_sw < r_lo) if r_lo >= 1.0 else (n_s < r_lo / safe_sw)
+        out = torch.where(too_big, (max_norm / n_s) * x_s, torch.where(too_small, (r_lo / n_s) * x_s, w_c))
+        weight.copy_(_cast_back_lowp(out, orig_dtype))
 
 
 def split_box_coordinates(embeddings: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -593,7 +634,7 @@ def split_box_coordinates(embeddings: torch.Tensor) -> tuple[torch.Tensor, torch
 
 def _stable_logaddexp(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Overflow-free logaddexp avoiding PyTorch 2.5 MPS naive exp(a) + exp(b) overflow."""
-    m = torch.maximum(a, b)
+    m = safe_maximum(a, b)
     return m + torch.log1p(torch.exp(-torch.abs(a - b)))
 
 
@@ -622,14 +663,14 @@ def box_intersection(
     hi_a = _safe_upcast_lowp(max_a).to(comp_dtype)
     lo_b = _safe_upcast_lowp(min_b).to(comp_dtype)
     hi_b = _safe_upcast_lowp(max_b).to(comp_dtype)
-    # Overflow-free Gumbel min/max: avoids dividing huge coordinates by tiny beta (preserves exact (0.5, 0.5) tie grad)
+    # Overflow-free Gumbel min/max with MPS NaN propagation (preserves exact (0.5, 0.5) tie grad)
     cap_diff = 80.0 * beta
-    m_lo = torch.maximum(lo_a, lo_b)
-    n_lo = torch.minimum(lo_a, lo_b)
+    m_lo = safe_maximum(lo_a, lo_b)
+    n_lo = safe_minimum(lo_a, lo_b)
     diff_lo = safe_clamp_max(m_lo - n_lo, cap_diff)
     min_int = m_lo + beta * torch.log1p(torch.exp(-diff_lo / beta))
-    m_hi = torch.maximum(hi_a, hi_b)
-    n_hi = torch.minimum(hi_a, hi_b)
+    m_hi = safe_maximum(hi_a, hi_b)
+    n_hi = safe_minimum(hi_a, hi_b)
     diff_hi = safe_clamp_max(m_hi - n_hi, cap_diff)
     max_int = n_hi - beta * torch.log1p(torch.exp(-diff_hi / beta))
     return _cast_back_lowp(min_int, orig_dtype), _cast_back_lowp(max_int, orig_dtype)
@@ -655,24 +696,44 @@ def box_log_probability(
     c_hi = _safe_upcast_lowp(child_max).to(comp_dtype)
     min_int, max_int = box_intersection(p_lo, p_hi, c_lo, c_hi, beta=beta)
 
-    # Per-dimension overflow-free log-volume difference (handles huge coords up to fmax without inf-inf=NaN)
+    # Per-dimension overflow-free log-volume difference (handles huge coords & extreme beta/temp without 0*inf=NaN)
     sc = safe_clamp_min(
-        torch.maximum(torch.maximum(min_int.abs(), max_int.abs()), torch.maximum(c_lo.abs(), c_hi.abs())),
+        safe_maximum(safe_maximum(min_int.abs(), max_int.abs()), safe_maximum(c_lo.abs(), c_hi.abs())),
         1.0,
     ).detach()
     big_sc = 1e140 if comp_dtype == torch.float64 else 1e15
+    cap_u = 1e290 if comp_dtype == torch.float64 else 1e30
+    log_cap_u = math.log(cap_u)
+    log_temp = math.log(temp)
+    log_gamma_shift = math.log(2.0 * EULER_GAMMA) + math.log(beta) - log_temp
+    gamma_shift = cap_u if log_gamma_shift >= log_cap_u else math.exp(log_gamma_shift)
+
     span_int_s = (max_int / sc) - (min_int / sc)
     span_c_s = (c_hi / sc) - (c_lo / sc)
-    is_huge_pos = ((sc > big_sc) | ((sc / temp) > big_sc)) & (span_int_s > 1e-6) & (span_c_s > 1e-6)
-
-    cap_u = 1e290 if comp_dtype == torch.float64 else 1e30
+    log_sc_over_temp = torch.log(sc) - log_temp
+    is_huge_pos = ((sc > big_sc) | (log_sc_over_temp > math.log(big_sc))) & (span_int_s > 1e-6) & (span_c_s > 1e-6)
 
     def _dim_log_sp(lo: torch.Tensor, hi: torch.Tensor, mask_skip: torch.Tensor) -> torch.Tensor:
         lo_m = torch.where(mask_skip, torch.zeros_like(lo), lo)
         hi_m = torch.where(mask_skip, torch.ones_like(hi), hi)
         sc_m = torch.where(mask_skip, torch.ones_like(sc), sc)
-        # Compute u = (hi - lo - 2*gamma*beta)/temp without hi-lo overflow
-        u_raw = ((hi_m / sc_m - lo_m / sc_m) * (sc_m / temp)) - (2.0 * EULER_GAMMA * beta / temp)
+        span_s = (hi_m / sc_m) - (lo_m / sc_m)
+        log_st = torch.log(sc_m) - log_temp
+        can_mul = log_st <= log_cap_u
+        safe_st = torch.exp(torch.where(can_mul, log_st, torch.zeros_like(log_st)))
+        span_abs = span_s.abs()
+        span_nz = (span_abs.detach() > 0) | torch.isnan(span_abs.detach())
+        log_mag = torch.log(torch.where(span_nz, span_abs, torch.ones_like(span_abs))) + log_st
+        over_cap = span_nz & (log_mag > log_cap_u)
+        term_direct = torch.where(can_mul, span_s * safe_st, torch.zeros_like(span_s))
+        term_sat = span_s * 0.0 + torch.sign(span_s.detach()) * cap_u
+        term_mid = torch.where(
+            span_nz & (~over_cap),
+            torch.sign(span_s.detach()) * torch.exp(safe_clamp_max(torch.where(span_nz & (~over_cap), log_mag, torch.zeros_like(log_mag)), log_cap_u)),
+            torch.zeros_like(span_s),
+        )
+        term1 = torch.where(can_mul, term_direct, torch.where(over_cap, term_sat, term_mid))
+        u_raw = term1 - gamma_shift
         u = safe_clamp(u_raw, -cap_u, cap_u)
         # Switch at -10 (where softplus(-10)=4.54e-5 on CPU & MPS); asymptotic u - 0.5*exp(u) + (5/24)*exp(2u) is C^1 to <2e-14
         u_hi = safe_clamp_min(u, -10.0)
@@ -926,13 +987,13 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
                 emb.weight.copy_(init_pts.to(device))
             else:
                 if geom in ("hyperbolic", "lorentz"):
-                    sc_i = min(1e-3, 0.005 / math.sqrt(curvature * max(1, dim)))
+                    sc_i = min(1e15, 0.005 / math.sqrt(curvature * max(1, dim)))
                     emb.weight.uniform_(-sc_i, sc_i)
                 elif geom == "product" and prod_spec is not None:
                     slices, bgeoms, bcurvs, _ = prod_spec
                     for (s, e), bg, bc in zip(slices, bgeoms, bcurvs):
                         bg_n = normalize_geometry(bg)
-                        sc_b = min(1e-3, 0.005 / math.sqrt(bc * max(1, e - s))) if bg_n in ("hyperbolic", "lorentz") else 1e-3
+                        sc_b = min(1e15, 0.005 / math.sqrt(bc * max(1, e - s))) if bg_n in ("hyperbolic", "lorentz") else 1e-3
                         emb.weight[:, s:e].uniform_(-sc_b, sc_b)
                 else:
                     emb.weight.uniform_(-1e-3, 1e-3)
@@ -965,13 +1026,23 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
     co_p_t = torch.from_numpy(rel_bundle["co_attr_pairs"].astype(np.int64)).to(device) if (rel_bundle and len(rel_bundle["co_attr_pairs"])) else None
     dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
 
-    opt = torch.optim.Adam([emb.weight, dist_scale], lr=lr)
+    opt = ManifoldAdam(
+        emb.weight,
+        [dist_scale],
+        lr=lr,
+        geometry=geom,
+        curvature=curvature,
+        prod_spec=prod_spec,
+        riemannian_grad=cfg.riemannian_grad,
+        max_poincare_scaled=0.985,
+        max_lorentz_scaled=40.0,
+        root_idx=anchor,
+        clip_grad_norm=2.0,
+    )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.08)
 
-    d_scale_c = math.sqrt(float(curvature)) if geom in ("hyperbolic", "lorentz") else 1.0
-
     def _dist(a, b):
-        return _geom_distance(a, b, geom, curvature, distance_scale, prod_spec=prod_spec) * d_scale_c
+        return _geom_distance(a, b, geom, curvature, distance_scale, prod_spec=prod_spec, unit_scale=True)
 
     losses = []
     with scoped_torch_seed(seed, device):
@@ -1033,14 +1104,16 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
                     if geom == "product" and prod_spec is not None:
                         s0, e0 = prod_spec[0][0]
                         bg0, bc0 = prod_spec[1][0], prod_spec[2][0]
-                        ru = _safe_norm(es[fb, s0:e0])
-                        rv = _safe_norm(ed[fb, s0:e0])
-                        r_step = (0.05 / math.sqrt(float(bc0))) if bg0 == "hyperbolic" else 0.1
+                        rad_scale = math.sqrt(float(bc0)) if bg0 in ("hyperbolic", "lorentz") else 1.0
+                        ru = rad_scale * _safe_norm(es[fb, s0:e0])
+                        rv = rad_scale * _safe_norm(ed[fb, s0:e0])
+                        r_step = 0.05 if bg0 == "hyperbolic" else 0.1
                     else:
-                        ru = _safe_norm(es[fb])
-                        rv = _safe_norm(ed[fb])
-                        r_step = (0.05 / math.sqrt(float(curvature))) if geom == "hyperbolic" else 0.1
-                    loss = loss + cfg.radial_order_weight * F.relu(ru - rv + r_step * hb[fb]).mean()
+                        rad_scale = math.sqrt(float(curvature)) if geom in ("hyperbolic", "lorentz") else 1.0
+                        ru = rad_scale * _safe_norm(es[fb])
+                        rv = rad_scale * _safe_norm(ed[fb])
+                        r_step = 0.05 if geom == "hyperbolic" else 0.1
+                    loss = loss + cfg.radial_order_weight * safe_clamp_min(ru - rv + r_step * hb[fb], 0.0).mean()
                 if cfg.stress_weight > 0 and lm_rows_t is not None and lm_hops_t is not None:
                     bn = min(1024, len(sb))
                     ns = s_t[:bn]
@@ -1059,20 +1132,13 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
                     eu_l = emb(ru_r)[:, s_last:e_last]
                     ev_l = emb(rv_r)[:, s_last:e_last]
                     en_l = emb(rn_r)[:, :, s_last:e_last]
-                    dp_r = _geom_distance(eu_l, ev_l, bg_last, bc_last)
-                    dn_r = _geom_distance(eu_l.unsqueeze(1).expand_as(en_l), en_l, bg_last, bc_last)
+                    dp_r = _geom_distance(eu_l, ev_l, bg_last, bc_last, unit_scale=True)
+                    dn_r = _geom_distance(eu_l.unsqueeze(1).expand_as(en_l), en_l, bg_last, bc_last, unit_scale=True)
                     loss = loss + 0.6 * safe_infonce_loss(torch.cat([-dp_r.unsqueeze(1), -dn_r], dim=1), 0.28, bad_neg=bad_rr)
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(emb.parameters(), 2.0)
-                w_prev = emb.weight.detach().clone() if geom in ("hyperbolic", "lorentz", "product") else None
                 opt.step()
-                if w_prev is not None:
-                    _step_geom_adam_(emb.weight, w_prev, geom, curvature, cfg.riemannian_grad, anchor, prod_spec=prod_spec, max_lorentz_scaled=40.0)
-                elif anchor is not None:
-                    with torch.no_grad():
-                        emb.weight[anchor].zero_()
                 total_loss += loss.detach() * len(sb)
             sched.step()
             avg_loss = float(total_loss.item()) / len(src_all)
@@ -1172,18 +1238,39 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
         lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device) if basis is not None else None
         lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32)) if basis is not None else None
 
-        opt = torch.optim.Adam(params, lr=args.learning_rate)
+        opt = ManifoldAdam(
+            emb,
+            [p for p in params if p is not emb],
+            lr=args.learning_rate,
+            geometry=geom,
+            curvature=c,
+            prod_spec=prod_spec,
+            riemannian_grad=cfg.riemannian_grad,
+            max_poincare_scaled=0.985,
+            max_lorentz_scaled=30.0,
+            root_idx=None,
+            clip_grad_norm=2.0,
+        )
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.learning_rate * 0.08)
         cap = 1_200_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
         n_neg = min(max(4, args.negative_samples), max(4, n - 1))
 
         dist_mult = float(args.euclidean_distance_scale) if geom == "euclidean" else 1.0
         d_scale_c = math.sqrt(c) if geom in ("hyperbolic", "lorentz") else 1.0
+        if geom == "product" and prod_spec is not None:
+            feat_scale_vec = torch.ones((1, coord_dim), dtype=torch.float32, device=device)
+            for (s_b, e_b), bg_b, bc_b in zip(prod_spec[0], prod_spec[1], prod_spec[2]):
+                if bg_b in ("hyperbolic", "lorentz"):
+                    feat_scale_vec[0, s_b:e_b] = math.sqrt(float(bc_b))
+        else:
+            feat_scale_vec = None
 
         def _dist(u_v, v_v):
-            return _geom_distance(u_v, v_v, geom, c or 0.05, dist_mult, prod_spec=prod_spec)
+            return _geom_distance(u_v, v_v, geom, c or 0.05, dist_mult, prod_spec=prod_spec, unit_scale=True)
 
         def _unit_feat(x_v):
+            if feat_scale_vec is not None:
+                return x_v * feat_scale_vec
             return x_v * d_scale_c if d_scale_c != 1.0 else x_v
 
         losses = []
@@ -1216,8 +1303,8 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                     loss = loss + cfg.ancestor_weight * safe_infonce_loss(torch.cat([lp, ln], dim=1), 1.0, bad_neg=bad_neg)
 
                 if cfg.local_weight > 0:
-                    dp = _dist(ed, ea) * d_scale_c
-                    dn = _dist(ed.unsqueeze(1).expand_as(en), en) * d_scale_c
+                    dp = _dist(ed, ea)
+                    dn = _dist(ed.unsqueeze(1).expand_as(en), en)
                     wh = 1.0 / safe_clamp_min(h, 1.0)
                     loss_mh = (
                         safe_infonce_loss(torch.cat([-dp.unsqueeze(1), -dn], dim=1), float(cfg.temperature), bad_neg=bad_neg, reduction="none") * wh
@@ -1227,8 +1314,8 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                     u1, v1 = e1_u[ei], e1_v[ei]
                     n1 = torch.randint(0, n, (bs1, n_neg), device=device)
                     bad_n1 = (n1 == u1.unsqueeze(1)) | (n1 == v1.unsqueeze(1))
-                    d1p = _dist(emb[v1], emb[u1]) * d_scale_c
-                    d1n = _dist(emb[v1].unsqueeze(1).expand_as(emb[n1]), emb[n1]) * d_scale_c
+                    d1p = _dist(emb[v1], emb[u1])
+                    d1n = _dist(emb[v1].unsqueeze(1).expand_as(emb[n1]), emb[n1])
                     loss_1h = safe_infonce_loss(torch.cat([-d1p.unsqueeze(1), -d1n], dim=1), float(cfg.temperature), bad_neg=bad_n1)
                     loss = loss + cfg.local_weight * (0.55 * loss_mh + 0.45 * loss_1h)
 
@@ -1237,7 +1324,7 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                     ns = des[:bn]
                     lcol = torch.randint(0, len(lm_rows_t), (bn,), device=device)
                     true_d = lm_hops_t[ns.cpu(), lcol.cpu()].to(device)
-                    pred_d = _dist(emb[ns], emb[lm_rows_t[lcol]]) * d_scale_c
+                    pred_d = _dist(emb[ns], emb[lm_rows_t[lcol]])
                     loss = loss + cfg.stress_weight * (((pred_d - F.softplus(dist_scale) * true_d) / safe_clamp_min(true_d, 1.0)) ** 2).mean()
 
                 if cfg.depth_weight > 0:
@@ -1282,12 +1369,12 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                     sib_neg = _sample_hard_sibling_tensor(a, n, sib_table_t, sib_len_t, 0.5)
                     valid_sn = ((sib_neg != des) & (sib_neg != a)).float()
                     ra, rd, rn = F.softplus(raw_r[a]) + 1e-4, F.softplus(raw_r[des]) + 1e-4, F.softplus(raw_r[sib_neg]) + 1e-4
-                    d_ad = _dist(ea, ed) * d_scale_c
-                    d_an = _dist(ea, emb[sib_neg]) * d_scale_c
-                    neg_term = (F.relu((ra - (d_an + rn)) + cfg.disk_margin) * valid_sn).sum() / safe_clamp_min(valid_sn.sum(), 1.0)
+                    d_ad = _dist(ea, ed)
+                    d_an = _dist(ea, emb[sib_neg])
+                    neg_term = (safe_clamp_min((ra - (d_an + rn)) + cfg.disk_margin, 0.0) * valid_sn).sum() / safe_clamp_min(valid_sn.sum(), 1.0)
                     loss_disk = (
-                        F.relu(0.1 - (ra - (d_ad + rd))).mean()
-                        + 0.5 * F.relu((rd - (d_ad + ra)) + cfg.disk_margin).mean()
+                        safe_clamp_min(0.1 - (ra - (d_ad + rd)), 0.0).mean()
+                        + 0.5 * safe_clamp_min((rd - (d_ad + ra)) + cfg.disk_margin, 0.0).mean()
                         + 0.5 * neg_term
                     )
                     loss = loss + cfg.disk_weight * loss_disk
@@ -1312,8 +1399,8 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
                             ru, rv = p_arr[ri, 0], p_arr[ri, 1]
                             rn_p = torch.randint(0, n, (bs_p, min(10, n)), device=device)
                             bad_rp = (rn_p == rv.unsqueeze(1)) | (rn_p == ru.unsqueeze(1))
-                            dpr = _dist(emb[ru], emb[rv]) * d_scale_c
-                            dnr = _dist(emb[ru].unsqueeze(1).expand_as(emb[rn_p]), emb[rn_p]) * d_scale_c
+                            dpr = _dist(emb[ru], emb[rv])
+                            dnr = _dist(emb[ru].unsqueeze(1).expand_as(emb[rn_p]), emb[rn_p])
                             loss = loss + pool_w * safe_infonce_loss(torch.cat([-dpr.unsqueeze(1), -dnr], dim=1), 0.35, bad_neg=bad_rp)
 
                 if lex_p_t is not None and lex_ctx is not None and cfg.lexical_weight > 0:
@@ -1328,11 +1415,7 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(params, 2.0)
-                emb_prev = emb.detach().clone() if geom in ("hyperbolic", "lorentz", "product") else None
                 opt.step()
-                if emb_prev is not None:
-                    _step_geom_adam_(emb, emb_prev, geom, c, cfg.riemannian_grad, None, prod_spec=prod_spec, max_lorentz_scaled=30.0)
                 total_loss += loss.detach() * len(des)
             sched.step()
             avg_loss = float(total_loss.item()) / len(a_t)
@@ -1438,7 +1521,18 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
     tc_cap = 500_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
 
     dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
-    opt = torch.optim.Adam([emb.weight, dist_scale], lr=args.learning_rate)
+    opt = ManifoldAdam(
+        emb.weight,
+        [dist_scale],
+        lr=args.learning_rate,
+        geometry=geom,
+        curvature=c,
+        riemannian_grad=cfg.riemannian_grad,
+        max_poincare_scaled=0.985,
+        max_lorentz_scaled=None,
+        root_idx=None,
+        clip_grad_norm=2.0,
+    )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.learning_rate * 0.1)
     r_min_p = _cone_inner_radius(K)
     r_lo_l = (2.1 * K) / math.sqrt(c)
@@ -1467,7 +1561,7 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
                 else:
                     e_pos = cone_energy(ep, ec, curvature=c, aperture=K)
                     e_rev = cone_energy(ec, ep, curvature=c, aperture=K)
-                loss = e_pos.mean() + 0.5 * F.relu(margin - e_rev).mean()
+                loss = e_pos.mean() + 0.5 * safe_clamp_min(margin - e_rev, 0.0).mean()
 
                 neg_cone = _sample_hard_sibling_tensor(p_t, n, sib_table_t, sib_len_t, cfg.hard_negative_fraction)
                 valid_mask_cn = (neg_cone != c_t) & (neg_cone != p_t)
@@ -1475,7 +1569,7 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
                 en_c = emb(safe_neg)
                 e_neg = lorentz_cone_energy(ep, en_c, curvature=c, aperture=K) if geom == "lorentz" else cone_energy(ep, en_c, curvature=c, aperture=K)
                 valid_cn = valid_mask_cn.float()
-                loss = loss + 0.5 * (F.relu(margin - e_neg) * valid_cn).sum() / safe_clamp_min(valid_cn.sum(), 1.0)
+                loss = loss + 0.5 * (safe_clamp_min(margin - e_neg, 0.0) * valid_cn).sum() / safe_clamp_min(valid_cn.sum(), 1.0)
 
                 if dist_w > 0.0:
                     valid_mask = has_neg[p_np]
@@ -1500,16 +1594,11 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(emb.parameters(), 2.0)
-                w_prev = emb.weight.detach().clone()
                 opt.step()
                 if geom == "hyperbolic":
-                    if cfg.riemannian_grad:
-                        poincare_adam_post_step_(emb.weight, w_prev, c, max_scaled=0.985)
                     _project_cones_(emb.weight, c, r_min_p, 0.985, root)
                 else:
                     max_cone_l = max(40.0 / math.sqrt(c), 4.0 * r_lo_l)
-                    lorentz_adam_post_step_(emb.weight, w_prev, c)
                     _project_lorentz_cones_(emb.weight, r_lo_l, max_cone_l)
                 total_loss += loss.detach() * len(p_np)
             sched.step()
@@ -1550,9 +1639,9 @@ def _run_disks(dag, dataset, args, cfg, root, device):
             z0 = _lhydra_init_coords(dataset, basis, d - 1, geom, c, root, args.seed)
         else:
             if geom == "hyperbolic":
-                scale0 = min(0.02, 0.02 / math.sqrt(c * max(1, d - 1)))
+                scale0 = min(1e15, 0.02 / math.sqrt(c * max(1, d - 1)))
             elif geom == "lorentz":
-                scale0 = min(0.1, 0.1 / math.sqrt(c * max(1, d - 1)))
+                scale0 = min(1e15, 0.1 / math.sqrt(c * max(1, d - 1)))
             else:
                 scale0 = 0.1
             z0 = torch.randn(n, d - 1) * scale0
@@ -1564,7 +1653,18 @@ def _run_disks(dag, dataset, args, cfg, root, device):
 
         lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device) if basis is not None else None
         lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32)) if basis is not None else None
-        opt = torch.optim.Adam([centers, raw_r, dist_scale], lr=args.learning_rate)
+        opt = ManifoldAdam(
+            centers,
+            [raw_r, dist_scale],
+            lr=args.learning_rate,
+            geometry=geom,
+            curvature=c if geom in ("hyperbolic", "lorentz") else None,
+            riemannian_grad=cfg.riemannian_grad,
+            max_poincare_scaled=0.985,
+            max_lorentz_scaled=40.0,
+            root_idx=None,
+            clip_grad_norm=2.0,
+        )
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=args.learning_rate * 0.1)
         cap = 950_000 if cfg.samples_per_epoch is None else cfg.samples_per_epoch
         n_neg = min(max(4, args.negative_samples), max(4, n - 1))
@@ -1596,11 +1696,11 @@ def _run_disks(dag, dataset, args, cfg, root, device):
                 d_pc = _geom_distance(zp, zc, geom, c, dist_mult) * d_scale_c
                 d_pn0 = _geom_distance(zp, zn0, geom, c, dist_mult) * d_scale_c
                 valid_dn = ((disk_neg != ch) & (disk_neg != p)).float()
-                neg_disk_term = (F.relu((rp - (d_pn0 + rn0)) + cfg.margin) * valid_dn).sum() / safe_clamp_min(valid_dn.sum(), 1.0)
+                neg_disk_term = (safe_clamp_min((rp - (d_pn0 + rn0)) + cfg.margin, 0.0) * valid_dn).sum() / safe_clamp_min(valid_dn.sum(), 1.0)
 
                 loss = (
-                    F.relu(0.1 - (rp - (d_pc + rc))).mean()
-                    + 0.5 * F.relu((rc - (d_pc + rp)) + cfg.margin).mean()
+                    safe_clamp_min(0.1 - (rp - (d_pc + rc)), 0.0).mean()
+                    + 0.5 * safe_clamp_min((rc - (d_pc + rp)) + cfg.margin, 0.0).mean()
                     + 0.5 * neg_disk_term
                 )
                 if cfg.distance_weight > 0:
@@ -1621,11 +1721,7 @@ def _run_disks(dag, dataset, args, cfg, root, device):
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_([centers, raw_r], 2.0)
-                c_prev = centers.detach().clone() if geom in ("hyperbolic", "lorentz") else None
                 opt.step()
-                if c_prev is not None:
-                    _step_geom_adam_(centers, c_prev, geom, c, cfg.riemannian_grad, None, max_lorentz_scaled=40.0)
                 total_loss += loss.detach() * len(p)
             sched.step()
             avg_loss = float(total_loss.item()) / len(p_t)
@@ -1762,7 +1858,7 @@ def _run_gumbel_boxes(dag, dataset, args, cfg, root, device, rel_bundle=None):
                     lp_el_p = box_log_probability(attr_centers[t_a] - d_a, attr_centers[t_a] + d_a, mu_cf - d_cf, mu_cf + d_cf, beta, temp)
                     lp_el_n = box_log_probability(attr_centers[t_na] - d_na, attr_centers[t_na] + d_na, mu_cf - d_cf, mu_cf + d_cf, beta, temp)
                     valid_na = (t_na != t_a).float()
-                    neg_el_term = (F.relu(lp_el_n + 2.5) * valid_na).sum() / safe_clamp_min(valid_na.sum(), 1.0)
+                    neg_el_term = (safe_clamp_min(lp_el_n + 2.5, 0.0) * valid_na).sum() / safe_clamp_min(valid_na.sum(), 1.0)
                     loss = loss + cfg.relation_weight * ((-lp_el_p).mean() + 0.5 * neg_el_term)
 
                 if co_p_t is not None and cfg.relation_pair_weight > 0:

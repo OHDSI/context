@@ -69,10 +69,30 @@ def load_model(path, device="cpu"):
     return model.to(device=device).eval()
 
 
+def _strict_json_equal(a, b) -> bool:
+    """Recursive JSON equality that never treats bool as equal to int/float."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    return type(a) is type(b) and a == b
+
+
 def concept_labels(concept_ids, concept_map):
+    if isinstance(concept_ids, torch.Tensor):
+        ids_list = concept_ids.detach().cpu().tolist()
+    else:
+        ids_list = [
+            x.item() if (isinstance(x, (torch.Tensor, np.ndarray)) and x.ndim == 0) else x
+            for x in concept_ids
+        ]
     if concept_map is None:
-        return list(concept_ids)
-    wanted = [str(i) for i in concept_ids]
+        return list(ids_list)
+    wanted = [str(i) for i in ids_list]
     try:
         table = pl.scan_csv(concept_map, separator="\t", quote_char=None, infer_schema_length=0)
         cols = set(table.collect_schema().names())
@@ -190,10 +210,12 @@ def load_embedding(path, *, geometry=None, curvature=None):
     path = Path(path)
     sidecar = path.with_suffix(".json")
     expected = None
-    if sidecar.exists():
+    if sidecar.exists() or sidecar.is_symlink():
+        if not sidecar.is_file():
+            raise ValueError(f"Invalid embedding metadata sidecar (not a regular file): {sidecar}")
         try:
-            expected = json.loads(sidecar.read_text())
-        except json.JSONDecodeError as error:
+            expected = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ValueError(f"Invalid embedding metadata sidecar: {error}") from error
         if not isinstance(expected, dict) or "payload_sha256" not in expected:
             raise ValueError("Invalid embedding metadata sidecar")
@@ -228,7 +250,8 @@ def load_embedding(path, *, geometry=None, curvature=None):
                 "nodes": len(ids), "dimensions": points.shape[1], "provenance": "caller-supplied geometry"}
         result["metadata"] = info
     elif info is None:
-        if expected is not None or result.get("format_version") != 1:
+        fmt_ver = result.get("format_version")
+        if expected is not None or type(fmt_ver) is not int or fmt_ver != 1:
             raise ValueError("Unknown embedding format")
         for req_k in ("geometry", "curvature", "embedding_dim", "epoch"):
             if req_k not in result:
@@ -250,7 +273,7 @@ def load_embedding(path, *, geometry=None, curvature=None):
         if result.get("has_radius_column"):
             info["representation_format"] = "disk_center_plus_radius"
         result["metadata"] = info
-    elif not isinstance(info, dict) or info != expected:
+    elif not isinstance(info, dict) or not _strict_json_equal(info, expected):
         raise ValueError("Missing or mismatched embedding metadata sidecar")
     for req_k in ("geometry", "effective_curvature_magnitude", "nodes", "dimensions"):
         if req_k not in info:
@@ -341,6 +364,7 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
     }
     if has_radius:
         manifest["representation_format"] = "disk_center_plus_radius"
+        info["has_radius_column"] = True
     if model.geometry == "product":
         manifest["block_slices"] = info["block_slices"]
         manifest["block_geoms"] = info["block_geoms"]

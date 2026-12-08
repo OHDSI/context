@@ -12,8 +12,8 @@ from scipy.sparse.csgraph import connected_components, dijkstra
 
 from context.loss import safe_infonce_loss
 from context.methods import normalize_geometry, resolve_method_config, resolve_product_geometry
-from context.model import _is_bool, create_embedding, lorentz_distance, poincare_project, safe_clamp_max, safe_clamp_min, scoped_torch_seed
-from context.optim import lorentz_adam_post_step_, poincare_adam_post_step_
+from context.model import _is_bool, _safe_l2, _weighted_hypot, create_embedding, lorentz_distance, poincare_project, safe_clamp_max, safe_clamp_min, scoped_torch_seed
+from context.optim import ManifoldAdam
 
 
 @dataclass
@@ -176,13 +176,30 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
 
     emb = nn.Parameter(w_init.to(device))
     dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
-    opt = torch.optim.Adam([emb, dist_scale], lr=cfg.refine_lr)
+    prod_spec = (
+        (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
+        if geom == "product"
+        else None
+    )
+    anchor = model.root_concept_index
+    opt = ManifoldAdam(
+        emb,
+        [dist_scale],
+        lr=cfg.refine_lr,
+        geometry=geom,
+        curvature=c if geom in ("hyperbolic", "lorentz") else None,
+        prod_spec=prod_spec,
+        riemannian_grad=True,
+        max_poincare_scaled=0.985,
+        max_lorentz_scaled=40.0,
+        root_idx=anchor,
+        clip_grad_norm=2.0,
+    )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.refine_epochs), eta_min=cfg.refine_lr * 0.1)
     if _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1:
         raise ValueError("batch_size must be a positive integer for landmark Hydra+ refinement")
     n_neg = min(max(4, args.negative_samples), max(4, n - 1))
     bs = min(args.batch_size, len(src_np))
-    anchor = model.root_concept_index
 
     d_scale_c = math.sqrt(c) if geom in ("hyperbolic", "lorentz") else 1.0
 
@@ -192,31 +209,28 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
         if geom == "hyperbolic":
             sqrt_c = math.sqrt(c)
             uu, vv = sqrt_c * u_v, sqrt_c * v_v
-            chord = torch.sqrt(torch.sum((uu - vv) ** 2, dim=-1) + 1e-12)
+            chord = _safe_l2(uu, vv)
             du = safe_clamp_min(1.0 - torch.sum(uu * uu, dim=-1), 1e-6)
             dv = safe_clamp_min(1.0 - torch.sum(vv * vv, dim=-1), 1e-6)
             return 2.0 * torch.asinh(chord / torch.sqrt(du * dv))
         if geom == "product":
-            sq = torch.zeros(u_v.shape[:-1], dtype=u_v.dtype, device=u_v.device)
+            terms = []
             for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
                 ub, vb = u_v[..., s:e], v_v[..., s:e]
                 if bg == "lorentz":
-                    dk = lorentz_distance(ub, vb, bc)
+                    dk = lorentz_distance(ub, vb, bc) * math.sqrt(float(bc))
                 elif bg == "hyperbolic":
-                    sc = math.sqrt(bc)
+                    sc = math.sqrt(float(bc))
                     uu, vv = sc * ub, sc * vb
-                    ch = torch.sqrt(torch.sum((uu - vv) ** 2, dim=-1) + 1e-12)
+                    ch = _safe_l2(uu, vv)
                     du_b = safe_clamp_min(1.0 - torch.sum(uu * uu, dim=-1), 1e-6)
                     dv_b = safe_clamp_min(1.0 - torch.sum(vv * vv, dim=-1), 1e-6)
-                    dk = (2.0 / sc) * torch.asinh(ch / torch.sqrt(du_b * dv_b))
+                    dk = 2.0 * torch.asinh(ch / torch.sqrt(du_b * dv_b))
                 else:
-                    dk = torch.sqrt(torch.sum((ub - vb) ** 2, dim=-1) + 1e-12)
-                sq = sq + float(bw) * (dk * dk)
-            if torch.is_grad_enabled():
-                eps = 1e-24 if sq.dtype == torch.float64 else 1e-14
-                return torch.sqrt(safe_clamp_min(sq, 0.0) + eps)
-            return torch.sqrt(safe_clamp_min(sq, 0.0))
-        d_e = torch.sqrt(torch.sum((u_v - v_v) ** 2, dim=-1) + 1e-12)
+                    dk = _safe_l2(ub, vb)
+                terms.append(math.sqrt(float(bw)) * dk)
+            return _weighted_hypot(terms)
+        d_e = _safe_l2(u_v, v_v)
         sc = float(getattr(model, "distance_scale", 1.0))
         return d_e if sc == 1.0 else d_e * sc
 
@@ -253,24 +267,7 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
                     raise FloatingPointError("Non-finite landmark Hydra+ refinement loss")
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_([emb], 2.0)
-                emb_prev = emb.detach().clone() if geom in ("hyperbolic", "lorentz", "product") else None
                 opt.step()
-                with torch.no_grad():
-                    if geom == "hyperbolic":
-                        poincare_adam_post_step_(emb, emb_prev, c, max_scaled=0.985, root_idx=anchor)
-                    elif geom == "lorentz":
-                        lorentz_adam_post_step_(emb, emb_prev, c, max_scaled_norm=40.0, root_idx=anchor)
-                    elif geom == "product":
-                        for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
-                            if bg == "hyperbolic":
-                                poincare_adam_post_step_(emb[:, s:e], emb_prev[:, s:e], bc, max_scaled=0.985)
-                            elif bg == "lorentz":
-                                lorentz_adam_post_step_(emb[:, s:e], emb_prev[:, s:e], bc, max_scaled_norm=40.0)
-                        if anchor is not None:
-                            emb.data[anchor].zero_()
-                    elif anchor is not None:
-                        emb.data[anchor].zero_()
             sched.step()
 
     with torch.no_grad():
