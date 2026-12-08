@@ -96,7 +96,9 @@ def safe_infonce_loss(
     bad_neg: torch.Tensor | None = None,
     reduction: str = "mean",
 ) -> torch.Tensor:
-    """Overflow-safe InfoNCE cross-entropy (positive at column 0) with exact -inf negative masking."""
+    """Overflow-safe InfoNCE cross-entropy (positive at column 0) with exact -inf/+inf semantics."""
+    if reduction not in ("mean", "sum", "none"):
+        raise ValueError(f"Unsupported reduction {reduction!r}")
     t = _check_temperature(temperature)
     comp = _safe_upcast_lowp(scores)
     half_cap = 1e299 if comp.dtype == torch.float64 else 1e29
@@ -104,12 +106,27 @@ def safe_infonce_loss(
     if bad_neg is not None:
         neg_scores = comp[:, 1:].masked_fill(bad_neg, -torch.inf)
         comp = torch.cat([comp[:, :1], neg_scores], dim=1)
-        is_neg_inf = comp == -torch.inf
-        valid_max = comp.max(dim=-1, keepdim=True).values.detach()
-        shifted = comp - valid_max
-        scaled = _scale_shifted(torch.where(is_neg_inf, torch.zeros_like(shifted), shifted), t)
-        scaled = scaled.masked_fill(is_neg_inf, -torch.inf)
-    else:
-        valid_max = comp.max(dim=-1, keepdim=True).values.detach()
-        scaled = _scale_shifted(comp - valid_max, t)
-    return F.cross_entropy(scaled, torch.zeros(len(comp), dtype=torch.long, device=comp.device), reduction=reduction)
+    is_neg_inf = comp == -torch.inf
+    is_pos_inf = comp == torch.inf
+    has_nan = torch.isnan(comp).any(dim=-1)
+    pos_pinf = is_pos_inf[:, 0]
+    any_neg_pinf = is_pos_inf[:, 1:].any(dim=-1)
+    is_inf = is_neg_inf | is_pos_inf
+    has_finite = (~(is_inf | torch.isnan(comp))).any(dim=-1, keepdim=True)
+    finite_max = torch.where(is_inf, torch.full_like(comp, -half_cap), comp).max(dim=-1, keepdim=True).values.detach()
+    shift_ref = torch.where(has_finite, finite_max, torch.zeros_like(finite_max))
+    shifted = comp - shift_ref
+    scaled = _scale_shifted(torch.where(is_inf, torch.zeros_like(shifted), shifted), t)
+    scaled = scaled.masked_fill(is_neg_inf, -torch.inf)
+    per_row = F.cross_entropy(scaled, torch.zeros(len(comp), dtype=torch.long, device=comp.device), reduction="none")
+    only_pos_pinf = pos_pinf & (~any_neg_pinf) & (~has_nan)
+    only_neg_pinf = (~pos_pinf) & any_neg_pinf & (~has_nan)
+    both_pinf = pos_pinf & any_neg_pinf & (~has_nan)
+    per_row = torch.where(only_pos_pinf, torch.zeros_like(per_row), per_row)
+    per_row = torch.where(only_neg_pinf, torch.full_like(per_row, torch.inf), per_row)
+    per_row = torch.where(both_pinf, torch.full_like(per_row, torch.nan), per_row)
+    if reduction == "none":
+        return per_row
+    if reduction == "sum":
+        return per_row.sum()
+    return per_row.mean()

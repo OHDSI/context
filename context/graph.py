@@ -117,12 +117,25 @@ class Graph:
 
     @staticmethod
     def _unwrap_id_sequence(items):
+        ndim = getattr(items, "ndim", None)
+        if ndim is not None and ndim != 1:
+            raise ValueError(f"Expected a 1-D sequence of concept IDs, got {ndim}-D input")
         if hasattr(items, "detach") and hasattr(items, "cpu") and hasattr(items, "tolist"):
             items = items.detach().cpu().tolist()
+        elif isinstance(items, np.ndarray):
+            items = items.tolist()
+        try:
+            iterator = iter(items)
+        except TypeError as error:
+            raise ValueError(f"Expected an iterable of concept IDs, got {type(items).__name__}") from error
         out = []
-        for x in items:
-            if hasattr(x, "ndim") and getattr(x, "ndim", 1) == 0 and hasattr(x, "item"):
-                x = x.item()
+        for x in iterator:
+            x_ndim = getattr(x, "ndim", None)
+            if x_ndim is not None:
+                if x_ndim != 0:
+                    raise ValueError(f"Expected scalar concept ID elements, got {x_ndim}-D element")
+                if hasattr(x, "item"):
+                    x = x.item()
             if isinstance(x, np.bool_):
                 x = bool(x)
             elif isinstance(x, np.integer):
@@ -131,14 +144,22 @@ class Graph:
                 x = str(x)
             elif isinstance(x, np.bytes_):
                 x = bytes(x)
+            try:
+                hash(x)
+            except TypeError as error:
+                raise ValueError(f"Concept IDs must be hashable, got {type(x).__name__}") from error
             out.append(x)
         return out
 
     def selective_subgraph(self, concept_ids, name="selective"):
-        concepts = set(self._unwrap_id_sequence(concept_ids))
+        concepts = {(isinstance(x, bool), x) for x in self._unwrap_id_sequence(concept_ids)}
         graph = self.full_graph
         selected = rx.PyDiGraph(multigraph=False)
-        rows = {index: selected.add_node(graph[index]) for index in graph.node_indices() if graph[index] in concepts}
+        rows = {
+            index: selected.add_node(graph[index])
+            for index in graph.node_indices()
+            if (isinstance(graph[index], bool), graph[index]) in concepts
+        }
         nearest = {}
         try:
             order = rx.topological_sort(graph)
@@ -158,8 +179,8 @@ class Graph:
         return selected
 
     def ancestral_subgraph(self, nodes, name="ancestral"):
-        lookup = {self.full_graph[i]: i for i in self.full_graph.node_indexes()}
-        selected = {lookup[n] for n in self._unwrap_id_sequence(nodes) if n in lookup}
+        lookup = {(isinstance(self.full_graph[i], bool), self.full_graph[i]): i for i in self.full_graph.node_indexes()}
+        selected = {lookup[(isinstance(n, bool), n)] for n in self._unwrap_id_sequence(nodes) if (isinstance(n, bool), n) in lookup}
         frontier = list(selected)
         while frontier:
             child = frontier.pop()
@@ -312,8 +333,8 @@ class Graph:
         n_nodes = len(nodes)
         if "endpoints" in data:
             endpoints = np.asarray(data["endpoints"])
-            if endpoints.ndim != 2 or endpoints.shape[1] != 2:
-                raise ValueError("Malformed graph block: endpoints must have shape (m, 2)")
+            if endpoints.ndim != 2 or endpoints.shape[1] != 2 or endpoints.dtype.kind not in ("i", "u"):
+                raise ValueError("Malformed graph block: endpoints must be an integer array of shape (m, 2)")
             if len(endpoints) and (endpoints.min() < 0 or endpoints.max() >= n_nodes):
                 raise ValueError("Malformed graph block: endpoint index out of range")
             sources, targets = endpoints.T
@@ -321,8 +342,8 @@ class Graph:
                 values = repeat(data["edge_value"])
             else:
                 values = data["edge_values"]
-                if len(values) != len(sources):
-                    raise ValueError(f"Malformed graph block: edge_values length ({len(values)}) != endpoints ({len(sources)})")
+                if not isinstance(values, (list, tuple)) or len(values) != len(sources):
+                    raise ValueError(f"Malformed graph block: edge_values must be a list/tuple of length {len(sources)}")
             for start in range(0, len(sources), 65536):
                 stop = start + 65536
                 payloads = values if "edge_value" in data else values[start:stop]
@@ -339,7 +360,7 @@ class Graph:
         try:
             with open(file_path, "rb") as stream:
                 data = pickle.load(stream)
-        except (pickle.UnpicklingError, EOFError, AttributeError, ValueError, TypeError) as error:
+        except (pickle.UnpicklingError, EOFError, AttributeError, ValueError, TypeError, MemoryError, OverflowError) as error:
             raise ValueError(f"Corrupt or invalid graph file {file_path}: {error}") from error
         if not isinstance(data, dict):
             raise ValueError(f"Invalid graph file {file_path}: expected dict payload")

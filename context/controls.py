@@ -1,10 +1,12 @@
 import argparse
+from collections.abc import Mapping
 from decimal import Decimal
 import json
 import math
 from pathlib import Path
 import shutil
 import tempfile
+import zipfile
 
 from filelock import FileLock
 import numpy as np
@@ -79,11 +81,19 @@ def _degree_groups(source, graph_file, ids, metadata):
             if file_sha(path) != metadata.get("split_sha256"):
                 raise ValueError("Source edge partition checksum mismatch")
             with np.load(path, allow_pickle=False) as saved:
-                if "train" not in saved:
+                if not isinstance(saved, np.lib.npyio.NpzFile) or "train" not in saved:
                     raise ValueError(f"Malformed partitions.npz alongside {source}: missing 'train' array")
                 edges = saved["train"]
-        except (OSError, KeyError, ValueError) as error:
+        except (OSError, KeyError, ValueError, TypeError, zipfile.BadZipFile) as error:
             raise ValueError(f"Invalid or unreadable edge partitions alongside {source}: {error}") from error
+        if (
+            not isinstance(edges, np.ndarray)
+            or edges.ndim != 2
+            or edges.shape[1] != 2
+            or edges.dtype.kind not in ("i", "u")
+            or (len(edges) and (int(edges.min()) < 0 or int(edges.max()) >= len(ids)))
+        ):
+            raise ValueError(f"Malformed 'train' edge array in partitions.npz alongside {source}")
     incoming = np.bincount(edges[:, 1], minlength=len(ids))
     outgoing_bin = np.floor(np.log2(1 + np.bincount(edges[:, 0], minlength=len(ids)))).astype(np.int64)
     return incoming * (outgoing_bin.max() + 1) + outgoing_bin
@@ -108,15 +118,31 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
         raise ValueError("matching must be none or degree")
     groups = _degree_groups(source, graph_file, ids, meta) if matching == "degree" else np.zeros(len(ids), dtype=np.int64)
     if strata is not None:
-        raw_vals = [strata.get(cid, None) for cid in ids]
+        if not isinstance(strata, Mapping):
+            raise ValueError("strata must be a mapping from concept ID to stratum label")
+        norm_strata = {}
+        for k_raw, v_raw in strata.items():
+            if isinstance(k_raw, (torch.Tensor, np.ndarray)) and k_raw.ndim != 0:
+                raise ValueError(f"strata keys must be scalar concept IDs, got {k_raw.ndim}-D key")
+            ku = _unwrap_id(k_raw)
+            try:
+                norm_strata[(isinstance(ku, bool), ku)] = v_raw
+            except TypeError as error:
+                raise ValueError(f"strata keys must be hashable, got {type(ku).__name__}") from error
+        raw_vals = [norm_strata.get((isinstance(cid, bool), cid), None) for cid in ids]
         codes, lookup = [], {}
         for val in raw_vals:
+            if isinstance(val, (torch.Tensor, np.ndarray)) and val.ndim != 0:
+                raise ValueError(f"strata values must be scalar hashable labels, got {val.ndim}-D array/tensor")
             val_u = _unwrap_id(val)
             if _is_nan_value(val_u):
                 skey = ("nan",)
             else:
                 skey = ("val", isinstance(val_u, bool), val_u)
-            code = lookup.get(skey)
+            try:
+                code = lookup.get(skey)
+            except TypeError as error:
+                raise ValueError(f"strata values must be hashable, got {type(val_u).__name__}") from error
             if code is None:
                 code = len(lookup)
                 lookup[skey] = code
@@ -127,11 +153,27 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
             groups = ext * span + (groups - groups.min())
     fixed = {row for row in (meta.get("root_index"), meta.get("graph_root_index")) if row is not None}
     if observed_ids is not None:
-        raw_obs = observed_ids.detach().cpu().tolist() if isinstance(observed_ids, torch.Tensor) else observed_ids
+        obs_ndim = getattr(observed_ids, "ndim", None)
+        if obs_ndim is not None and obs_ndim != 1:
+            raise ValueError(f"observed_ids must be a 1-D sequence, got {obs_ndim}-D input")
+        if isinstance(observed_ids, torch.Tensor):
+            raw_obs = observed_ids.detach().cpu().tolist()
+        elif isinstance(observed_ids, np.ndarray):
+            raw_obs = observed_ids.tolist()
+        else:
+            try:
+                raw_obs = list(observed_ids)
+            except TypeError as error:
+                raise ValueError(f"observed_ids must be an iterable of concept IDs, got {type(observed_ids).__name__}") from error
         obs_set = set()
         for item in raw_obs:
+            if isinstance(item, (torch.Tensor, np.ndarray)) and item.ndim != 0:
+                raise ValueError(f"observed_ids elements must be scalars, got {item.ndim}-D element")
             u_item = _unwrap_id(item)
-            obs_set.add((isinstance(u_item, bool), u_item))
+            try:
+                obs_set.add((isinstance(u_item, bool), u_item))
+            except TypeError as error:
+                raise ValueError(f"observed_ids elements must be hashable, got {type(u_item).__name__}") from error
         eligible = np.array(
             [i for i, cid in enumerate(ids) if i not in fixed and (isinstance(cid, bool), cid) in obs_set],
             dtype=np.int64,

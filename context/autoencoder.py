@@ -189,9 +189,15 @@ def autoencoder_coordinates(dataset, args, stage):
             raise ValueError(f"Corrupt autoencoder recovery checkpoint: {checkpoint}") from error
         if not all(torch.isfinite(p).all() for p in list(model.parameters()) + list(model.buffers())):
             raise ValueError(f"Non-finite model parameters in autoencoder checkpoint: {checkpoint}")
+        param_to_grp = {}
         for grp in optimizer.param_groups:
             lr_g = grp.get("lr")
-            if isinstance(lr_g, (bool, np.bool_)) or not isinstance(lr_g, (int, float, np.integer, np.floating)) or not math.isfinite(float(lr_g)) or float(lr_g) <= 0:
+            if (
+                isinstance(lr_g, (bool, np.bool_))
+                or not isinstance(lr_g, (int, float, np.integer, np.floating))
+                or not math.isfinite(float(lr_g))
+                or not (0.0 < float(lr_g) <= 1e35)
+            ):
                 raise ValueError(f"Invalid optimizer learning rate in autoencoder checkpoint: {checkpoint}")
             betas_g = grp.get("betas")
             if not isinstance(betas_g, (tuple, list)) or len(betas_g) != 2 or any(
@@ -201,11 +207,35 @@ def autoencoder_coordinates(dataset, args, stage):
             ):
                 raise ValueError(f"Invalid optimizer betas in autoencoder checkpoint: {checkpoint}")
             eps_g = grp.get("eps")
-            if isinstance(eps_g, (bool, np.bool_)) or not isinstance(eps_g, (int, float, np.integer, np.floating)) or not math.isfinite(float(eps_g)) or float(eps_g) < 0:
+            if (
+                isinstance(eps_g, (bool, np.bool_))
+                or not isinstance(eps_g, (int, float, np.integer, np.floating))
+                or not math.isfinite(float(eps_g))
+                or float(eps_g) <= 0.0
+            ):
                 raise ValueError(f"Invalid optimizer eps in autoencoder checkpoint: {checkpoint}")
+            if "weight_decay" in grp:
+                wd_g = grp["weight_decay"]
+                if (
+                    isinstance(wd_g, (bool, np.bool_))
+                    or not isinstance(wd_g, (int, float, np.integer, np.floating))
+                    or not math.isfinite(float(wd_g))
+                    or float(wd_g) < 0.0
+                ):
+                    raise ValueError(f"Invalid optimizer weight_decay in autoencoder checkpoint: {checkpoint}")
+            if "amsgrad" in grp and not isinstance(grp["amsgrad"], bool):
+                raise ValueError(f"Invalid optimizer amsgrad in autoencoder checkpoint: {checkpoint}")
+            for p_in_g in grp.get("params", ()):
+                param_to_grp[p_in_g] = grp
         for p_obj, st_d in optimizer.state.items():
             if not isinstance(st_d, dict):
                 raise ValueError(f"Malformed optimizer state in autoencoder checkpoint: {checkpoint}")
+            if st_d:
+                grp_p = param_to_grp.get(p_obj, {})
+                req_keys = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq") if grp_p.get("amsgrad", False) else ("exp_avg", "exp_avg_sq")
+                for rk in req_keys:
+                    if rk not in st_d or not isinstance(st_d[rk], torch.Tensor):
+                        raise ValueError(f"Missing required optimizer state tensor {rk!r} in autoencoder checkpoint: {checkpoint}")
             for sk, sv in st_d.items():
                 if isinstance(sv, torch.Tensor):
                     if sv.is_complex() or sv.dtype == torch.bool or not torch.isfinite(sv).all():

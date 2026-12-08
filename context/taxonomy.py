@@ -29,6 +29,8 @@ def omop_taxonomy(concept_file, relationship_file, concept_ids, root, scope, voc
         raise ValueError("concept_policy must be standard or active")
     if relationship_direction not in ("child_to_parent", "parent_to_child"):
         raise ValueError("Choose the direction of the OMOP relationship")
+    if not isinstance(relationship_id, str) or not relationship_id.strip():
+        raise ValueError("relationship_id must be a non-empty string")
     active = pl.col("invalid_reason").fill_null("").str.strip_chars() == ""
     concepts = _scan(concept_file).filter(active)
     if root is not None:
@@ -211,6 +213,8 @@ def sql_omop_taxonomy(
         raise ValueError("concept_policy must be standard or active")
     if relationship_direction not in ("child_to_parent", "parent_to_child"):
         raise ValueError("Choose the direction of the OMOP relationship")
+    if not isinstance(relationship_id, str) or not relationship_id.strip():
+        raise ValueError("relationship_id must be a non-empty string")
     c_tbl = _qualified_table(schema, concept_table)
     r_tbl = _qualified_table(schema, relationship_table)
     if root is not None:

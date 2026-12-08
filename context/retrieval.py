@@ -81,58 +81,108 @@ from context.methods import normalize_geometry
 
 
 def _lorentz_sinh_half_np(left, right, c, tl=None, tr=None):
-    """3-regime cancellation- and overflow-free float64 s = sinh(sqrt(c)*d/2) = sqrt(delta/2) >= 0."""
-    inv_c = 1.0 / c
+    """3-regime hysteresis-safe, cancellation-free, overflow/underflow-free float64 s = sinh(sqrt(c)*d/2) >= 0."""
+    n_l, n_r = len(left), len(right)
+    if n_l == 0 or n_r == 0:
+        return np.zeros((n_l, n_r), dtype=np.float64)
     sqrt_c = np.sqrt(c)
-    u_sq = np.einsum("ij,ij->i", left, left)
-    v_sq = np.einsum("ij,ij->i", right, right)
-    if tl is None:
-        tl = np.sqrt(inv_c + u_sq)
-    if tr is None:
-        tr = np.sqrt(inv_c + v_sq)
-    thresh = 1e-2 * inv_c
-    far_u = u_sq > thresh
-    far_v = v_sq > thresh
-    if np.any(far_u) and np.any(far_v):
-        ru = np.sqrt(np.maximum(u_sq, thresh))
-        rv = np.sqrt(np.maximum(v_sq, thresh))
-        a_rad = tl + ru
-        b_rad = tr + rv
-        u_hat = left / ru[:, None]
-        v_hat = right / rv[:, None]
-        s_rad = (a_rad[:, None] - b_rad[None, :]) / (2.0 * np.sqrt(a_rad)[:, None] * np.sqrt(b_rad)[None, :])
-        ang_unit = np.sqrt(np.maximum(cdist(u_hat, v_hat, metric="sqeuclidean"), 0.0))
-        s_ang = (0.5 * sqrt_c * np.sqrt(ru)[:, None] * np.sqrt(rv)[None, :]) * ang_unit
-        s_polar = np.hypot(s_rad, s_ang)
-        if np.all(far_u) and np.all(far_v):
-            return s_polar
-    else:
+    log_half_c = 0.5 * np.log(c)
+    su_raw = np.max(np.abs(left), axis=1) if left.shape[1] else np.zeros(n_l, dtype=np.float64)
+    sv_raw = np.max(np.abs(right), axis=1) if right.shape[1] else np.zeros(n_r, dtype=np.float64)
+    zero_u = su_raw == 0.0
+    zero_v = sv_raw == 0.0
+    su = np.where(zero_u, 1.0, su_raw)
+    sv = np.where(zero_v, 1.0, sv_raw)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        l_s = np.where(zero_u[:, None], 0.0, left / su[:, None])
+        r_s = np.where(zero_v[:, None], 0.0, right / sv[:, None])
+        u_s_sq = np.einsum("ij,ij->i", l_s, l_s)
+        v_s_sq = np.einsum("ij,ij->i", r_s, r_s)
+        ru_s = np.sqrt(np.where(zero_u, 1.0, u_s_sq))
+        rv_s = np.sqrt(np.where(zero_v, 1.0, v_s_sq))
+        log_su_c = np.log(su) + log_half_c
+        log_sv_c = np.log(sv) + log_half_c
+        log_ru_c = log_su_c + np.log(ru_s)
+        log_rv_c = log_sv_c + np.log(rv_s)
+
+        # Hysteresis regimes:
+        # (B) both_near: max(sqrt(c)*r_u, sqrt(c)*r_v) <= 1.0 (exact scaled Cartesian, zero cancellation at 0.1)
+        # (A) use_polar: min(sqrt(c)*r_u, sqrt(c)*r_v) > 0.1 and not both_near
+        # (C) mixed:     one <= 0.1 and the other > 1.0        (guaranteed delta >= 0.41, zero cancellation)
+        very_far_u = (~zero_u) & (log_ru_c > 0.0)
+        very_far_v = (~zero_v) & (log_rv_c > 0.0)
+        far_u = (~zero_u) & (log_ru_c > np.log(0.1))
+        far_v = (~zero_v) & (log_rv_c > np.log(0.1))
+        both_near = (~very_far_u)[:, None] & (~very_far_v)[None, :]
+        use_polar = far_u[:, None] & far_v[None, :] & (~both_near)
+        use_mixed = (~both_near) & (~use_polar)
+
+        inv_su_c = np.exp(np.minimum(-log_su_c, 300.0))
+        inv_sv_c = np.exp(np.minimum(-log_sv_c, 300.0))
+        tl_s = np.sqrt(inv_su_c * inv_su_c + u_s_sq)
+        tr_s = np.sqrt(inv_sv_c * inv_sv_c + v_s_sq)
+
         s_polar = None
-    near_u = ~far_u
-    near_v = ~far_v
-    lc = np.where(near_u[:, None], left, 0.0)
-    rc = np.where(near_v[:, None], right, 0.0)
-    tlc = np.sqrt(inv_c + np.einsum("ij,ij->i", lc, lc))
-    trc = np.sqrt(inv_c + np.einsum("ij,ij->i", rc, rc))
-    s_cart = np.sqrt(
-        np.maximum(0.25 * c * (cdist(lc, rc, metric="sqeuclidean") - np.square(tlc[:, None] - trc[None, :])), 0.0)
-    )
-    if s_polar is None and not np.any(far_u) and not np.any(far_v):
-        return s_cart
-    lf = np.where(far_u[:, None], left, 0.0)
-    rf = np.where(far_v[:, None], right, 0.0)
-    tlf = np.where(far_u, tl, 0.0)
-    trf = np.where(far_v, tr, 0.0)
-    tln = np.where(near_u, tl, 0.0)
-    trn = np.where(near_v, tr, 0.0)
-    dot_mixed = np.einsum("ik,jk->ij", lf, rc) + np.einsum("ik,jk->ij", lc, rf)
-    prod_t_mixed = (tlf[:, None] * trn[None, :]) + (tln[:, None] * trf[None, :])
-    s_direct = np.sqrt(np.maximum(0.5 * (c * (prod_t_mixed - dot_mixed) - 1.0), 0.0))
-    both_far = far_u[:, None] & far_v[None, :]
-    both_near = near_u[:, None] & near_v[None, :]
-    out = np.where(both_near, s_cart, s_direct)
-    if s_polar is not None:
-        out = np.where(both_far, s_polar, out)
+        if np.any(use_polar):
+            a_s = tl_s + ru_s
+            b_s = tr_s + rv_s
+            log_au = log_su_c + np.log(a_s)
+            log_bv = log_sv_c + np.log(b_s)
+            half_diff = 0.5 * (log_au[:, None] - log_bv[None, :])
+            s_rad = np.sinh(half_diff)
+            u_hat = l_s / ru_s[:, None]
+            v_hat = r_s / rv_s[:, None]
+            ang_unit = cdist(u_hat, v_hat, metric="euclidean")
+            s_ang = 0.5 * np.exp(0.5 * (log_ru_c[:, None] + log_rv_c[None, :])) * ang_unit
+            s_polar = np.hypot(s_rad, s_ang)
+            if np.all(use_polar):
+                return s_polar
+
+        s_cart = None
+        if np.any(both_near):
+            near_u = ~very_far_u
+            near_v = ~very_far_v
+            lc = np.where(near_u[:, None], left, 0.0)
+            rc = np.where(near_v[:, None], right, 0.0)
+            ru_n = np.where(near_u & (~zero_u), np.exp(np.minimum(log_ru_c, 0.0)), 0.0)
+            rv_n = np.where(near_v & (~zero_v), np.exp(np.minimum(log_rv_c, 0.0)), 0.0)
+            tu_n = np.sqrt(1.0 + ru_n * ru_n)
+            tv_n = np.sqrt(1.0 + rv_n * rv_n)
+            d_euc = _euclidean_cdist(lc, rc)
+            d_euc_n = d_euc * sqrt_c
+            dt_n = ((ru_n[:, None] - rv_n[None, :]) * (ru_n[:, None] + rv_n[None, :])) / (tu_n[:, None] + tv_n[None, :])
+            nz_e = (d_euc_n > 0.0) & np.isfinite(d_euc_n)
+            ratio = np.where(nz_e, np.clip(dt_n / np.where(nz_e, d_euc_n, 1.0), -1.0, 1.0), 0.0)
+            s_cart = 0.5 * d_euc_n * np.sqrt(np.maximum(1.0 - ratio * ratio, 0.0))
+            if np.all(both_near):
+                return s_cart
+
+        s_direct = None
+        if np.any(use_mixed):
+            small_u = ~far_u
+            small_v = ~far_v
+            u_sm = np.where(small_u[:, None], left, 0.0) * sqrt_c
+            v_sm = np.where(small_v[:, None], right, 0.0) * sqrt_c
+            t_un = np.where(small_u, np.sqrt(1.0 + np.einsum("ij,ij->i", u_sm, u_sm)), 0.0)
+            t_vn = np.where(small_v, np.sqrt(1.0 + np.einsum("ij,ij->i", v_sm, v_sm)), 0.0)
+            lf_s = np.where(very_far_u[:, None], l_s, 0.0)
+            rf_s = np.where(very_far_v[:, None], r_s, 0.0)
+            tlf_s = np.where(very_far_u, tl_s, 0.0)
+            trf_s = np.where(very_far_v, tr_s, 0.0)
+            log_sm_u = np.where(very_far_u[:, None], log_su_c[:, None], np.where(very_far_v[None, :], log_sv_c[None, :], 0.0))
+            inv_sm_u = np.exp(np.minimum(-log_sm_u, 600.0))
+            dot_mixed_s = np.einsum("ik,jk->ij", lf_s, v_sm) + np.einsum("ik,jk->ij", u_sm, rf_s)
+            prod_t_mixed_s = (tlf_s[:, None] * t_vn[None, :]) + (t_un[:, None] * trf_s[None, :])
+            half_dir_s = np.maximum(0.5 * (prod_t_mixed_s - dot_mixed_s - inv_sm_u), 0.0)
+            s_direct = np.exp(0.5 * log_sm_u) * np.sqrt(half_dir_s)
+
+        out = np.zeros((n_l, n_r), dtype=np.float64)
+        if s_direct is not None:
+            out = np.where(use_mixed, s_direct, out)
+        if s_polar is not None:
+            out = np.where(use_polar, s_polar, out)
+        if s_cart is not None:
+            out = np.where(both_near, s_cart, out)
     return out
 
 
@@ -142,11 +192,51 @@ def _lorentz_delta_np(left, right, c, tl=None, tr=None):
     return 2.0 * (s * s)
 
 
+def _scaled_pair_euclidean(a, b):
+    """Per-pair overflow- and underflow-free Euclidean distance matrix between a (M, D) and b (N, D)."""
+    m, d = a.shape
+    n = b.shape[0]
+    if m == 0 or n == 0 or d == 0:
+        return np.zeros((m, n), dtype=np.float64)
+    chunk = max(1, 2_000_000 // max(1, n * d))
+    out = np.empty((m, n), dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        for start in range(0, m, chunk):
+            stop = min(start + chunk, m)
+            diff = a[start:stop, None, :] - b[None, :, :]
+            sc = np.max(np.abs(diff), axis=-1)
+            bad = ~np.isfinite(diff).all(axis=-1)
+            nz = (sc > 0.0) & (~bad)
+            safe_sc = np.where(nz, sc, 1.0)
+            diff_s = np.where(nz[:, :, None], diff / safe_sc[:, :, None], 0.0)
+            blk = np.where(nz, safe_sc * np.sqrt(np.einsum("ijk,ijk->ij", diff_s, diff_s)), 0.0)
+            if np.any(bad):
+                blk = np.where(bad, np.sum(np.abs(diff), axis=-1), blk)
+            out[start:stop] = blk
+    return out
+
+
 def _euclidean_cdist(left, right):
-    scale = max(float(np.max(np.abs(left))) if left.size else 0.0, float(np.max(np.abs(right))) if right.size else 0.0)
-    if np.isfinite(scale) and (scale > 1e140 or (0.0 < scale < 1e-140)):
-        return cdist(left / scale, right / scale, metric="euclidean") * scale
-    return cdist(left, right, metric="euclidean")
+    if left.shape[0] == 0 or right.shape[0] == 0 or left.shape[1] == 0:
+        return np.zeros((left.shape[0], right.shape[0]), dtype=np.float64)
+    l_max = np.max(np.abs(left), axis=1)
+    r_max = np.max(np.abs(right), axis=1)
+    l_ext = (~np.isfinite(l_max)) | (l_max > 1e140) | ((l_max > 0.0) & (l_max < 1e-140))
+    r_ext = (~np.isfinite(r_max)) | (r_max > 1e140) | ((r_max > 0.0) & (r_max < 1e-140))
+    if not np.any(l_ext) and not np.any(r_ext):
+        return cdist(left, right, metric="euclidean")
+    out = np.empty((left.shape[0], right.shape[0]), dtype=np.float64)
+    l_norm_idx = np.flatnonzero(~l_ext)
+    r_norm_idx = np.flatnonzero(~r_ext)
+    l_ext_idx = np.flatnonzero(l_ext)
+    r_ext_idx = np.flatnonzero(r_ext)
+    if len(l_norm_idx) and len(r_norm_idx):
+        out[np.ix_(l_norm_idx, r_norm_idx)] = cdist(left[l_norm_idx], right[r_norm_idx], metric="euclidean")
+    if len(l_ext_idx):
+        out[l_ext_idx, :] = _scaled_pair_euclidean(left[l_ext_idx], right)
+    if len(r_ext_idx) and len(l_norm_idx):
+        out[np.ix_(l_norm_idx, r_ext_idx)] = _scaled_pair_euclidean(left[l_norm_idx], right[r_ext_idx])
+    return out
 
 
 def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block_spec=None):
@@ -182,14 +272,22 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
             terms.append(np.sqrt(float(bw)) * dk)
         if len(terms) == 1:
             return terms[0]
-        m = np.maximum.reduce(terms)
-        nz = m > 0
+        any_nan = np.zeros_like(terms[0], dtype=bool)
+        any_inf = np.zeros_like(terms[0], dtype=bool)
+        for t in terms:
+            any_nan |= np.isnan(t)
+            any_inf |= np.isinf(t)
+        m = np.maximum.reduce([np.where(np.isfinite(t), t, 0.0) for t in terms])
+        nz = (m > 0.0) & (~any_nan) & (~any_inf)
         safe_m = np.where(nz, m, 1.0)
         sq_s = np.zeros_like(m)
         for t in terms:
-            r = np.where(nz, t / safe_m, 0.0)
+            r = np.where(nz, np.where(np.isfinite(t), t, 0.0) / safe_m, 0.0)
             sq_s += r * r
-        return np.where(nz, safe_m * np.sqrt(sq_s), 0.0)
+        out = np.where(nz, safe_m * np.sqrt(sq_s), 0.0)
+        out = np.where(any_inf, np.inf, out)
+        out = np.where(any_nan, np.nan, out)
+        return out
     raise ValueError(f"Unknown geometry {geometry!r}")
 
 

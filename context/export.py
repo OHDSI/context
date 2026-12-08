@@ -70,26 +70,41 @@ def load_model(path, device="cpu"):
 
 
 def _strict_json_equal(a, b) -> bool:
-    """Recursive JSON equality that never treats bool as equal to int/float."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_strict_json_equal(a[k], b[k]) for k in a)
-    if isinstance(a, list) and isinstance(b, list):
+    """Recursive JSON equality requiring exact primitive types (bool != int != float) and typed dict keys."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if len(a) != len(b):
+            return False
+        a_typed = {(type(k), k): v for k, v in a.items()}
+        b_typed = {(type(k), k): v for k, v in b.items()}
+        return a_typed.keys() == b_typed.keys() and all(_strict_json_equal(a_typed[k], b_typed[k]) for k in a_typed)
+    if isinstance(a, list):
         return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b))
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a == b
-    return type(a) is type(b) and a == b
+    return a == b
+
+
+def _unwrap_1d_concept_ids(concept_ids):
+    if isinstance(concept_ids, (torch.Tensor, np.ndarray)):
+        if concept_ids.ndim != 1:
+            raise ValueError(f"concept_ids must be 1-D, got {concept_ids.ndim}-D {type(concept_ids).__name__}")
+        return concept_ids.detach().cpu().tolist() if isinstance(concept_ids, torch.Tensor) else concept_ids.tolist()
+    try:
+        items = list(concept_ids)
+    except TypeError as error:
+        raise ValueError(f"concept_ids must be an iterable, got {type(concept_ids).__name__}") from error
+    out = []
+    for x in items:
+        if isinstance(x, (torch.Tensor, np.ndarray)):
+            if x.ndim != 0:
+                raise ValueError(f"concept_ids elements must be scalars, got {x.ndim}-D element")
+            x = x.item()
+        out.append(x)
+    return out
 
 
 def concept_labels(concept_ids, concept_map):
-    if isinstance(concept_ids, torch.Tensor):
-        ids_list = concept_ids.detach().cpu().tolist()
-    else:
-        ids_list = [
-            x.item() if (isinstance(x, (torch.Tensor, np.ndarray)) and x.ndim == 0) else x
-            for x in concept_ids
-        ]
+    ids_list = _unwrap_1d_concept_ids(concept_ids)
     if concept_map is None:
         return list(ids_list)
     wanted = [str(i) for i in ids_list]
@@ -323,7 +338,7 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
             raise ValueError("provenance must be a dict")
         if "payload_sha256" in provenance:
             raise ValueError("provenance cannot override reserved key 'payload_sha256'")
-    concept_ids = list(concept_ids)
+    concept_ids = _unwrap_1d_concept_ids(concept_ids)
     labels = list(labels)
     values = model.coordinates().detach().cpu().contiguous()
     info = metadata(model)

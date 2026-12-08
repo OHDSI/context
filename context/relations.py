@@ -179,6 +179,31 @@ def _read_delimited(path: str | Path) -> pl.DataFrame:
         raise ValueError(f"Could not read auxiliary input file {path}: {error}") from error
 
 
+def _unwrap_1d_ids(concept_ids):
+    ndim = getattr(concept_ids, "ndim", None)
+    if ndim is not None and ndim != 1:
+        raise ValueError(f"concept_ids must be 1-D, got {ndim}-D input")
+    if hasattr(concept_ids, "detach") and hasattr(concept_ids, "cpu") and hasattr(concept_ids, "tolist"):
+        raw_cids = concept_ids.detach().cpu().tolist()
+    elif isinstance(concept_ids, np.ndarray):
+        raw_cids = concept_ids.tolist()
+    else:
+        try:
+            raw_cids = list(concept_ids)
+        except TypeError as error:
+            raise ValueError(f"concept_ids must be an iterable, got {type(concept_ids).__name__}") from error
+    out = []
+    for cid in raw_cids:
+        c_ndim = getattr(cid, "ndim", None)
+        if c_ndim is not None:
+            if c_ndim != 0:
+                raise ValueError(f"concept_ids elements must be scalars, got {c_ndim}-D element")
+            if hasattr(cid, "item"):
+                cid = cid.item()
+        out.append(cid)
+    return out
+
+
 def load_extra_relationships(
     path: str | Path | None,
     concept_ids: List[Any],
@@ -209,15 +234,8 @@ def load_extra_relationships(
             "(concept_id_1, relationship_id, concept_id_2) columns"
         )
 
-    raw_cids = (
-        concept_ids.detach().cpu().tolist()
-        if (hasattr(concept_ids, "detach") and hasattr(concept_ids, "cpu") and hasattr(concept_ids, "tolist"))
-        else concept_ids
-    )
-    id_to_idx = {
-        str(cid.item() if (hasattr(cid, "ndim") and getattr(cid, "ndim", 1) == 0 and hasattr(cid, "item")) else cid): i
-        for i, cid in enumerate(raw_cids)
-    }
+    raw_cids = _unwrap_1d_ids(concept_ids)
+    id_to_idx = {str(cid): i for i, cid in enumerate(raw_cids)}
     role_to_id: Dict[str, int] = {}
     attr_to_id: Dict[Tuple[str, str], int] = {}
     raw_triples: List[Tuple[int, int, int]] = []
@@ -307,15 +325,8 @@ def load_lexical_tokens(
             "(text/concept_name/concept_synonym_name/label/name)"
         )
 
-    raw_cids = (
-        concept_ids.detach().cpu().tolist()
-        if (hasattr(concept_ids, "detach") and hasattr(concept_ids, "cpu") and hasattr(concept_ids, "tolist"))
-        else concept_ids
-    )
-    id_to_idx = {
-        str(cid.item() if (hasattr(cid, "ndim") and getattr(cid, "ndim", 1) == 0 and hasattr(cid, "item")) else cid): i
-        for i, cid in enumerate(raw_cids)
-    }
+    raw_cids = _unwrap_1d_ids(concept_ids)
+    id_to_idx = {str(cid): i for i, cid in enumerate(raw_cids)}
     per_node: Dict[int, List[str]] = defaultdict(list)
     for cid, txt in df.select(id_col, txt_col).iter_rows():
         if cid is None or txt is None:

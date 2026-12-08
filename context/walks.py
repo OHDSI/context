@@ -1,4 +1,5 @@
 from dataclasses import asdict
+import math
 
 import numpy as np
 from scipy import sparse
@@ -230,33 +231,61 @@ def walk_coordinates(dataset, args, stage):
         if type(epoch_done) is not int or not (0 <= epoch_done <= cfg.epochs):
             raise ValueError(f"Malformed walk recovery checkpoint: {checkpoint}")
         corpus_count = getattr(model, "corpus_count", None)
-        wv_vecs = getattr(getattr(model, "wv", None), "vectors", None)
-        vocab_n = len(model.wv) if hasattr(model, "wv") else 0
+        wv = getattr(model, "wv", None)
+        wv_vecs = getattr(wv, "vectors", None)
+        vocab_n = len(wv) if wv is not None else 0
+        workers_val = getattr(model, "workers", None)
+        sample_val = getattr(model, "sample", 0)
+        lockf = getattr(wv, "vectors_lockf", None) if wv is not None else None
+        idx_to_key = getattr(wv, "index_to_key", None) if wv is not None else None
+        key_to_idx = getattr(wv, "key_to_index", None) if wv is not None else None
         if (
             vocab_n == 0
             or type(corpus_count) is not int or corpus_count <= 0
-            or type(getattr(model.wv, "vector_size", None)) is not int
-            or model.wv.vector_size != args.embedding_dim
+            or type(getattr(wv, "vector_size", None)) is not int
+            or wv.vector_size != args.embedding_dim
             or not isinstance(wv_vecs, np.ndarray)
             or wv_vecs.ndim != 2 or wv_vecs.shape != (vocab_n, args.embedding_dim)
             or wv_vecs.dtype != np.float32
             or not wv_vecs.flags["C_CONTIGUOUS"]
             or not np.isfinite(wv_vecs).all()
+            or not isinstance(lockf, np.ndarray)
+            or lockf.ndim != 1 or len(lockf) not in (1, vocab_n)
+            or lockf.dtype != np.float32
+            or not lockf.flags["C_CONTIGUOUS"]
+            or not np.isfinite(lockf).all()
+            or not isinstance(idx_to_key, list) or len(idx_to_key) != vocab_n
+            or not isinstance(key_to_idx, dict) or len(key_to_idx) != vocab_n
             or getattr(model, "sg", None) != 1
             or type(getattr(model, "window", None)) is not int
             or model.window != cfg.window or model.window < 1
             or getattr(model, "hs", None) != int(hs)
             or getattr(model, "negative", None) != neg_k
+            or type(workers_val) is not int or workers_val < 1
+            or isinstance(sample_val, (bool, np.bool_))
+            or not isinstance(sample_val, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(sample_val)) or float(sample_val) < 0.0
         ):
             raise ValueError(f"Incompatible or uninitialized walk recovery checkpoint: {checkpoint}")
+        for tok_k, tok_i in key_to_idx.items():
+            if type(tok_i) is not int or not (0 <= tok_i < vocab_n) or idx_to_key[tok_i] != tok_k:
+                raise ValueError(f"Corrupt vocabulary index mapping in walk recovery checkpoint: {checkpoint}")
         expected_tokens = {f"N{int(i)}" for i in corpus.active}
         if lex_sentences:
             expected_tokens.update(s[0] for s in lex_sentences if s)
-        if expected_tokens and not any(tok in model.wv for tok in expected_tokens):
+        if expected_tokens and not any(tok in wv for tok in expected_tokens):
             raise ValueError(f"Walk recovery checkpoint vocabulary does not match current graph: {checkpoint}")
+        expandos = getattr(wv, "expandos", None)
+        if float(sample_val) > 0.0:
+            s_int = expandos.get("sample_int") if isinstance(expandos, dict) else None
+            if (
+                not isinstance(s_int, np.ndarray) or s_int.ndim != 1
+                or len(s_int) != vocab_n or s_int.dtype != np.uint32
+                or not s_int.flags["C_CONTIGUOUS"]
+            ):
+                raise ValueError(f"Corrupt subsampling metadata in walk recovery checkpoint: {checkpoint}")
         if int(hs):
             syn1 = getattr(model, "syn1", None)
-            expandos = getattr(model.wv, "expandos", None)
             if (
                 not isinstance(syn1, np.ndarray) or syn1.ndim != 2
                 or syn1.shape != (vocab_n, args.embedding_dim)
@@ -272,7 +301,10 @@ def walk_coordinates(dataset, args, stage):
                 if (
                     not isinstance(pt_arr, np.ndarray) or not isinstance(cd_arr, np.ndarray)
                     or pt_arr.ndim != 1 or cd_arr.ndim != 1 or len(pt_arr) != len(cd_arr)
-                    or (len(pt_arr) and (int(pt_arr.min()) < 0 or int(pt_arr.max()) >= vocab_n))
+                    or pt_arr.dtype != np.uint32 or not pt_arr.flags["C_CONTIGUOUS"]
+                    or cd_arr.dtype != np.uint8 or not cd_arr.flags["C_CONTIGUOUS"]
+                    or len(pt_arr) > 40
+                    or (len(pt_arr) and (int(pt_arr.max()) >= vocab_n or int(cd_arr.max()) > 1))
                 ):
                     raise ValueError(f"Corrupt Huffman tree metadata in walk recovery checkpoint: {checkpoint}")
         if neg_k > 0:
@@ -286,8 +318,11 @@ def walk_coordinates(dataset, args, stage):
                 or not np.isfinite(syn1neg).all()
                 or not isinstance(cum_table, np.ndarray) or cum_table.ndim != 1
                 or len(cum_table) != vocab_n or cum_table.dtype != np.uint32
+                or not cum_table.flags["C_CONTIGUOUS"]
+                or int(cum_table[-1]) <= 0
             ):
                 raise ValueError(f"Corrupt negative-sampling weights in walk recovery checkpoint: {checkpoint}")
+        model.workers = settings["walk_workers"]
     else:
         model = Word2Vec(
             vector_size=args.embedding_dim, window=cfg.window, min_count=1, sg=1,

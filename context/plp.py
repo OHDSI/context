@@ -87,6 +87,7 @@ def _query_concepts(connection, analysis_ids):
     with _cursor(connection) as cursor:
         is_sqlite = isinstance(connection, sqlite3.Connection)
         duck_float_filter = False
+        duck_try_cast_bigint = False
         if analysis_ids is not None and isinstance(connection, duckdb.DuckDBPyConnection):
             analysis_type = cursor.execute("SELECT analysisId FROM covariateRef LIMIT 0").description[0][1]
             if analysis_type.id == "boolean":
@@ -103,6 +104,11 @@ def _query_concepts(connection, analysis_ids):
                 if not analysis_ids:
                     return set()
                 duck_float_filter = True
+            elif analysis_type.id == "uhugeint":
+                analysis_ids = tuple(i for i in analysis_ids if 0 <= i <= (1 << 63) - 1)
+                if not analysis_ids:
+                    return set()
+                duck_try_cast_bigint = True
         batch_size = 250 if is_sqlite else 500
         groups = [None] if analysis_ids is None else (tuple(batched(analysis_ids, batch_size)) or [()])
         for group in groups:
@@ -115,7 +121,9 @@ def _query_concepts(connection, analysis_ids):
                     params = group
                 placeholders = ",".join("?" for _ in params) or "NULL"
                 if duck_float_filter:
-                    sql += f" AND isfinite(analysisId) AND analysisId = floor(analysisId) AND CAST(analysisId AS BIGINT) IN ({placeholders})"
+                    sql += f" AND isfinite(analysisId) AND analysisId = floor(analysisId) AND TRY_CAST(analysisId AS BIGINT) IN ({placeholders})"
+                elif duck_try_cast_bigint:
+                    sql += f" AND TRY_CAST(analysisId AS BIGINT) IN ({placeholders})"
                 else:
                     sql += f" AND analysisId IN ({placeholders})"
             cursor.execute(sql, params)
@@ -214,6 +222,11 @@ def _table_concepts(table, analysis_ids):
             if not exact_f:
                 return set()
             table = table.filter((analysis.is_finite()) & (analysis == analysis.floor()) & (analysis.cast(pl.Int64, strict=False).is_in(exact_f)))
+        elif col_dtype == pl.UInt64:
+            u64_ids = [i for i in analysis_ids if i >= 0]
+            if not u64_ids:
+                return set()
+            table = table.filter(analysis.is_in(pl.Series(u64_ids, dtype=pl.UInt64)))
         else:
             table = table.filter(analysis.is_in(analysis_ids))
     expr = pl.col(concept_col).drop_nulls()

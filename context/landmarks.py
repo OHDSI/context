@@ -143,15 +143,32 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     lm_rows_t = torch.from_numpy(basis.rows.astype(np.int64)).to(device)
     lm_hops_t = torch.from_numpy(basis.hops.T.astype(np.float32))  # (N, L) kept on CPU
 
+    from context.sota import _geom_distance, _product_global_scale
+
+    prod_spec = (
+        (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
+        if geom == "product"
+        else None
+    )
+    alpha_m = _product_global_scale(prod_spec) if prod_spec is not None else 1.0
     rng = np.random.default_rng(args.seed)
     w_init = model.coordinates().detach().cpu().clone()
     if cfg.jitter > 0:
         if geom == "product":
+            euc_inv = 1.0 / max(1e-15, min(1e15, alpha_m))
             for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
-                j_blk = min(cfg.jitter, 0.005 / math.sqrt(bc * max(1, e - s))) if bg in ("hyperbolic", "lorentz") else cfg.jitter
+                j_blk = (
+                    min(1e15, (0.5 * cfg.jitter) / (math.sqrt(bc) * math.sqrt(max(1, e - s))))
+                    if bg in ("hyperbolic", "lorentz")
+                    else min(1e15, cfg.jitter * euc_inv)
+                )
                 w_init[:, s:e] = w_init[:, s:e] + torch.from_numpy(rng.normal(0.0, j_blk, size=(n, e - s)).astype(np.float32))
+        elif geom in ("hyperbolic", "lorentz"):
+            jit_scale = min(1e15, (0.5 * cfg.jitter) / (math.sqrt(c) * math.sqrt(max(1, w_init.shape[1]))))
+            w_init = w_init + torch.from_numpy(rng.normal(0.0, jit_scale, size=w_init.shape).astype(np.float32))
         else:
-            jit_scale = min(cfg.jitter, 0.005 / math.sqrt(c * max(1, w_init.shape[1]))) if geom in ("hyperbolic", "lorentz") else cfg.jitter
+            d_sc = max(1e-30, float(getattr(model, "distance_scale", 1.0)))
+            jit_scale = min(1e15, cfg.jitter / d_sc)
             w_init = w_init + torch.from_numpy(rng.normal(0.0, jit_scale, size=w_init.shape).astype(np.float32))
         if root is not None and model.root_concept_index is not None:
             w_init[root].zero_()
@@ -176,12 +193,9 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
 
     emb = nn.Parameter(w_init.to(device))
     dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
-    prod_spec = (
-        (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
-        if geom == "product"
-        else None
-    )
     anchor = model.root_concept_index
+    dist_mult = float(getattr(model, "distance_scale", 1.0))
+    euc_opt_scale = dist_mult if geom == "euclidean" else alpha_m
     opt = ManifoldAdam(
         emb,
         [dist_scale],
@@ -194,6 +208,7 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
         max_lorentz_scaled=40.0,
         root_idx=anchor,
         clip_grad_norm=2.0,
+        euc_block_scale=euc_opt_scale,
     )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.refine_epochs), eta_min=cfg.refine_lr * 0.1)
     if _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1:
@@ -201,38 +216,8 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     n_neg = min(max(4, args.negative_samples), max(4, n - 1))
     bs = min(args.batch_size, len(src_np))
 
-    d_scale_c = math.sqrt(c) if geom in ("hyperbolic", "lorentz") else 1.0
-
     def _pair_dist(u_v, v_v):
-        if geom == "lorentz":
-            return lorentz_distance(u_v, v_v, c) * d_scale_c
-        if geom == "hyperbolic":
-            sqrt_c = math.sqrt(c)
-            uu, vv = sqrt_c * u_v, sqrt_c * v_v
-            chord = _safe_l2(uu, vv)
-            du = safe_clamp_min(1.0 - torch.sum(uu * uu, dim=-1), 1e-6)
-            dv = safe_clamp_min(1.0 - torch.sum(vv * vv, dim=-1), 1e-6)
-            return 2.0 * torch.asinh(chord / torch.sqrt(du * dv))
-        if geom == "product":
-            terms = []
-            for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
-                ub, vb = u_v[..., s:e], v_v[..., s:e]
-                if bg == "lorentz":
-                    dk = lorentz_distance(ub, vb, bc) * math.sqrt(float(bc))
-                elif bg == "hyperbolic":
-                    sc = math.sqrt(float(bc))
-                    uu, vv = sc * ub, sc * vb
-                    ch = _safe_l2(uu, vv)
-                    du_b = safe_clamp_min(1.0 - torch.sum(uu * uu, dim=-1), 1e-6)
-                    dv_b = safe_clamp_min(1.0 - torch.sum(vv * vv, dim=-1), 1e-6)
-                    dk = 2.0 * torch.asinh(ch / torch.sqrt(du_b * dv_b))
-                else:
-                    dk = _safe_l2(ub, vb)
-                terms.append(math.sqrt(float(bw)) * dk)
-            return _weighted_hypot(terms)
-        d_e = _safe_l2(u_v, v_v)
-        sc = float(getattr(model, "distance_scale", 1.0))
-        return d_e if sc == 1.0 else d_e * sc
+        return _geom_distance(u_v, v_v, geom, c or 0.05, dist_mult, prod_spec=prod_spec, unit_scale=True)
 
     with scoped_torch_seed(args.seed, device):
         for _ in range(cfg.refine_epochs):
@@ -278,21 +263,25 @@ def _fit_single_block_landmark(basis, dim, geom, curvature, anchor, length, dist
     """Compute closed-form landmark coordinates for one homogeneous block (euclidean, hyperbolic, or lorentz)."""
     curv = float(curvature) if geom in ("hyperbolic", "lorentz") else None
     max_hops = int(basis.hops.max())
-    blk_len = length
-    if blk_len is None:
-        blk_len = (6.0 / (math.sqrt(curv) * max(1, max_hops))) if curv else 1.0
-    if not math.isfinite(blk_len) or blk_len <= 0:
+    if length is None:
+        unit_len = (6.0 / max(1, max_hops)) if curv else 1.0
+        blk_len = (unit_len / math.sqrt(curv)) if curv else 1.0
+    else:
+        blk_len = length
+        unit_len = (math.sqrt(curv) * length) if curv else length
+    if not math.isfinite(blk_len) or blk_len <= 0 or not math.isfinite(unit_len) or unit_len <= 0:
         raise ValueError("landmark_edge_length must be finite and positive")
+    spec_curv = 1.0 if curv is not None else None
     representatives, group, counts = basis.distance_profiles
     with np.errstate(over="raise", invalid="raise", divide="raise"):
-        center, projection = _spectral_projection(basis.hops[:, basis.rows].astype(float) * blk_len, dim, curv)
+        center, projection = _spectral_projection(basis.hops[:, basis.rows].astype(float) * unit_len, dim, spec_curv)
         root_coordinates = None
         if anchor is not None:
-            root_coordinates = _spatial_coordinates(basis.hops[:, anchor], blk_len, center, projection, curv)
+            root_coordinates = _spatial_coordinates(basis.hops[:, anchor], unit_len, center, projection, spec_curv)
         unique_coordinates = np.empty((len(representatives), projection.shape[1]), dtype=np.float32)
         for start in range(0, len(representatives), 8192):
             block = slice(start, start + 8192)
-            points = _spatial_coordinates(basis.hops[:, representatives[block]].T, blk_len, center, projection, curv)
+            points = _spatial_coordinates(basis.hops[:, representatives[block]].T, unit_len, center, projection, spec_curv)
             if geom == "hyperbolic":
                 points = _poincare_coordinates(points, root_coordinates, curv)
             elif geom == "lorentz":
@@ -329,12 +318,16 @@ def fit_coordinates(basis, args, root, dataset=None):
         with torch.no_grad():
             model.coordinates().zero_()
             if geom == "product":
+                from context.sota import _product_global_scale
                 eff_dims = 0
                 representatives, group, counts = basis.distance_profiles
                 block_lengths = []
+                prod_spec_fit = (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
+                alpha_fit = _product_global_scale(prod_spec_fit)
+                euc_ds_fit = max(1e-15, min(1e15, alpha_fit)) if cfg.edge_length is None else 1.0
                 for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
                     u_blk, r_blk, blk_len, _, _, _ = _fit_single_block_landmark(
-                        basis, e - s, bg, bc, anchor, cfg.edge_length, 1.0
+                        basis, e - s, bg, bc, anchor, cfg.edge_length, euc_ds_fit if bg == "euclidean" else 1.0
                     )
                     block_lengths.append(blk_len)
                     eff_dims += r_blk
@@ -364,7 +357,9 @@ def fit_coordinates(basis, args, root, dataset=None):
         multiplicity = np.zeros(row_groups.max() + 1, dtype=np.int64)
         np.add.at(multiplicity, row_groups, counts)
     elif len(coords_np):
-        rounded = np.round(coords_np, decimals=4)
+        c64 = np.asarray(coords_np, dtype=np.float64)
+        max_abs = float(np.max(np.abs(c64))) if c64.size else 0.0
+        rounded = np.round(c64, decimals=4) if (np.isfinite(max_abs) and max_abs <= 1e14) else c64.copy()
         rounded[rounded == 0] = 0.0
         row_type = np.dtype((np.void, rounded.itemsize * rounded.shape[1]))
         _, multiplicity = np.unique(np.ascontiguousarray(rounded).view(row_type).ravel(), return_counts=True)

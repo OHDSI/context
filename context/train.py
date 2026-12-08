@@ -324,9 +324,9 @@ def _validate_sampled(args):
     if (
         not isinstance(args.learning_rate, (int, float, np.integer, np.floating))
         or isinstance(args.learning_rate, (bool, np.bool_))
-        or not math.isfinite(args.learning_rate) or args.learning_rate <= 0
+        or not math.isfinite(args.learning_rate) or not (0.0 < float(args.learning_rate) <= 1e35)
     ):
-        raise ValueError("learning_rate must be finite and positive")
+        raise ValueError("learning_rate must be finite, positive, and <= 1e35")
     if args.burn_in and (
         args.burn_in_epochs < 0
         or not isinstance(args.burn_in_lr_divisor, (int, float, np.integer, np.floating))
@@ -628,9 +628,17 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 (prod_kwargs["block_slices"], prod_kwargs["block_geoms"], prod_kwargs["block_curvatures"], prod_kwargs["block_weights"])
                 if geom == "product" else None
             )
+            max_hops_init = max(1, int(basis_init.hops.max()))
+            direct_edge_len = None
+            if geom in ("hyperbolic", "lorentz"):
+                direct_edge_len = 6.0 / (max(1.0, math.sqrt(float(args.curvature))) * max_hops_init)
+            elif geom == "product" and prod_spec is not None:
+                curved_cs = [float(bc) for bg, bc in zip(prod_spec[1], prod_spec[2]) if bg != "euclidean"]
+                max_sqrt_c = max((math.sqrt(bc) for bc in curved_cs), default=1.0)
+                direct_edge_len = 6.0 / (max(1.0, max_sqrt_c) * max_hops_init)
             init_pts = _lhydra_init_coords(dataset, basis_init, args.embedding_dim, geom,
                                            float(args.curvature) if geom in ("hyperbolic", "lorentz") else 0.05,
-                                           anchor, args.seed, prod_spec=prod_spec)
+                                           anchor, args.seed, prod_spec=prod_spec, edge_length=direct_edge_len)
             with torch.no_grad():
                 model.coordinates().copy_(init_pts)
                 if anchor is not None:
@@ -675,15 +683,27 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
             w_prev = None
             if args.optimizer == "adam" and model.geometry in ("lorentz", "product"):
                 w_prev = model.coordinates().detach().clone()
-            elif model.geometry == "product" and args.optimizer == "sgd" and cfg.riemannian_grad and model.coordinates().grad is not None:
+            elif args.optimizer == "sgd" and model.geometry == "lorentz" and model.coordinates().grad is not None:
+                with torch.no_grad():
+                    c_l = float(model.curvature.item())
+                    if c_l > 1.0:
+                        model.coordinates().grad.div_(c_l)
+            elif model.geometry == "product" and args.optimizer == "sgd" and model.coordinates().grad is not None:
                 with torch.no_grad():
                     w = model.coordinates()
                     g = w.grad
                     for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
                         if bg == "hyperbolic":
-                            blk = w.data[:, s:e]
-                            u2 = safe_clamp_max((math.sqrt(bc) * blk).square().sum(dim=-1, keepdim=True), 1.0 - 1e-4)
-                            g[:, s:e].mul_(((1.0 - u2) ** 2) * 0.25)
+                            if cfg.riemannian_grad:
+                                blk = w.data[:, s:e]
+                                u2 = safe_clamp_max((math.sqrt(bc) * blk).square().sum(dim=-1, keepdim=True), 1.0 - 1e-4)
+                                g[:, s:e].mul_(((1.0 - u2) ** 2) * 0.25)
+                                if bc > 1.0:
+                                    g[:, s:e].div_(float(bc))
+                            elif bc > 1.0:
+                                g[:, s:e].div_(4.0 * float(bc))
+                        elif bg == "lorentz" and bc > 1.0:
+                            g[:, s:e].div_(float(bc))
             optimizer.step()
             if model.geometry == "lorentz":
                 with torch.no_grad():
@@ -716,6 +736,8 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
         mean = total.item() / dataset.training_size
         if not math.isfinite(mean):
             raise FloatingPointError("Non-finite embedding loss")
+        if not torch.isfinite(model.coordinates().detach()).all():
+            raise FloatingPointError("Non-finite embedding coordinates after optimizer step")
         return mean
 
     for directory in ("models", "eval_models"):
@@ -862,8 +884,13 @@ def _checkpoint_path(folder, args, epoch, loss):
 
 def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epoch, *, kept=None, prune=True):
     folder = Path(experiment_folder) / "models"
-    if args.save_top < 1:
-        raise ValueError("save_top must be positive")
+    if (
+        isinstance(args.save_top, (bool, np.bool_))
+        or str(getattr(args.save_top, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(args.save_top, (int, np.integer))
+        or args.save_top < 1
+    ):
+        raise ValueError("save_top must be a positive integer")
     if (
         isinstance(average_loss, (bool, np.bool_))
         or not isinstance(average_loss, (int, float, np.integer, np.floating))

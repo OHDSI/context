@@ -121,8 +121,8 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
             relationship_direction="child_to_parent", concept_ids=None, taxonomy_scope=None, snomed_concepts=None,
             extra_relationships=None, synonyms_file=None):
     spec, arms, template_sha = _read_template(template)
-    if output is None:
-        raise ValueError("Specify the output directory for the panel")
+    if not isinstance(output, (str, Path)) or not str(output).strip() or "\x00" in str(output):
+        raise ValueError("Specify a non-empty output directory path for the panel")
     if sum(value is not None for value in (graph, edges, vocabulary)) != 1:
         raise ValueError("Supply one input: an edge table, a saved graph or an OMOP vocabulary")
     if edges is None and (nodes is not None or id_type != "string"):
@@ -134,6 +134,8 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         raise ValueError("A saved graph already supplies the selected taxonomy")
     if root is not None:
         arms = {name: replace(args, root_node_label=root) for name, args in arms.items()}
+        for opts in arms.values():
+            _validate(opts)
     if any(resolve_method_spec(opts.training_method)[0].name == "walks" for opts in arms.values()):
         try:
             version("gensim")

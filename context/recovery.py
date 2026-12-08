@@ -131,6 +131,9 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         has_rad = bool(getattr(model, "has_radius_column", False))
         if model.geometry in ("hyperbolic", "lorentz"):
             _check_points(coords_r, float(model.curvature.item()), geometry=model.geometry, has_radius_column=has_rad)
+        elif model.geometry == "euclidean":
+            if has_rad and (coords_r[:, -1] <= 0).any():
+                raise ValueError("Non-positive disk radii in recovery checkpoint")
         elif model.geometry == "product":
             blk_coords = coords_r[:, :-1] if has_rad else coords_r
             if has_rad and (coords_r[:, -1] <= 0).any():
@@ -144,13 +147,20 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
             if torch.count_nonzero(r_row):
                 raise ValueError("Anchored root coordinate moved in recovery checkpoint")
         optimizer.load_state_dict(saved["optimizer"])
+        from context.optim import _PoincareProjectedAdam
+        from hypll.optim import RiemannianAdam
+
+        is_proj_adam = isinstance(optimizer, _PoincareProjectedAdam)
+        is_riem_adam = isinstance(optimizer, RiemannianAdam)
+        is_torch_adam = isinstance(optimizer, torch.optim.Adam)
+        param_to_grp = {}
         for grp in optimizer.param_groups:
             lr_g = grp.get("lr")
             if (
                 isinstance(lr_g, bool)
                 or not isinstance(lr_g, (int, float))
                 or not math.isfinite(float(lr_g))
-                or float(lr_g) <= 0.0
+                or not (0.0 < float(lr_g) <= 1e35)
             ):
                 raise ValueError(f"Invalid optimizer learning rate {lr_g!r} in recovery checkpoint")
             if "betas" in grp:
@@ -162,8 +172,17 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
                     raise ValueError(f"Invalid optimizer betas {betas_g!r} in recovery checkpoint")
             if "eps" in grp:
                 eps_g = grp["eps"]
-                if isinstance(eps_g, bool) or not isinstance(eps_g, (int, float)) or not math.isfinite(float(eps_g)) or float(eps_g) < 0.0:
+                if isinstance(eps_g, bool) or not isinstance(eps_g, (int, float)) or not math.isfinite(float(eps_g)) or float(eps_g) <= 0.0:
                     raise ValueError(f"Invalid optimizer eps {eps_g!r} in recovery checkpoint")
+            for nonneg_k in ("weight_decay", "momentum", "dampening"):
+                if nonneg_k in grp:
+                    nv = grp[nonneg_k]
+                    if isinstance(nv, bool) or not isinstance(nv, (int, float)) or not math.isfinite(float(nv)) or float(nv) < 0.0:
+                        raise ValueError(f"Invalid optimizer {nonneg_k} {nv!r} in recovery checkpoint")
+            if "amsgrad" in grp and not isinstance(grp["amsgrad"], bool):
+                raise ValueError(f"Invalid optimizer amsgrad {grp['amsgrad']!r} in recovery checkpoint")
+            for p_in_g in grp.get("params", ()):
+                param_to_grp[p_in_g] = grp
         for p_obj, st_d in optimizer.state.items():
             if not isinstance(st_d, dict):
                 raise ValueError("Malformed optimizer state entry in recovery checkpoint")
@@ -171,19 +190,31 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
             p_shape = tuple(p_t.shape)
             rad_shape = (p_shape[0], p_shape[1] - 1) if (has_rad and len(p_shape) == 2 and p_shape[1] >= 2) else p_shape
             row_shape = (p_shape[0], 1) if len(p_shape) == 2 else p_shape
+            grp_p = param_to_grp.get(p_obj, {})
+            if st_d and (is_torch_adam or is_riem_adam):
+                req_keys = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq") if grp_p.get("amsgrad", False) else ("exp_avg", "exp_avg_sq")
+                for rk in req_keys:
+                    if rk not in st_d or not isinstance(st_d[rk], torch.Tensor):
+                        raise ValueError(f"Missing required optimizer state tensor {rk!r} in recovery checkpoint")
             for sk, sv in st_d.items():
                 if isinstance(sv, torch.Tensor):
                     if sv.is_complex() or sv.dtype == torch.bool or not torch.isfinite(sv).all():
                         raise ValueError(f"Invalid optimizer state tensor {sk!r} in recovery checkpoint")
-                    if sk in ("exp_avg", "momentum_buffer") and tuple(sv.shape) not in (p_shape, rad_shape):
-                        raise ValueError(f"Optimizer state tensor {sk!r} shape mismatch in recovery checkpoint")
-                    if sk in ("exp_avg_sq", "max_exp_avg_sq"):
-                        if tuple(sv.shape) not in (p_shape, rad_shape, row_shape) or (sv < 0).any():
+                    if sk == "exp_avg":
+                        exp_shape = rad_shape if (is_proj_adam and has_rad) else p_shape
+                        if tuple(sv.shape) != exp_shape:
+                            raise ValueError(f"Optimizer state tensor {sk!r} shape mismatch in recovery checkpoint")
+                    elif sk == "momentum_buffer":
+                        if tuple(sv.shape) != p_shape:
+                            raise ValueError(f"Optimizer state tensor {sk!r} shape mismatch in recovery checkpoint")
+                    elif sk in ("exp_avg_sq", "max_exp_avg_sq"):
+                        exp_sq_shape = row_shape if is_proj_adam else p_shape
+                        if tuple(sv.shape) != exp_sq_shape or (sv < 0).any():
                             raise ValueError(f"Invalid optimizer second moment {sk!r} in recovery checkpoint")
-                    if sk in ("r_exp_avg", "r_exp_avg_sq"):
+                    elif sk in ("r_exp_avg", "r_exp_avg_sq"):
                         if tuple(sv.shape) != row_shape or (sk == "r_exp_avg_sq" and (sv < 0).any()):
                             raise ValueError(f"Invalid optimizer disk state {sk!r} in recovery checkpoint")
-                    if sk == "step" and (sv.ndim != 0 or float(sv.item()) < 0):
+                    elif sk == "step" and (sv.ndim != 0 or float(sv.item()) < 0):
                         raise ValueError("Invalid optimizer step tensor in recovery checkpoint")
                 elif sk == "step" and (
                     isinstance(sv, bool) or not isinstance(sv, (int, float)) or not math.isfinite(float(sv)) or float(sv) < 0
@@ -244,11 +275,15 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
                 raise TypeError("scheduler state 'min_lrs' must match optimizer param_groups with finite non-negative numbers")
         if "_last_lr" in sched_state:
             ll = sched_state["_last_lr"]
-            if not isinstance(ll, list) or not all(
-                not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0.0
-                for v in ll
+            if (
+                not isinstance(ll, list)
+                or len(ll) != len(optimizer.param_groups)
+                or not all(
+                    not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0.0
+                    for v in ll
+                )
             ):
-                raise TypeError("scheduler state '_last_lr' must be a list of finite positive numbers")
+                raise TypeError("scheduler state '_last_lr' must match optimizer param_groups with finite positive numbers")
         if "mode" in sched_state and sched_state["mode"] not in ("min", "max"):
             raise TypeError("scheduler state 'mode' must be 'min' or 'max'")
         if "threshold_mode" in sched_state and sched_state["threshold_mode"] not in ("rel", "abs"):
@@ -290,6 +325,7 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
             and not isinstance(item[0], bool) and isinstance(item[0], (int, float)) and math.isfinite(float(item[0]))
             and type(item[1]) is int and 1 <= item[1] <= max_epoch
             and isinstance(item[2], str) and item[2]
+            and item[2].startswith(f"epoch_{item[1]}-")
             and item[2] not in (".", "..")
             and "/" not in item[2] and "\\" not in item[2] and "\x00" not in item[2]
             and Path(item[2]).name == item[2]
@@ -319,6 +355,8 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         )
         or not isinstance(st["kept"], list)
         or not all(_safe_kept_entry(item, n_losses) for item in st["kept"])
+        or len({item[1] for item in st["kept"]}) != len(st["kept"])
+        or len({item[2] for item in st["kept"]}) != len(st["kept"])
         or any(float(st["kept"][i][0]) > float(st["kept"][i + 1][0]) for i in range(len(st["kept"]) - 1))
         or (
             isinstance(st["best_validation"], bool)

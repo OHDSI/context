@@ -684,8 +684,8 @@ class OrderConfig:
             raise ValueError("order 'mode' must be 'linext' or 'vendrov'")
         if not math.isfinite(self.margin) or self.margin <= 0:
             raise ValueError("order 'margin' must be finite and positive")
-        if self.epochs < 1 or not math.isfinite(self.lr) or self.lr <= 0:
-            raise ValueError("order 'epochs' >= 1 and positive finite 'lr' required")
+        if self.epochs < 1 or not math.isfinite(self.lr) or not (0.0 < self.lr <= 1e35):
+            raise ValueError("order 'epochs' >= 1 and positive finite 'lr' <= 1e35 required")
         if not math.isfinite(self.local_pull_weight) or self.local_pull_weight < 0:
             raise ValueError("order 'local_pull_weight' must be finite and nonnegative")
         if not (0.0 <= self.hard_negative_fraction <= 1.0):
@@ -713,8 +713,8 @@ class LandmarkConfig:
             raise ValueError("landmark 'edge_length' must be finite and positive")
         if self.refine_epochs < 0:
             raise ValueError("landmark 'refine_epochs' must be nonnegative")
-        if not math.isfinite(self.refine_lr) or self.refine_lr <= 0:
-            raise ValueError("landmark 'refine_lr' must be finite and positive")
+        if not math.isfinite(self.refine_lr) or not (0.0 < self.refine_lr <= 1e35):
+            raise ValueError("landmark 'refine_lr' must be finite, positive, and <= 1e35")
         if not math.isfinite(self.temperature) or self.temperature <= 0:
             raise ValueError("landmark 'temperature' must be finite and positive")
         if not math.isfinite(self.stress_weight) or self.stress_weight < 0:
@@ -869,8 +869,8 @@ class AutoencoderConfig:
             raise ValueError("autoencoder 'decoder' must be 'dot' or 'cosine_infonce'")
         if min(self.hidden, self.epochs, self.edge_budget, self.negatives) < 1:
             raise ValueError("autoencoder hidden, epochs, edge_budget, negatives must be positive")
-        if not math.isfinite(self.lr) or self.lr <= 0:
-            raise ValueError("autoencoder 'lr' must be finite and positive")
+        if not math.isfinite(self.lr) or not (0.0 < self.lr <= 1e35):
+            raise ValueError("autoencoder 'lr' must be finite, positive, and <= 1e35")
         if not (0.0 < self.appnp_alpha < 1.0) or self.appnp_steps < 1:
             raise ValueError("autoencoder 'appnp_alpha' in (0, 1) and 'appnp_steps' >= 1 required")
         if not math.isfinite(self.temperature) or self.temperature <= 0:
