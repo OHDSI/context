@@ -146,8 +146,7 @@ def _scaled_euc_norm(x: torch.Tensor, scale: float) -> torch.Tensor:
         return _safe_norm(x)
     orig_dtype = x.dtype
     comp = _safe_upcast_lowp(x)
-    lo_thr = 1e-140 if comp.dtype == torch.float64 else 1e-15
-    if scale < lo_thr:
+    if scale < 1.0:
         out = _ScaledL2Norm.apply(_mul_by_pos_float_safe(comp, scale))
     else:
         out = _mul_by_pos_float_safe(_ScaledL2Norm.apply(comp), scale)
@@ -198,13 +197,19 @@ def _poincare_distance(u: torch.Tensor, v: torch.Tensor, c: float) -> torch.Tens
     comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(c, dtype=comp_dtype)
     sqrt_c = math.sqrt(c)
-    uu = sqrt_c * _safe_upcast_lowp(u).to(comp_dtype)
-    vv = sqrt_c * _safe_upcast_lowp(v).to(comp_dtype)
+    u_raw = _safe_upcast_lowp(u).to(comp_dtype)
+    v_raw = _safe_upcast_lowp(v).to(comp_dtype)
+    if u_raw.shape[-1] == 0:
+        return _cast_back_lowp((u_raw + v_raw).sum(dim=-1), orig_dtype)
+    bad = (~torch.isfinite(u_raw.detach())).any(dim=-1) | (~torch.isfinite(v_raw.detach())).any(dim=-1)
+    uu = sqrt_c * torch.where(bad.unsqueeze(-1), torch.zeros_like(u_raw), u_raw)
+    vv = sqrt_c * torch.where(bad.unsqueeze(-1), torch.zeros_like(v_raw), v_raw)
     unit_chord = _safe_l2(uu, vv)
     m_eps = 1e-12 if comp_dtype == torch.float64 else 1e-6
     du = safe_clamp_min(1.0 - torch.sum(uu * uu, dim=-1), m_eps)
     dv = safe_clamp_min(1.0 - torch.sum(vv * vv, dim=-1), m_eps)
-    out = (2.0 / sqrt_c) * torch.asinh(unit_chord / torch.sqrt(du * dv))
+    out_clean = (2.0 / sqrt_c) * torch.asinh(unit_chord / torch.sqrt(du * dv))
+    out = _IsolateBadRows.apply(out_clean, torch.full_like(out_clean, torch.nan), bad, bad, True, u_raw, v_raw)
     return _cast_back_lowp(out, orig_dtype)
 
 
@@ -241,13 +246,20 @@ def _geom_distance(u: torch.Tensor, v: torch.Tensor, geometry: str, curvature: f
         terms = []
         for (s, e), bg, bc, bw in zip(slices, bgeoms, bcurvs, bweights):
             ub, vb = u_c[..., s:e], v_c[..., s:e]
-            w_eff = alpha_m * math.sqrt(float(bw))
+            log_w = math.log(alpha_m) + 0.5 * math.log(float(bw))
+            w_eff = math.exp(log_w) if log_w > -700.0 else 0.0
             if bg == "lorentz":
-                terms.append(_mul_by_pos_float_safe(lorentz_distance(ub, vb, bc), w_eff))
+                terms.append(_mul_by_pos_float_safe(lorentz_distance(ub, vb, bc), w_eff) if w_eff > 0.0 else _mul_by_pos_float_safe(_mul_by_pos_float_safe(lorentz_distance(ub, vb, bc), alpha_m), math.sqrt(float(bw))))
             elif bg == "hyperbolic":
-                terms.append(_mul_by_pos_float_safe(_poincare_distance(ub, vb, bc), w_eff))
+                terms.append(_mul_by_pos_float_safe(_poincare_distance(ub, vb, bc), w_eff) if w_eff > 0.0 else _mul_by_pos_float_safe(_mul_by_pos_float_safe(_poincare_distance(ub, vb, bc), alpha_m), math.sqrt(float(bw))))
             else:
-                terms.append(_scaled_euc_dist(ub, vb, w_eff))
+                if w_eff > 0.0:
+                    terms.append(_scaled_euc_dist(ub, vb, w_eff))
+                else:
+                    terms.append(_ScaledL2Norm.apply(
+                        _mul_by_pos_float_safe(_mul_by_pos_float_safe(ub, alpha_m), math.sqrt(float(bw)))
+                        - _mul_by_pos_float_safe(_mul_by_pos_float_safe(vb, alpha_m), math.sqrt(float(bw)))
+                    ))
         return _cast_back_lowp(_weighted_hypot(terms), orig_dtype)
     if g == "euclidean":
         ds = _check_distance_scale(distance_scale)
@@ -369,8 +381,7 @@ def cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.
     eps = 1e-12 if comp_dtype == torch.float64 else 1e-6
     tiny = float(torch.finfo(comp_dtype).tiny)
     if parent_raw.shape[-1] == 0:
-        out_shape = torch.broadcast_shapes(parent_raw.shape[:-1], child_raw.shape[:-1])
-        return _cast_back_lowp(torch.zeros(out_shape, dtype=comp_dtype, device=parent_raw.device), orig_dtype)
+        return _cast_back_lowp((parent_raw + child_raw).sum(dim=-1), orig_dtype)
 
     # Scale-first norm & direction before multiplying by sqrt(c) so unprojected huge norms (e.g. 1e35, 1e300@c=1e150) never overflow
     bad_row = (~torch.isfinite(parent_raw.detach())).any(dim=-1) | (~torch.isfinite(child_raw.detach())).any(dim=-1)
@@ -486,8 +497,7 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
     eps = 1e-12 if comp_dtype == torch.float64 else 1e-6
     tiny = float(torch.finfo(comp_dtype).tiny)
     if parent_raw.shape[-1] == 0:
-        out_shape = torch.broadcast_shapes(parent_raw.shape[:-1], child_raw.shape[:-1])
-        return _cast_back_lowp(torch.zeros(out_shape, dtype=comp_dtype, device=parent_raw.device), orig_dtype)
+        return _cast_back_lowp((parent_raw + child_raw).sum(dim=-1), orig_dtype)
 
     bad_row = (~torch.isfinite(parent_raw.detach())).any(dim=-1) | (~torch.isfinite(child_raw.detach())).any(dim=-1)
     parent = torch.where(bad_row.unsqueeze(-1), torch.zeros_like(parent_raw), parent_raw)
@@ -1483,21 +1493,31 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
         d_scale_c = math.sqrt(c) if geom in ("hyperbolic", "lorentz") else 1.0
         feat_scale_s = d_scale_c if geom in ("hyperbolic", "lorentz") else dist_mult
         if geom == "product" and prod_spec is not None:
-            feat_scale_vec = torch.ones((1, coord_dim), dtype=torch.float32, device=device)
+            prod_feat_scales = []
             for (s_b, e_b), bg_b, bc_b, bw_b in zip(prod_spec[0], prod_spec[1], prod_spec[2], prod_spec[3]):
                 if bg_b in ("hyperbolic", "lorentz"):
-                    feat_scale_vec[0, s_b:e_b] = math.sqrt(float(bc_b))
+                    prod_feat_scales.append((s_b, e_b, math.sqrt(float(bc_b)), None))
                 else:
-                    feat_scale_vec[0, s_b:e_b] = max(1e-30, min(1e30, alpha_m * math.sqrt(float(bw_b))))
+                    log_sb = math.log(alpha_m) + 0.5 * math.log(float(bw_b))
+                    sc_eff = math.exp(log_sb) if log_sb > -700.0 else 0.0
+                    prod_feat_scales.append((s_b, e_b, sc_eff, (alpha_m, math.sqrt(float(bw_b)))))
         else:
-            feat_scale_vec = None
+            prod_feat_scales = None
 
         def _dist(u_v, v_v):
             return _geom_distance(u_v, v_v, geom, c or 0.05, dist_mult, prod_spec=prod_spec, unit_scale=True)
 
         def _unit_feat(x_v):
-            if feat_scale_vec is not None:
-                return x_v * feat_scale_vec
+            if prod_feat_scales is not None:
+                parts = []
+                for s_b, e_b, sc_b, pair_b in prod_feat_scales:
+                    xb = x_v[..., s_b:e_b]
+                    if sc_b > 0.0:
+                        parts.append(_scale_tensor_safe(xb, sc_b))
+                    else:
+                        a_b, sw_b = pair_b
+                        parts.append(_scale_tensor_safe(_scale_tensor_safe(xb, a_b), sw_b))
+                return torch.cat(parts, dim=-1)
             return _scale_tensor_safe(x_v, feat_scale_s)
 
         losses = []
@@ -1728,7 +1748,7 @@ def _run_entailment_cones(dag, dataset, args, cfg, root, device):
                 norms = torch.linalg.vector_norm(emb.weight, dim=-1, keepdim=True)
                 max_init = 0.85 / math.sqrt(c)
                 if float(norms.max().item()) > max_init:
-                    emb.weight.mul_(max_init / safe_clamp_min(norms.max(), 1e-8))
+                    emb.weight.mul_(max_init / safe_clamp_min(norms.max(), float(torch.finfo(emb.weight.dtype).tiny)))
                 _project_cones_(emb.weight, c, r_min, 0.985, root)
             else:
                 r_lo = (2.15 * K) / math.sqrt(c)

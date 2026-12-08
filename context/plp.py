@@ -204,7 +204,22 @@ def _table_concepts(table, analysis_ids):
             else:
                 table = cov_data["covariateRef"]
     if not isinstance(table, pl.LazyFrame):
-        table = pl.DataFrame(table).lazy()
+        if isinstance(table, Mapping):
+            for col_vals in table.values():
+                if isinstance(col_vals, (list, tuple, np.ndarray)):
+                    for item in col_vals:
+                        if isinstance(item, Decimal) and (item.is_nan() or item.is_infinite() or abs(item) >= Decimal("1e38")):
+                            raise ValueError(f"Non-finite or out-of-range Decimal value in PLP table: {item!r}")
+        elif isinstance(table, (list, tuple)):
+            for row in table:
+                if isinstance(row, Mapping):
+                    for item in row.values():
+                        if isinstance(item, Decimal) and (item.is_nan() or item.is_infinite() or abs(item) >= Decimal("1e38")):
+                            raise ValueError(f"Non-finite or out-of-range Decimal value in PLP table: {item!r}")
+        try:
+            table = pl.DataFrame(table).lazy()
+        except (RuntimeError, OverflowError) as error:
+            raise ValueError(f"Could not convert PLP table to DataFrame: {error}") from error
     schema = table.collect_schema()
     col_map = {name.casefold(): name for name in schema}
     if "conceptid" not in col_map:

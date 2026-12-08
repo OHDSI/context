@@ -86,7 +86,10 @@ def build_graph(args):
         cid_path = Path(args.concept_id_file or "concept_ids.csv")
         if not cid_path.is_file():
             raise ValueError(f"Concept ID file is not a regular file: {cid_path}")
-        ids = pl.read_csv(cid_path, columns=["conceptId"])["conceptId"]
+        try:
+            ids = pl.read_csv(cid_path, columns=["conceptId"])["conceptId"]
+        except (OSError, pl.exceptions.PolarsError) as error:
+            raise ValueError(f"Could not read concept ID file {cid_path}: {error}") from error
     if args.relationship_file_path:
         if args.concept_map is None:
             raise ValueError("OMOP relationships require a concept_map")
@@ -205,8 +208,9 @@ def _validate(args):
                 or str(getattr(ival, "dtype", "")) in ("bool", "torch.bool")
                 or getattr(ival, "ndim", 0) != 0
                 or not isinstance(ival, (int, np.integer))
+                or not (-(1 << 63) <= int(ival) < (1 << 63))
             ):
-                raise ValueError(f"{int_field_all} must be an integer, got {ival!r}")
+                raise ValueError(f"{int_field_all} must be a 64-bit integer, got {ival!r}")
     for opt_int in ("threads", "landmarks", "transitive_samples_per_epoch"):
         ival = getattr(args, opt_int, None)
         if ival is not None and (
@@ -214,8 +218,9 @@ def _validate(args):
             or str(getattr(ival, "dtype", "")) in ("bool", "torch.bool")
             or getattr(ival, "ndim", 0) != 0
             or not isinstance(ival, (int, np.integer))
+            or not (-(1 << 63) <= int(ival) < (1 << 63))
         ):
-            raise ValueError(f"{opt_int} must be an integer or None, got {ival!r}")
+            raise ValueError(f"{opt_int} must be a 64-bit integer or None, got {ival!r}")
     for float_field, default_v in vars(Args()).items():
         if isinstance(default_v, float):
             fval = getattr(args, float_field, None)
@@ -252,8 +257,16 @@ def _validate(args):
         for bg, bc, bw in zip(p_geoms, p_curvs, p_weights):
             if bg in ("hyperbolic", "lorentz"):
                 _check_curvature(bc, dtype=torch.float32)
-            if not (1e-68 <= float(bw) <= 1e68):
-                raise ValueError(f"Product block_weights must lie in [1e-68, 1e68] for float32 training, got {bw!r}")
+            if not (1e-60 <= float(bw) <= 1e60):
+                raise ValueError(f"Product block_weights must lie in [1e-60, 1e60] for float32 training, got {bw!r}")
+            if bg in ("hyperbolic", "lorentz"):
+                eff_ratio = math.sqrt(float(bw)) / math.sqrt(float(bc))
+                if not (1e-30 <= eff_ratio <= 1e30):
+                    raise ValueError(
+                        f"Product curved block effective metric scale sqrt(bw/bc)={eff_ratio:.3e} must lie in [1e-30, 1e30] for float32 training"
+                    )
+        if p_weights and (max(float(w) for w in p_weights) / min(float(w) for w in p_weights)) > 1e60:
+            raise ValueError("Product block_weights ratio max(bw)/min(bw) must be <= 1e60 for float32 training")
     elif has_gparam:
         raise ValueError(f"--geometry_param is only supported with --geometry product (got --geometry {args.geometry!r})")
     if geom in ("hyperbolic", "lorentz", "both"):
@@ -265,8 +278,8 @@ def _validate(args):
         ds_f = _safe_finite_float(args.euclidean_distance_scale)
         if ds_f is None or ds_f <= 0:
             raise ValueError("euclidean_distance_scale must be finite and positive")
-        if not (1e-35 <= ds_f <= 1e35):
-            raise ValueError(f"euclidean_distance_scale must lie in [1e-35, 1e35] for float32 training, got {ds_f!r}")
+        if not (1e-30 <= ds_f <= 1e30):
+            raise ValueError(f"euclidean_distance_scale must lie in [1e-30, 1e30] for float32 training, got {ds_f!r}")
     if spec.name == "landmark":
         if (cfg.landmarks is not None and cfg.landmarks < 2) or args.embedding_dim < 1:
             raise ValueError("Landmark fitting requires at least two landmarks and a positive embedding dimension")
@@ -704,7 +717,6 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                     t_np[h_rows, 1:1 + n_hard] = np.where(hard_ids != pos_ids, hard_ids, t_np[h_rows, 1:1 + n_hard])
                     targets = torch.from_numpy(t_np)
             optimizer.zero_grad(set_to_none=True)
-            dists = forward(sources.to(args.device), targets.to(args.device))
             prod_max_c_sw = 1.0
             prod_alpha_w = 1.0
             if model.geometry == "product":
@@ -712,8 +724,10 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 if curved_bws:
                     prod_max_c_sw = math.sqrt(max(curved_bws))
                     prod_alpha_w = 1.0 / prod_max_c_sw
-                    if prod_alpha_w != 1.0:
-                        dists = _mul_by_pos_float_safe(dists, prod_alpha_w)
+            if prod_alpha_w != 1.0:
+                dists = forward(sources.to(args.device), targets.to(args.device), weight_scale=prod_alpha_w)
+            else:
+                dists = forward(sources.to(args.device), targets.to(args.device))
             loss = candidate_loss(dists, temperature=cfg.temperature)
             loss.backward()
             w_prev = None
@@ -819,8 +833,17 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
             raise FloatingPointError("Non-finite embedding coordinates after optimizer step")
         return mean
 
+    def _ensure_safe_subdir(parent: Path, name: str) -> Path:
+        sub = parent / name
+        if sub.is_symlink() or (sub.exists() and not sub.is_dir()):
+            raise ValueError(f"Checkpoint directory is not a regular directory: {sub}")
+        sub.mkdir(exist_ok=True)
+        return sub
+
     for directory in ("models", "eval_models"):
-        (stage / directory).mkdir(exist_ok=True)
+        _ensure_safe_subdir(stage, directory)
+    eval_models_root = (stage / "eval_models").resolve()
+    models_root = (stage / "models").resolve()
     state = {"burn_completed": 0, "losses": [], "rates": [], "records": [], "kept": [],
              "best_validation": -1.0, "best_epoch": None, "done": False}
     if (stage / "progress.pt").exists() or (stage / "progress.pt").is_symlink():
@@ -832,9 +855,20 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
         for _, _, kept_name in state["kept"]:
             if not kept_name.endswith("-" + args.model_file):
                 raise ValueError(f"Corrupt recovery checkpoint: kept entry {kept_name!r} does not match model_file {args.model_file!r}")
+        for root_dir, sub_dir in ((models_root, stage / "models"), (eval_models_root, stage / "eval_models")):
+            for chk_p in _checkpoints(sub_dir, args.model_file):
+                try:
+                    res_p = chk_p.resolve()
+                except (OSError, RuntimeError) as error:
+                    raise ValueError(f"Invalid recovery checkpoint entry {chk_p}: {error}") from error
+                if chk_p.is_symlink() or not res_p.is_relative_to(root_dir) or not res_p.is_file():
+                    raise ValueError(f"Unsafe recovery checkpoint symlink or non-regular file: {chk_p}")
         recorded = {record["epoch"]: record["loss"] for record in state["records"]}
         for path in _checkpoints(stage / "eval_models", args.model_file):
-            epoch = int(path.name.split("-")[0].removeprefix("epoch_"))
+            try:
+                epoch = int(path.name.split("-")[0].removeprefix("epoch_"))
+            except ValueError:
+                continue
             if epoch not in recorded or path != _checkpoint_path(path.parent, args, epoch, recorded[epoch]):
                 path.unlink()
     losses, records = state["losses"], state["records"]
@@ -919,8 +953,8 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
             raise ValueError("Corrupt recovery checkpoint: no saved model checkpoints in kept")
         best_epoch = kept[0][1]
         best_path = next(path for _, epoch, path in kept if epoch == best_epoch)
-    if not best_path.is_file():
-        raise ValueError(f"Corrupt recovery checkpoint: missing model file {best_path}")
+    if best_path.is_symlink() or not best_path.is_file() or not best_path.resolve().is_relative_to(stage.resolve()):
+        raise ValueError(f"Corrupt recovery checkpoint: missing or unsafe model file {best_path}")
     selected = load_model(best_path)
     mode = "held_out_edge_selection" if partition else ("full_graph_refit" if fixed_rates else "full_graph_reconstruction")
     refs = method_references(args.training_method, args.geometry, config=cfg)
@@ -1006,14 +1040,22 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
     if kept is None:
         kept = []
         tail = "-" + args.model_file
-        for path in folder.glob("epoch_*-loss_*-*"):
-            if not path.name.endswith(tail):
-                continue
-            prefix, sep, suffix = path.name.partition("-loss_")
-            if not sep or not suffix.endswith(tail):
-                continue
-            loss_str = suffix.removesuffix(tail)
-            kept.append((float(loss_str), int(prefix.removeprefix("epoch_")), path))
+        if folder.is_dir() and not folder.is_symlink():
+            for path in folder.glob("epoch_*-loss_*-*"):
+                if path.is_symlink() or not path.is_file() or not path.name.endswith(tail):
+                    continue
+                prefix, sep, suffix = path.name.partition("-loss_")
+                if not sep or not suffix.endswith(tail):
+                    continue
+                loss_str = suffix.removesuffix(tail)
+                try:
+                    ep_i = int(prefix.removeprefix("epoch_"))
+                    ls_f = float(loss_str)
+                except (ValueError, OverflowError):
+                    continue
+                if ep_i < 1 or not math.isfinite(ls_f):
+                    continue
+                kept.append((ls_f, ep_i, path))
         kept.sort()
     path = _checkpoint_path(folder, args, epoch, average_loss)
     kept[:] = [entry for entry in kept if entry[2] != path]
@@ -1040,9 +1082,18 @@ def save_single_model(model, args, experiment_folder, epoch, average_loss, loss_
 
 def _publish(stage, destination, model_file):
     for name in ("models", "eval_models"):
+        src_dir = stage / name
+        if src_dir.is_symlink() or (src_dir.exists() and not src_dir.is_dir()):
+            raise ValueError(f"Stage checkpoint directory is not a regular directory: {src_dir}")
         target = destination / name
+        if target.is_symlink() or (target.exists() and not target.is_dir()):
+            raise ValueError(f"Destination checkpoint directory is not a regular directory: {target}")
         target.mkdir(exist_ok=True)
-        files = list(_checkpoints(stage / name, model_file))
+        files = list(_checkpoints(src_dir, model_file)) if src_dir.is_dir() else []
+        src_root = src_dir.resolve() if src_dir.is_dir() else None
+        for path in files:
+            if path.is_symlink() or not path.is_file() or (src_root is not None and not path.resolve().is_relative_to(src_root)):
+                raise ValueError(f"Unsafe checkpoint entry in {src_dir}: {path}")
         names = {p.name for p in files}
         for path in files:
             publish_file(path, target / path.name)

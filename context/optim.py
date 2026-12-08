@@ -46,13 +46,19 @@ class RowWiseSGD(torch.optim.Optimizer):
                 rows = gradient.indices()[0]
                 values = gradient.values()
                 if c_val is None:
-                    weights.index_add_(0, rows, values, alpha=-lr)
+                    if weights.dtype in (torch.float16, torch.bfloat16):
+                        cur = weights.index_select(0, rows).float()
+                        upd = cur - float(lr) * values.float()
+                        weights.index_copy_(0, rows, _cast_back_lowp(upd, weights.dtype))
+                    else:
+                        weights.index_add_(0, rows, values, alpha=-lr)
                 elif self.has_radius_column:
                     points = weights.index_select(0, rows)
                     c_pts, r_pts = points[:, :-1], points[:, -1:]
                     c_val_g, r_val_g = values[:, :-1], values[:, -1:]
                     tangent = poincare_euc_to_tangent(c_pts, c_val_g, c_val)
-                    updated = torch.cat([poincare_expmap(c_pts, tangent, c_val, step_scale=-eff_lr), r_pts - lr * r_val_g], dim=-1)
+                    r_upd = _cast_back_lowp(r_pts.float() - float(lr) * r_val_g.float(), weights.dtype) if weights.dtype in (torch.float16, torch.bfloat16) else (r_pts - lr * r_val_g)
+                    updated = torch.cat([poincare_expmap(c_pts, tangent, c_val, step_scale=-eff_lr), r_upd], dim=-1)
                     weights.index_copy_(0, rows, updated)
                 else:
                     points = weights.index_select(0, rows)
@@ -61,13 +67,17 @@ class RowWiseSGD(torch.optim.Optimizer):
             else:
                 values = weights.grad
                 if c_val is None:
-                    weights.add_(values, alpha=-lr)
+                    if weights.dtype in (torch.float16, torch.bfloat16):
+                        weights.copy_(_cast_back_lowp(weights.float() - float(lr) * values.float(), weights.dtype))
+                    else:
+                        weights.add_(values, alpha=-lr)
                 elif self.has_radius_column:
                     c_pts, r_pts = weights[:, :-1], weights[:, -1:]
                     c_val_g, r_val_g = values[:, :-1], values[:, -1:]
                     tangent = poincare_euc_to_tangent(c_pts, c_val_g, c_val)
                     weights[:, :-1].copy_(poincare_expmap(c_pts, tangent, c_val, step_scale=-eff_lr))
-                    weights[:, -1:].copy_(r_pts - lr * r_val_g)
+                    r_upd = _cast_back_lowp(r_pts.float() - float(lr) * r_val_g.float(), weights.dtype) if weights.dtype in (torch.float16, torch.bfloat16) else (r_pts - lr * r_val_g)
+                    weights[:, -1:].copy_(r_upd)
                 else:
                     tangent = poincare_euc_to_tangent(weights, values, c_val)
                     weights.copy_(poincare_expmap(weights, tangent, c_val, step_scale=-eff_lr))
@@ -579,7 +589,6 @@ class ManifoldAdam(torch.optim.Optimizer):
                     elif bg == "lorentz":
                         sqrt_c = math.sqrt(float(bc))
                         inv_sc = 1.0 / sqrt_c
-                        u = sqrt_c * blk
                         g_u = _cap_row_grad(g_blk, inv_sc, max_g)
                         if self._clip_grad_norm is not None:
                             g_u = _safe_clip_grad(g_u, self._clip_grad_norm)
@@ -590,10 +599,12 @@ class ManifoldAdam(torch.optim.Optimizer):
                         delta_u = (m / bc1) / ((v / bc2).sqrt().add_(eps))
                         u_cap = 1e10 if self._max_lorentz_scaled is not None else step_cap
                         step_u = _cap_row_grad(delta_u, lr_abs, u_cap) * lr_sign
-                        u_new = u - step_u
+                        step_x_cap = 1e300 if comp_dtype == torch.float64 else 1e37
+                        step_x = _div_row_safe(step_u, sqrt_c, step_x_cap)
+                        w_new = _cap_row_grad(blk - step_x, 1.0, step_x_cap)
                         if self._max_lorentz_scaled is not None:
-                            u_new = poincare_project(u_new, 1.0, max_scaled=self._max_lorentz_scaled)
-                        w_c[:, s:e] = u_new * inv_sc
+                            w_new = poincare_project(w_new, float(bc), max_scaled=self._max_lorentz_scaled)
+                        w_c[:, s:e] = w_new
                     else:
                         log_euc_s = math.log(self._euc_block_scale) + 0.5 * math.log(float(bw))
                         g_u = _div_row_safe(g_blk, 1.0, max_g, log_divisor=log_euc_s)

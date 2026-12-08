@@ -38,8 +38,8 @@ def _check_points(points, curvature, *, geometry=None, has_radius_column=False):
     if g == "hyperbolic" and curvature is not None:
         c = _check_curvature(curvature)
         if coords.shape[0] > 0 and coords.shape[1] > 0:
-            # Overflow- and underflow-free open ball test (MPS-safe: cancellation-free near-boundary check)
-            coords_f = coords.float() if coords.device.type == "mps" else coords.double()
+            # Cancellation-free, Metal-FTZ-free exact float64 open-ball check (identical CPU & MPS results)
+            coords_f = coords.detach().cpu().double()
             scale = coords_f.abs().amax(dim=-1)
             nonzero = scale > 0
             if nonzero.any():
@@ -47,16 +47,18 @@ def _check_points(points, curvature, *, geometry=None, has_radius_column=False):
                 nz_scale = scale[nonzero]
                 n_s_sq = (nz_coords / nz_scale.unsqueeze(-1)).square().sum(dim=-1)
                 log_r2 = math.log(c) + 2.0 * torch.log(nz_scale) + torch.log(n_s_sq)
-                if coords_f.dtype == torch.float32 and 1e-76 <= c <= 1e76:
-                    near = (log_r2 >= -1.0) & (log_r2 <= 1.0)
-                    far_out = log_r2 > 1.0
-                    s1 = c ** 0.25
-                    sc_r = (nz_scale * s1) * s1
-                    near_out = near & ((sc_r.square() * n_s_sq) >= 1.0)
-                    outside = far_out | near_out
+                far_out = log_r2 > 1.0
+                near = (log_r2 >= -1.0) & (~far_out)
+                if near.any():
+                    c_m, c_e = math.frexp(c)
+                    k_half = c_e // 2
+                    rem_c = math.ldexp(c_m, c_e - 2 * k_half)
+                    sc_near = torch.ldexp(nz_scale[near], torch.tensor(k_half, dtype=torch.int64))
+                    near_out = ((sc_near * sc_near) * rem_c * n_s_sq[near]) >= 1.0
+                    outside = far_out.any() or near_out.any()
                 else:
-                    outside = log_r2 >= 0.0
-                if outside.any():
+                    outside = far_out.any()
+                if outside:
                     raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif g == "lorentz" and curvature is not None:
         _check_curvature(curvature)
@@ -196,6 +198,8 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
         raise ValueError("Expected a 2-D embedding matrix")
     if len(t) == 0:
         return 0.0
+    if t.shape[1] == 0:
+        return 1.0 if len(t) > 1 else 0.0
     raw = t.double().numpy() if t.is_floating_point() else t.numpy()
     if np.issubdtype(raw.dtype, np.floating):
         if decimals > 0:

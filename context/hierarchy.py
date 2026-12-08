@@ -87,6 +87,8 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                 raise ValueError("Taxonomy node IDs must not contain NaN")
             if isinstance(v, Decimal) and v.is_nan():
                 raise ValueError("Taxonomy node IDs must not contain NaN")
+            if isinstance(v, (np.datetime64, np.timedelta64)) and np.isnat(v):
+                raise ValueError("Taxonomy node IDs must not contain NaT")
             if isinstance(v, np.integer):
                 v = int(v)
             elif isinstance(v, np.floating):
@@ -182,6 +184,22 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             root_row = f_map.get(root)
             if root_row is None:
                 raise ValueError(f"Root {root!r} is absent from the taxonomy")
+        elif valid_ids.dtype.kind in ("M", "m"):
+            exp_cls = np.datetime64 if valid_ids.dtype.kind == "M" else np.timedelta64
+            root = _unwrap_scalar(root)
+            if not isinstance(root, exp_cls):
+                raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+            if np.isnat(root):
+                raise ValueError(f"Root {root!r} is absent from the taxonomy")
+            try:
+                common_dt = np.result_type(valid_ids.dtype, np.asarray(root).dtype)
+                v_c = valid_ids.astype(common_dt)
+                r_c = np.asarray(root, dtype=common_dt).item()
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs") from error
+            root_row = int(v_c.searchsorted(r_c))
+            if root_row == len(v_c) or v_c[root_row] != r_c:
+                raise ValueError(f"Root {root!r} is absent from the taxonomy")
         else:
             r_dtype = str(getattr(root, "dtype", ""))
             if "bool" in r_dtype:
@@ -205,6 +223,25 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         parent_rows = np.empty(len(parent_arr), dtype=np.int64)
         child_rows = np.empty(len(child_arr), dtype=np.int64)
         eligible_edge = np.zeros(len(parent_arr), dtype=bool)
+    elif valid_ids.dtype.kind in ("M", "m"):
+        if parent_arr.dtype.kind != valid_ids.dtype.kind or child_arr.dtype.kind != valid_ids.dtype.kind:
+            parent_rows = np.empty(len(parent_arr), dtype=np.int64)
+            child_rows = np.empty(len(child_arr), dtype=np.int64)
+            eligible_edge = np.zeros(len(parent_arr), dtype=bool)
+        else:
+            try:
+                common_dt = np.result_type(valid_ids.dtype, parent_arr.dtype, child_arr.dtype)
+                v_c = valid_ids.astype(common_dt)
+                p_c = parent_arr.astype(common_dt)
+                c_c = child_arr.astype(common_dt)
+            except (TypeError, ValueError, OverflowError):
+                parent_rows = np.empty(len(parent_arr), dtype=np.int64)
+                child_rows = np.empty(len(child_arr), dtype=np.int64)
+                eligible_edge = np.zeros(len(parent_arr), dtype=bool)
+            else:
+                parent_rows = v_c.searchsorted(p_c).clip(max=len(v_c) - 1)
+                child_rows = v_c.searchsorted(c_c).clip(max=len(v_c) - 1)
+                eligible_edge = (~np.isnat(p_c)) & (~np.isnat(c_c)) & (v_c[parent_rows] == p_c) & (v_c[child_rows] == c_c)
     elif (
         valid_ids.dtype.kind == "O"
         or parent_arr.dtype.kind == "O"
@@ -218,7 +255,6 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             )
         )
         or (valid_ids.dtype.kind not in ("i", "u") and (parent_arr.dtype.kind != valid_ids.dtype.kind or child_arr.dtype.kind != valid_ids.dtype.kind))
-        or (valid_ids.dtype.kind in ("M", "m") and (parent_arr.dtype != valid_ids.dtype or child_arr.dtype != valid_ids.dtype))
     ):
         # Exact Python-level type-safe & precision-safe matching (avoids int64/float64 >2^53 collisions, bool coercion & exotic dtype TypeError)
         def _edge_key(x):
@@ -393,6 +429,40 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                 if row is not None:
                     matched_rows.add(row)
             requested_count = len(seen_f)
+            eligible_rows = np.asarray(sorted(matched_rows), dtype=np.int64)
+            eligible_ids = eligible_rows
+            covered = np.intersect1d(below_root, eligible_rows, assume_unique=True)
+        elif valid_ids.dtype.kind in ("M", "m"):
+            exp_cls = np.datetime64 if valid_ids.dtype.kind == "M" else np.timedelta64
+            seen_t = set()
+            matched_rows = set()
+            cast_cache = {}
+            for raw_x in concept_ids:
+                x_dtype = str(getattr(raw_x, "dtype", ""))
+                if "bool" in x_dtype or "complex" in x_dtype:
+                    raise ValueError(f"Incompatible seed ID {raw_x!r} for taxonomy dtype {valid_ids.dtype}")
+                x = _unwrap_scalar(raw_x)
+                if not isinstance(x, exp_cls):
+                    raise ValueError(f"Incompatible seed ID {raw_x!r} for taxonomy dtype {valid_ids.dtype}")
+                if np.isnat(x):
+                    seen_t.add(("nat",))
+                    continue
+                x_arr = np.asarray(x)
+                try:
+                    common_dt = np.result_type(valid_ids.dtype, x_arr.dtype)
+                    x_c = x_arr.astype(common_dt).item()
+                except (TypeError, ValueError, OverflowError):
+                    seen_t.add(("incompat", str(x_arr.dtype), int(x_arr.view(np.int64))))
+                    continue
+                seen_t.add(("val", str(common_dt), int(np.asarray(x_c, dtype=common_dt).view(np.int64))))
+                v_c = cast_cache.get(common_dt)
+                if v_c is None:
+                    v_c = valid_ids.astype(common_dt)
+                    cast_cache[common_dt] = v_c
+                row = int(v_c.searchsorted(x_c))
+                if row < len(v_c) and v_c[row] == x_c:
+                    matched_rows.add(row)
+            requested_count = len(seen_t)
             eligible_rows = np.asarray(sorted(matched_rows), dtype=np.int64)
             eligible_ids = eligible_rows
             covered = np.intersect1d(below_root, eligible_rows, assume_unique=True)

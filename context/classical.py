@@ -503,13 +503,22 @@ def fit_classical(dataset, args, root, stage):
         model = create_embedding(n, d, "euclidean", args.curvature, anchor, args.euclidean_distance_scale)
     origin64 = origin.astype(np.float64)
     ds64 = float(model.distance_scale)
+    had_nonzero = False
+    has_scaled_nonzero = False
     with torch.no_grad(), np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         for start in range(0, n, 32768):
             block = slice(start, start + 32768)
-            scaled = ((points[block].astype(np.float64) - origin64) / ds64).astype(np.float32)
+            diff64 = points[block].astype(np.float64) - origin64
+            if np.any(diff64 != 0.0):
+                had_nonzero = True
+            scaled = (diff64 / ds64).astype(np.float32)
             if not np.isfinite(scaled).all():
                 raise ValueError("Coordinates exceed float32 range after applying euclidean_distance_scale")
+            if np.any(scaled != 0.0):
+                has_scaled_nonzero = True
             model.coordinates()[block].copy_(torch.from_numpy(scaled))
+    if had_nonzero and not has_scaled_nonzero:
+        raise ValueError("Coordinates underflowed to zero after applying euclidean_distance_scale")
     details.update(native_origin=origin.tolist(), numpy_version=np.__version__, scipy_version=scipy.__version__,
                    compute_device=str(args.device) if (parent == "order" and cfg.mode == "vendrov") or (parent == "autoencoder" and cfg.decoder == "cosine_infonce") else "cpu")
     return model.eval(), details

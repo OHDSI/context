@@ -44,10 +44,21 @@ def metadata(model):
 
 
 def save_checkpoint(path, model, args, epoch, losses):
+    clean_losses = []
+    for item in losses[:epoch]:
+        if isinstance(item, (bool, np.bool_)) or str(getattr(item, "dtype", "")) in ("bool", "torch.bool"):
+            raise ValueError(f"Checkpoint loss entries must be numeric, got {item!r}")
+        try:
+            lv = float(item)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"Checkpoint loss entries must be finite floats, got {item!r}") from error
+        if not math.isfinite(lv):
+            raise ValueError(f"Checkpoint loss entries must be finite floats, got {item!r}")
+        clean_losses.append(lv)
     state = {k: getattr(v, "tensor", v).detach().cpu() for k, v in model.state_dict().items()}
     atomic_save({"state_dict": state, "args": {k: str(v) if isinstance(v, Path) else v
                                                for k, v in vars(args).items()},
-                "epoch": epoch, "losses": torch.as_tensor(losses[:epoch]).cpu(),
+                "epoch": epoch, "losses": torch.tensor(clean_losses, dtype=torch.float32),
                 **metadata(model)}, path)
 
 

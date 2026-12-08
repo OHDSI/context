@@ -276,7 +276,7 @@ def walk_coordinates(dataset, args, stage):
             or type(getattr(wv, "vector_size", None)) is not int
             or wv.vector_size != args.embedding_dim
             or type(layer1_size) is not int or layer1_size != args.embedding_dim
-            or type(batch_words) is not int or not (1 <= batch_words <= (1 << 31))
+            or type(batch_words) is not int or not (1 <= batch_words <= 10000)
             or not isinstance(getattr(model, "random", None), np.random.RandomState)
             or isinstance(cbow_mean, bool) or cbow_mean not in (0, 1)
             or not isinstance(shrink_windows, bool)

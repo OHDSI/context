@@ -176,12 +176,17 @@ def _sql_execute(connection, sql_qmark, params=()):
         if isinstance(connection, sqlite3.Connection):
             cur.row_factory = None
         try:
-            cur.execute(sql, params)
+            if params:
+                cur.execute(sql, params)
+            else:
+                cur.execute(sql)
         except BaseException:
             cur.close()
             raise
         return cur, True
-    return connection.execute(sql, params), False
+    if params:
+        return connection.execute(sql, params), False
+    return connection.execute(sql), False
 
 
 def _fetch_column_int64(cursor):
@@ -282,7 +287,12 @@ def sql_omop_taxonomy(
                 is_dec = isinstance(sample, Decimal)
                 # Run numeric equality only for sqlite3 (dynamic typing, never aborts tx) or floating-point columns
                 # (avoids DuckDB/PostgreSQL INT4 & DECIMAL(p,s) ConversionException/NumericValueOutOfRange tx aborts).
-                if is_float or isinstance(connection, sqlite3.Connection):
+                is_sqlite_like = (
+                    isinstance(connection, sqlite3.Connection)
+                    or "sqlite" in type(connection).__module__.lower()
+                    or "sqlite" in str(getattr(getattr(connection, "dialect", None), "name", "")).lower()
+                )
+                if is_float or is_sqlite_like:
                     cur, should_close = _sql_execute(
                         connection,
                         f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE {active_sql} AND concept_id = ?",
@@ -307,7 +317,9 @@ def sql_omop_taxonomy(
                         f"_ctx_r AS (SELECT vocabulary_id, {norm_expr} AS sr FROM {c_tbl} "
                         f"WHERE {active_sql} AND concept_id IS NOT NULL), "
                         f"_ctx_c AS (SELECT vocabulary_id, "
-                        f"CASE WHEN sr LIKE ? THEN RTRIM(RTRIM(sr, '0'), '.') ELSE sr END AS s FROM _ctx_r)"
+                        f"CASE WHEN sr LIKE ? THEN "
+                        f"CASE WHEN RTRIM(RTRIM(sr, '0'), '.') IN ('', '+', '-') THEN '0' ELSE RTRIM(RTRIM(sr, '0'), '.') END "
+                        f"ELSE sr END AS s FROM _ctx_r)"
                     )
                     base_params = ws_params + ("%.%",)
                 else:

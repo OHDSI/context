@@ -88,7 +88,10 @@ def new_stage(destination, identity):
 
 
 def save_progress(stage, model, optimizer, order, negatives, scheduler, stopper, state):
-    payload = {"identity": (stage / "identity").read_text(), "model": {
+    id_path = stage / "identity"
+    if not id_path.is_file():
+        raise ValueError(f"Recovery identity is not a regular file: {id_path}")
+    payload = {"identity": id_path.read_text(), "model": {
         key: getattr(value, "tensor", value).detach() for key, value in model.state_dict().items()},
         "optimizer": optimizer.state_dict(), "order": order.get_state(), "negatives": negatives.bit_generator.state,
         "scheduler": scheduler.state_dict(), "stopper": vars(stopper), "state": state}
@@ -478,13 +481,17 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
 
 
 def publish_file(source, destination):
+    src = Path(source)
+    if not src.is_file():
+        raise ValueError(f"Cannot publish non-regular file: {source}")
+    destination = Path(destination)
     temporary = destination.with_name("." + destination.name + ".pending")
     temporary.unlink(missing_ok=True)
     try:
         try:
-            os.link(source, temporary)
+            os.link(src, temporary)
         except OSError:
-            shutil.copyfile(source, temporary)
+            shutil.copyfile(src, temporary)
         temporary.replace(destination)
     except BaseException:
         temporary.unlink(missing_ok=True)

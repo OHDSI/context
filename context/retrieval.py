@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.spatial.distance import cdist
@@ -325,7 +327,16 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
             bg_n = normalize_geometry(bg)
             lb, rb = left[:, s:e], right[:, s:e]
             if bg_n == "euclidean":
-                dk = _euclidean_cdist(lb, rb)
+                sw = math.sqrt(float(bw))
+                if sw < 1.0:
+                    if sw < 1e-150:
+                        s1 = math.sqrt(sw)
+                        terms.append(_euclidean_cdist((lb * s1) * s1, (rb * s1) * s1))
+                    else:
+                        terms.append(_euclidean_cdist(lb * sw, rb * sw))
+                else:
+                    terms.append(sw * _euclidean_cdist(lb, rb))
+                continue
             elif bg_n == "hyperbolic":
                 c = float(bc)
                 sc = np.sqrt(c)

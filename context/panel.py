@@ -174,7 +174,10 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         for opts in arms.values():
             _validate(opts)
 
+    resolved_root = root
+
     def _prevalidate_graph_and_aux(graph_path_or_obj, *, label_src):
+        nonlocal resolved_root
         g_check = graph_path_or_obj if isinstance(graph_path_or_obj, Graph) else Graph.load(graph_path_or_obj)
         seen_rel = set()
         seen_syn = set()
@@ -194,6 +197,8 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
                     raise ValueError(f"Root {eff_root!r} is absent from graph {opts.graph_id!r}") from error
                 if not any(not isinstance(node, (bool, np.bool_)) and node == target_root for node in nodes):
                     raise ValueError(f"Root {eff_root!r} is absent from graph {opts.graph_id!r}")
+                if root is not None:
+                    resolved_root = target_root
             rel_p = str(extra_relationships) if extra_relationships is not None else opts.extra_relationships
             if rel_p is not None and rel_p not in seen_rel:
                 seen_rel.add(rel_p)
@@ -214,10 +219,14 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
     output.mkdir(parents=True, exist_ok=True)
     with FileLock(output / ".panel.lock"):
         key = output / "panel.identity"
+        panel_json = output / "panel.json"
+        if panel_json.exists() or panel_json.is_symlink():
+            if not panel_json.is_file():
+                raise ValueError(f"Panel summary path is not a regular file: {panel_json}")
         if key.exists() or key.is_symlink():
             if not key.is_file():
                 raise ValueError(f"Panel identity path is not a regular file: {key}")
-        elif any((output / name).exists() for name in (*arms, "panel.json")):
+        elif any((output / name).exists() or (output / name).is_symlink() for name in (*arms, "panel.json")):
             raise ValueError("Use a new output directory or resume an existing identified panel")
         inputs = None
         extraction = None
@@ -242,14 +251,20 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
                               relationship_direction=relationship_direction, snomed_concepts=snomed_concepts)
             options = replace(first, **raw, **policy, concept_id_file=str(concept_ids) if concept_ids is not None else None)
             graph = output / "taxonomy.pkl"
+            had_taxonomy = graph.exists() or graph.is_symlink()
             cached_graph = graph_for_run(options, graph)
-            _prevalidate_graph_and_aux(cached_graph, label_src=graph)
+            try:
+                _prevalidate_graph_and_aux(cached_graph, label_src=graph)
+            except BaseException:
+                if not had_taxonomy:
+                    graph.unlink(missing_ok=True)
+                raise
             extraction, inputs = cached_graph.extraction, cached_graph.source_inputs
             del cached_graph
         graph = Path(graph)
         identity = {"template_sha256": template_sha, "graph_sha256": file_sha(graph), "package_version": version("context")}
         if root is not None:
-            identity["root_node_label"] = root
+            identity["root_node_label"] = resolved_root
         if extra_relationships is not None:
             identity["extra_relationships_sha256"] = file_sha(extra_relationships)
         if synonyms_file is not None:

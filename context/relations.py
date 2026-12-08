@@ -222,7 +222,10 @@ def load_extra_relationships(
         return None
     if isinstance(hub_cap, (bool, np.bool_)) or not isinstance(hub_cap, (int, np.integer)) or int(hub_cap) < 1:
         raise ValueError(f"hub_cap must be a positive integer, got {hub_cap!r}")
+    if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or not (0 <= int(seed) < (1 << 63)):
+        raise ValueError(f"seed must be an integer in [0, 2^63 - 1], got {seed!r}")
     hub_cap = int(hub_cap)
+    seed = int(seed)
     df = _read_delimited(path)
     cols = set(df.columns)
     if "invalid_reason" in cols:

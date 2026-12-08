@@ -49,7 +49,10 @@ def split_edges(dataset, args):
         or not isinstance(raw_vf, (int, float, np.integer, np.floating))
     ):
         raise ValueError("validation_fraction must lie strictly between 0 and 0.5")
-    vf = float(raw_vf)
+    try:
+        vf = float(raw_vf)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("validation_fraction must lie strictly between 0 and 0.5") from error
     if not (0.0 < vf < 0.5):
         raise ValueError("validation_fraction must lie strictly between 0 and 0.5")
     edges = dataset.edges_list.cpu().numpy()
