@@ -7,6 +7,7 @@ all methods operate purely on the supplied `Is a` taxonomy graph with zero overh
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
+from collections.abc import Mapping
 import math
 from pathlib import Path
 import re
@@ -192,13 +193,17 @@ def _read_delimited(path: str | Path) -> pl.DataFrame:
 
 
 def _unwrap_1d_ids(concept_ids):
+    if isinstance(concept_ids, (str, bytes, bytearray, memoryview, Mapping)):
+        raise ValueError(f"concept_ids must be a 1-D sequence of concept IDs, not {type(concept_ids).__name__}")
     ndim = getattr(concept_ids, "ndim", None)
     if ndim is not None and ndim != 1:
         raise ValueError(f"concept_ids must be 1-D, got {ndim}-D input")
     if hasattr(concept_ids, "detach") and hasattr(concept_ids, "cpu") and hasattr(concept_ids, "tolist"):
         raw_cids = concept_ids.detach().cpu().tolist()
     elif isinstance(concept_ids, np.ndarray):
-        raw_cids = concept_ids.tolist()
+        if concept_ids.dtype.kind in ("M", "m"):
+            raise ValueError(f"Temporal concept_ids dtype {concept_ids.dtype} is not supported")
+        raw_cids = [concept_ids[i] for i in range(len(concept_ids))] if concept_ids.dtype.kind == "O" else concept_ids.tolist()
     else:
         try:
             raw_cids = list(concept_ids)
@@ -206,12 +211,25 @@ def _unwrap_1d_ids(concept_ids):
             raise ValueError(f"concept_ids must be an iterable, got {type(concept_ids).__name__}") from error
     out = []
     for cid in raw_cids:
-        c_ndim = getattr(cid, "ndim", None)
-        if c_ndim is not None:
-            if c_ndim != 0:
-                raise ValueError(f"concept_ids elements must be scalars, got {c_ndim}-D element")
-            if hasattr(cid, "item"):
-                cid = cid.item()
+        for _ in range(8):
+            if isinstance(cid, (np.datetime64, np.timedelta64)):
+                raise ValueError(f"Temporal concept_id {cid!r} is not supported")
+            c_ndim = getattr(cid, "ndim", None)
+            if c_ndim is not None:
+                if c_ndim != 0:
+                    raise ValueError(f"concept_ids elements must be scalars, got {c_ndim}-D element")
+                if isinstance(cid, np.ndarray):
+                    if cid.dtype.kind in ("M", "m"):
+                        raise ValueError(f"Temporal concept_id {cid!r} is not supported")
+                    cid = cid.item()
+                elif str(getattr(cid, "dtype", "")).lower().startswith("torch.") and hasattr(cid, "item"):
+                    cid = cid.item()
+                else:
+                    break
+            else:
+                break
+        if isinstance(cid, (np.datetime64, np.timedelta64)) or getattr(cid, "ndim", 0) != 0:
+            raise ValueError(f"Unsupported concept_id element {cid!r}")
         out.append(cid)
     return out
 

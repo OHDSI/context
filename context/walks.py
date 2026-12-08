@@ -51,6 +51,14 @@ class WalkCorpus:
         self.n_primary = adjacency.shape[0] if n_primary is None else int(n_primary)
         self.active = np.flatnonzero(self.degree[: self.n_primary])
         self.args = args
+        if (
+            isinstance(args.seed, (bool, np.bool_, np.timedelta64, np.datetime64))
+            or str(getattr(args.seed, "dtype", "")) in ("bool", "torch.bool")
+            or not isinstance(args.seed, (int, np.integer))
+            or int(args.seed) < 0
+        ):
+            raise ValueError(f"Walk seed must be a non-negative integer, got {args.seed!r}")
+        self.seed = int(args.seed)
         self.cfg = resolve_method_config(args, validate=False) if cfg is None else cfg
         self.lexical_sentences = lexical_sentences or []
         self.use_str = bool(str_tokens or self.lexical_sentences)
@@ -109,7 +117,7 @@ class WalkCorpus:
 
     def __iter__(self):
         offset = self.epoch_offset if self.cfg.fresh_epochs else 0
-        rng = np.random.default_rng(self.args.seed + offset)
+        rng = np.random.default_rng(self.seed + offset)
         use_str = self.use_str
         tokens = self._str_tokens
         for _ in range(self.cfg.walks_per_node):
@@ -257,6 +265,12 @@ def walk_coordinates(dataset, args, stage):
     if checkpoint.is_symlink() or (checkpoint.exists() and not checkpoint.is_file()):
         raise ValueError(f"Walk recovery checkpoint is not a regular file: {checkpoint}")
     if checkpoint.is_file():
+        stage_root = stage.resolve()
+        for sidecar in stage.glob("walk.model.*"):
+            if sidecar.is_symlink() or not sidecar.is_file():
+                raise ValueError(f"Walk recovery sidecar is not a regular file: {sidecar}")
+            if not sidecar.resolve().is_relative_to(stage_root):
+                raise ValueError(f"Walk recovery sidecar escapes stage directory: {sidecar}")
         try:
             model = Word2Vec.load(str(checkpoint))
         except Exception as error:

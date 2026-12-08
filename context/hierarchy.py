@@ -1,4 +1,5 @@
 from decimal import Decimal
+from fractions import Fraction
 import math
 from pathlib import Path
 
@@ -9,15 +10,20 @@ from scipy.sparse.csgraph import breadth_first_order, connected_components
 
 
 def _parse_int_id(value, *, lo: int, hi: int) -> int:
-    if getattr(value, "ndim", 0) != 0:
+    for _ in range(8):
+        if getattr(value, "ndim", 0) != 0:
+            raise ValueError(f"Expected a scalar integer concept ID, got {value!r}")
+        dtype_name = str(getattr(value, "dtype", "")).lower()
+        if "bool" in dtype_name or "complex" in dtype_name or "datetime" in dtype_name or "timedelta" in dtype_name:
+            raise ValueError(f"Expected an integer concept ID, got {value!r}")
+        if isinstance(value, np.ndarray):
+            value = value[()] if value.dtype.kind in ("M", "m") else value.item()
+        elif hasattr(value, "item") and dtype_name.startswith("torch."):
+            value = value.item()
+        else:
+            break
+    if isinstance(value, np.ndarray) or getattr(value, "ndim", 0) != 0 or str(getattr(value, "dtype", "")).lower().startswith("torch."):
         raise ValueError(f"Expected a scalar integer concept ID, got {value!r}")
-    dtype_name = str(getattr(value, "dtype", ""))
-    if "bool" in dtype_name or "complex" in dtype_name or "datetime" in dtype_name or "timedelta" in dtype_name:
-        raise ValueError(f"Expected an integer concept ID, got {value!r}")
-    if isinstance(value, np.ndarray) and value.ndim == 0:
-        value = value[()] if value.dtype.kind in ("M", "m") else value.item()
-    elif hasattr(value, "item") and dtype_name.startswith("torch."):
-        value = value.item()
     if isinstance(value, (bool, np.bool_, complex, np.complexfloating, np.datetime64, np.timedelta64)):
         raise ValueError(f"Expected an integer concept ID, got {value!r}")
     try:
@@ -168,21 +174,26 @@ def _to_polars_id_col(name, arr):
 
 
 def _unwrap_scalar(value):
-    if isinstance(value, (list, tuple, dict, set)) or getattr(value, "ndim", 0) != 0:
+    for _ in range(8):
+        if isinstance(value, (list, tuple, dict, set)) or getattr(value, "ndim", 0) != 0:
+            raise ValueError(f"Expected scalar ID, got {value!r}")
+        dtype_name = str(getattr(value, "dtype", "")).lower()
+        if "complex" in dtype_name:
+            raise ValueError(f"Complex ID is not supported: {value!r}")
+        if isinstance(value, np.ndarray):
+            value = value[()] if value.dtype.kind in ("M", "m") else value.item()
+        elif hasattr(value, "item") and dtype_name.startswith("torch."):
+            value = value.item()
+        else:
+            break
+    if isinstance(value, (list, tuple, dict, set, np.ndarray)) or getattr(value, "ndim", 0) != 0 or str(getattr(value, "dtype", "")).lower().startswith("torch."):
         raise ValueError(f"Expected scalar ID, got {value!r}")
-    dtype_name = str(getattr(value, "dtype", ""))
-    if "complex" in dtype_name:
-        raise ValueError(f"Complex ID is not supported: {value!r}")
-    if isinstance(value, np.ndarray) and value.ndim == 0:
-        value = value[()] if value.dtype.kind in ("M", "m") else value.item()
-    elif hasattr(value, "item") and dtype_name.startswith("torch."):
-        value = value.item()
     if isinstance(value, (complex, np.complexfloating)):
         raise ValueError(f"Complex ID is not supported: {value!r}")
     return value
 
 
-_NUM_TYPES = (int, float, Decimal, np.integer, np.floating)
+_NUM_TYPES = (int, float, Decimal, Fraction, np.integer, np.floating)
 
 
 def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
@@ -502,7 +513,7 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         requested_count = len(covered)
         outside_root = ineligible = 0
     else:
-        if isinstance(concept_ids, (str, bytes, bytearray)):
+        if isinstance(concept_ids, (str, bytes, bytearray, memoryview)):
             raise ValueError("concept_ids must be a 1-D sequence of concept IDs, not a string or bytes")
         cid_ndim = getattr(concept_ids, "ndim", None)
         if cid_ndim is not None and cid_ndim != 1:
@@ -773,7 +784,12 @@ def table_taxonomy(edges, nodes=None, *, id_type="string", seeds=None, root=None
         column = "conceptId" if "conceptId" in seed_table.columns and "id" not in seed_table.columns else "id"
         requested = _ids(seed_table, [column], id_type)[column].to_numpy()
     if root is not None:
-        root = integer_id(root) if id_type == "integer" else str(root)
+        if id_type == "integer":
+            root = integer_id(root)
+        else:
+            if not isinstance(root, (str, np.str_)):
+                raise ValueError(f"String taxonomy root must be a string, got {root!r}")
+            root = str(root)
     selected, retained, summary = select_taxonomy(valid, pairs["parent"].to_numpy(), pairs["child"].to_numpy(),
                                                  requested, root, scope)
     summary.update(edge_source="parent-child table", id_type=id_type)

@@ -90,6 +90,9 @@ def new_stage(destination, identity):
 
 
 def save_progress(stage, model, optimizer, order, negatives, scheduler, stopper, state):
+    stage = Path(stage)
+    if stage.is_symlink() or not stage.is_dir():
+        raise ValueError(f"Recovery stage is not a regular directory: {stage}")
     id_path = stage / "identity"
     if id_path.is_symlink() or not id_path.is_file():
         raise ValueError(f"Recovery identity is not a regular file: {id_path}")

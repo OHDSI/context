@@ -12,17 +12,21 @@ class EarlyStopper:
         self.tolerance = 1e-5
 
     def update(self, loss: float) -> bool:
-        if isinstance(loss, (bool, complex, str, bytes, bytearray, memoryview)):
-            raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
-        if hasattr(loss, "ndim"):
-            if loss.ndim != 0:
+        for _ in range(8):
+            if isinstance(loss, (bool, complex, str, bytes, bytearray, memoryview)):
                 raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
-            dt_str = str(getattr(loss, "dtype", "")).lower()
-            if "bool" in dt_str or "complex" in dt_str or "datetime" in dt_str or "timedelta" in dt_str:
-                raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
-            if hasattr(loss, "item"):
-                loss = loss.item()
-        if isinstance(loss, (bool, complex, str, bytes, bytearray, memoryview)):
+            if hasattr(loss, "ndim"):
+                if loss.ndim != 0:
+                    raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
+                dt_str = str(getattr(loss, "dtype", "")).lower()
+                if "bool" in dt_str or "complex" in dt_str or "datetime" in dt_str or "timedelta" in dt_str:
+                    raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
+                if type(loss).__name__ == "ndarray" or dt_str.startswith("torch."):
+                    loss = loss.item()
+                    continue
+                break
+            break
+        if isinstance(loss, (bool, complex, str, bytes, bytearray, memoryview)) or type(loss).__name__ == "ndarray" or getattr(loss, "ndim", 0) != 0:
             raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
         post_dt = str(getattr(loss, "dtype", "")).lower()
         post_cls = type(loss).__name__.lower()

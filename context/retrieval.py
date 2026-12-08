@@ -14,20 +14,29 @@ def edge_index(edges, num_nodes):
     return result
 
 
+def _unwrap_0d_scalar(value):
+    for _ in range(8):
+        if isinstance(value, np.ndarray) and value.ndim == 0:
+            if value.dtype.kind in ("M", "m"):
+                return value[()]
+            value = value.item()
+        else:
+            break
+    return value
+
+
 def _is_bool_scalar(value) -> bool:
     if isinstance(value, (bool, np.bool_)) or str(getattr(value, "dtype", "")) in ("bool", "torch.bool"):
         return True
-    if isinstance(value, np.ndarray) and value.ndim == 0 and isinstance(value.item(), (bool, np.bool_)):
-        return True
-    return False
+    u = _unwrap_0d_scalar(value)
+    return isinstance(u, (bool, np.bool_)) or str(getattr(u, "dtype", "")) in ("bool", "torch.bool")
 
 
 def _is_complex_scalar(value) -> bool:
     if isinstance(value, (complex, np.complexfloating)) or "complex" in str(getattr(value, "dtype", "")):
         return True
-    if isinstance(value, np.ndarray) and value.ndim == 0 and isinstance(value.item(), (complex, np.complexfloating)):
-        return True
-    return False
+    u = _unwrap_0d_scalar(value)
+    return isinstance(u, (complex, np.complexfloating)) or "complex" in str(getattr(u, "dtype", ""))
 
 
 def _is_temporal_scalar(value) -> bool:
@@ -36,9 +45,8 @@ def _is_temporal_scalar(value) -> bool:
     dt = getattr(value, "dtype", None)
     if getattr(dt, "kind", None) in ("m", "M"):
         return True
-    if isinstance(value, np.ndarray) and value.ndim == 0 and isinstance(value.item(), (np.timedelta64, np.datetime64)):
-        return True
-    return False
+    u = _unwrap_0d_scalar(value)
+    return isinstance(u, (np.timedelta64, np.datetime64)) or getattr(getattr(u, "dtype", None), "kind", None) in ("m", "M")
 
 
 def _finite_real_scalar(value) -> float:
@@ -390,8 +398,9 @@ def _poincare_dist_np(left, right, c):
     log_sc = 0.5 * math.log(float(c))
     with np.errstate(divide="ignore", invalid="ignore", over="ignore", under="ignore"):
         lu, ru = left * sc, right * sc
-        ml = np.maximum(1.0 - np.einsum("ij,ij->i", lu, lu), 1e-15)
-        mr = np.maximum(1.0 - np.einsum("ij,ij->i", ru, ru), 1e-15)
+        tiny_m = float(np.finfo(np.float64).tiny)
+        ml = np.maximum(1.0 - np.einsum("ij,ij->i", lu, lu), tiny_m)
+        mr = np.maximum(1.0 - np.einsum("ij,ij->i", ru, ru), tiny_m)
         denom = np.sqrt(ml)[:, None] * np.sqrt(mr)[None, :]
         d_euc = _euclidean_cdist(left, right)
         nz = (d_euc > 0.0) & np.isfinite(d_euc)
@@ -510,8 +519,7 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
         c_f = float(curvature)
         if c_f < 1e-100 or c_f > 1e100:
             return _poincare_dist_np(left, right, c_f)
-        sc = math.sqrt(c_f)
-        scores = _euclidean_cdist(left * sc, right * sc)
+        scores = _euclidean_cdist(left, right)
         return scores / np.sqrt(right_meta)[None, :]
     if geometry == "lorentz":
         return _lorentz_dist_np(left, right, float(curvature))

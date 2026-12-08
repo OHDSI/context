@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from itertools import islice, repeat
 
 import numpy as np
@@ -22,7 +23,23 @@ class Graph:
         start = time.time()
 
         existing_nodes = {}
-        for source, target, edge_data in hierarchy.iter_rows(named=False):
+        cols = hierarchy.columns
+        s_dt = hierarchy.schema[cols[0]] if len(cols) >= 2 else None
+        t_dt = hierarchy.schema[cols[1]] if len(cols) >= 2 else None
+        if isinstance(s_dt, (pl.Datetime, pl.Duration, pl.Date)) or isinstance(t_dt, (pl.Datetime, pl.Duration, pl.Date)):
+            def _col_vals(series, dt):
+                if isinstance(dt, (pl.Datetime, pl.Duration, pl.Date)):
+                    arr = series.to_numpy()
+                    return [arr[i] for i in range(len(arr))]
+                return series.to_list()
+            rows_iter = zip(
+                _col_vals(hierarchy[cols[0]], s_dt),
+                _col_vals(hierarchy[cols[1]], t_dt),
+                hierarchy[cols[2]].to_list(),
+            )
+        else:
+            rows_iter = hierarchy.iter_rows(named=False)
+        for source, target, edge_data in rows_iter:
             if source not in existing_nodes:
                 source_index = self.full_graph.add_node(source)
                 existing_nodes[source] = source_index
@@ -117,25 +134,41 @@ class Graph:
 
     @staticmethod
     def _unwrap_id_sequence(items):
+        if isinstance(items, (str, bytes, bytearray, memoryview, Mapping)):
+            raise ValueError(f"Expected a 1-D sequence of concept IDs, not {type(items).__name__}")
         ndim = getattr(items, "ndim", None)
         if ndim is not None and ndim != 1:
             raise ValueError(f"Expected a 1-D sequence of concept IDs, got {ndim}-D input")
         if hasattr(items, "detach") and hasattr(items, "cpu") and hasattr(items, "tolist"):
             items = items.detach().cpu().tolist()
         elif isinstance(items, np.ndarray):
-            items = items.tolist()
+            if items.dtype.kind in ("M", "m", "O"):
+                items = [items[i] for i in range(len(items))]
+            else:
+                items = items.tolist()
         try:
             iterator = iter(items)
         except TypeError as error:
             raise ValueError(f"Expected an iterable of concept IDs, got {type(items).__name__}") from error
         out = []
         for x in iterator:
-            x_ndim = getattr(x, "ndim", None)
-            if x_ndim is not None:
-                if x_ndim != 0:
-                    raise ValueError(f"Expected scalar concept ID elements, got {x_ndim}-D element")
-                if hasattr(x, "item"):
-                    x = x.item()
+            for _ in range(8):
+                if isinstance(x, (np.datetime64, np.timedelta64)):
+                    break
+                x_ndim = getattr(x, "ndim", None)
+                if x_ndim is not None:
+                    if x_ndim != 0:
+                        raise ValueError(f"Expected scalar concept ID elements, got {x_ndim}-D element")
+                    if isinstance(x, np.ndarray):
+                        x = x[()] if x.dtype.kind in ("M", "m") else x.item()
+                    elif str(getattr(x, "dtype", "")).lower().startswith("torch.") and hasattr(x, "item"):
+                        x = x.item()
+                    else:
+                        break
+                else:
+                    break
+            if isinstance(x, np.ndarray) or getattr(x, "ndim", 0) != 0:
+                raise ValueError(f"Expected scalar concept ID elements, got {type(x).__name__}")
             if isinstance(x, (np.datetime64, np.timedelta64)):
                 pass
             elif isinstance(x, np.bool_):
@@ -208,8 +241,11 @@ class Graph:
 
     @classmethod
     def _from_taxonomy(cls, table, nodes, summary, name):
-        graph = cls(table.with_columns(pl.lit("subsumes").alias("relation")),
-                    nodes=nodes.tolist() if summary["isolated_nodes"] else ())
+        if summary["isolated_nodes"]:
+            node_items = [nodes[i] for i in range(len(nodes))] if isinstance(nodes, np.ndarray) and nodes.dtype.kind in ("M", "m") else nodes.tolist()
+        else:
+            node_items = ()
+        graph = cls(table.with_columns(pl.lit("subsumes").alias("relation")), nodes=node_items)
         if name != "full":
             graph.subgraph[name] = graph.full_graph.copy()
         graph.extraction = summary

@@ -1,5 +1,6 @@
 import math
 
+import numpy as np
 import torch
 from hypll.optim import RiemannianAdam, RiemannianSGD
 
@@ -11,22 +12,48 @@ from context.model import (
     _div_by_pos_float_safe,
     _is_bool,
     _is_complex,
+    _is_temporal,
     poincare_euc_to_tangent,
     poincare_expmap,
     poincare_project,
     safe_clamp_max,
     safe_clamp_min,
+    validate_product_spec,
 )
+
+
+def _check_opt_float(val, name: str, *, allow_zero: bool = True, upper: float | None = None, strict_upper: bool = False) -> float:
+    if val is None or _is_bool(val) or _is_complex(val) or _is_temporal(val) or getattr(val, "ndim", 0) != 0:
+        raise ValueError(f"{name} must be a finite real scalar, got {val!r}")
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"{name} must be a finite real scalar, got {val!r}") from error
+    if not math.isfinite(out) or (out < 0.0 if allow_zero else out <= 0.0):
+        raise ValueError(f"{name} must be finite and {'non-negative' if allow_zero else 'positive'}, got {val!r}")
+    if upper is not None and (out >= upper if strict_upper else out > upper):
+        raise ValueError(f"{name} out of range, got {val!r}")
+    return out
+
+
+def _check_opt_betas(betas) -> tuple[float, float]:
+    if not isinstance(betas, (tuple, list)) or len(betas) != 2:
+        raise ValueError(f"betas must be a 2-tuple of floats in [0, 1), got {betas!r}")
+    return (
+        _check_opt_float(betas[0], "betas[0]", allow_zero=True, upper=1.0, strict_upper=True),
+        _check_opt_float(betas[1], "betas[1]", allow_zero=True, upper=1.0, strict_upper=True),
+    )
 
 
 class RowWiseSGD(torch.optim.Optimizer):
     def __init__(self, model, lr, *, curvature_damp: bool = False):
+        lr_f = _check_opt_float(lr, "lr", allow_zero=True)
         self.geometry = getattr(model, "geometry", "hyperbolic" if model.curvature is not None else "euclidean")
         self.curvature = model.curvature if self.geometry == "hyperbolic" else None
         self.has_radius_column = bool(getattr(model, "has_radius_column", False))
         self._root_idx = getattr(model, "root_concept_index", None)
         self._curvature_damp = bool(curvature_damp)
-        super().__init__([model.coordinates()], {"lr": lr})
+        super().__init__([model.coordinates()], {"lr": lr_f})
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -331,11 +358,14 @@ class _PoincareProjectedAdam(torch.optim.Optimizer):
         has_radius_column: bool = False,
         curvature_damp: bool = False,
     ):
+        lr_f = _check_opt_float(lr, "lr", allow_zero=True)
+        betas_t = _check_opt_betas(betas)
+        eps_f = _check_opt_float(eps, "eps", allow_zero=False)
         self._curvature = model.curvature
         self._root_idx = getattr(model, "root_concept_index", None)
         self._has_radius = bool(has_radius_column)
         self._curvature_damp = bool(curvature_damp)
-        super().__init__([model.coordinates()], {"lr": lr, "betas": betas, "eps": eps})
+        super().__init__([model.coordinates()], {"lr": lr_f, "betas": betas_t, "eps": eps_f})
 
     def load_state_dict(self, state_dict):
         _restore_lowp_state_dict(self, state_dict)
@@ -463,57 +493,38 @@ class ManifoldAdam(torch.optim.Optimizer):
             curv_val = None
         if geom_n == "product" and prod_spec is None:
             raise ValueError("ManifoldAdam with geometry='product' requires prod_spec")
+        lr_f = _check_opt_float(lr, "lr", allow_zero=True)
+        betas_t = _check_opt_betas(betas)
+        eps_f = _check_opt_float(eps, "eps", allow_zero=False)
         if prod_spec is not None:
-            slices, bgeoms, bcurvs, bweights = prod_spec
-            norm_bgeoms = tuple(normalize_geometry(bg) for bg in bgeoms)
-            norm_bcurvs = []
-            norm_bweights = []
-            for bg, bc, bw in zip(norm_bgeoms, bcurvs, bweights):
-                if bg not in ("euclidean", "hyperbolic", "lorentz"):
-                    raise ValueError(f"Unsupported ManifoldAdam product block geometry {bg!r}")
-                norm_bcurvs.append(_check_curvature(bc, dtype=check_dtype) if bg in ("hyperbolic", "lorentz") else 0.0)
-                if _is_bool(bw) or _is_complex(bw) or getattr(bw, "ndim", 0) != 0:
-                    raise ValueError(f"ManifoldAdam block weight must be finite and positive, got {bw!r}")
-                try:
-                    bw_f = float(bw)
-                except (TypeError, ValueError, OverflowError) as error:
-                    raise ValueError(f"ManifoldAdam block weight must be finite and positive, got {bw!r}") from error
-                if not math.isfinite(bw_f) or bw_f <= 0.0:
-                    raise ValueError(f"ManifoldAdam block weight must be finite and positive, got {bw!r}")
-                norm_bweights.append(bw_f)
-            prod_spec = (tuple(slices), norm_bgeoms, tuple(norm_bcurvs), tuple(norm_bweights))
-        if _is_bool(euc_block_scale) or _is_complex(euc_block_scale) or getattr(euc_block_scale, "ndim", 0) != 0:
-            raise ValueError(f"euc_block_scale must be finite and positive, got {euc_block_scale!r}")
-        try:
-            euc_s = float(euc_block_scale)
-        except (TypeError, ValueError, OverflowError) as error:
-            raise ValueError(f"euc_block_scale must be finite and positive, got {euc_block_scale!r}") from error
-        if not math.isfinite(euc_s) or euc_s <= 0.0:
-            raise ValueError(f"euc_block_scale must be finite and positive, got {euc_block_scale!r}")
-        if clip_grad_norm is not None:
-            if _is_bool(clip_grad_norm) or _is_complex(clip_grad_norm) or getattr(clip_grad_norm, "ndim", 0) != 0:
-                raise ValueError(f"clip_grad_norm must be finite and non-negative, got {clip_grad_norm!r}")
-            try:
-                cgn = float(clip_grad_norm)
-            except (TypeError, ValueError, OverflowError) as error:
-                raise ValueError(f"clip_grad_norm must be finite and non-negative, got {clip_grad_norm!r}") from error
-            if not math.isfinite(cgn) or cgn < 0.0:
-                raise ValueError(f"clip_grad_norm must be finite and non-negative, got {clip_grad_norm!r}")
-        else:
-            cgn = None
+            if not isinstance(prod_spec, (list, tuple)) or len(prod_spec) != 4:
+                raise ValueError("ManifoldAdam prod_spec must be a 4-tuple (slices, geoms, curvs, weights)")
+            coord_w = embedding_param.shape[1] - (1 if has_radius_column else 0) if embedding_param.ndim == 2 else 0
+            slices, bgeoms, bcurvs, bweights = validate_product_spec(*prod_spec, coord_width=coord_w, dtype=check_dtype)
+            prod_spec = (tuple(slices), tuple(bgeoms), tuple(bcurvs), tuple(bweights))
+        euc_s = _check_opt_float(euc_block_scale, "euc_block_scale", allow_zero=False)
+        cgn = None if clip_grad_norm is None else _check_opt_float(clip_grad_norm, "clip_grad_norm", allow_zero=True)
+        max_p_sc = _check_opt_float(max_poincare_scaled, "max_poincare_scaled", allow_zero=False)
+        max_l_sc = None if max_lorentz_scaled is None else _check_opt_float(max_lorentz_scaled, "max_lorentz_scaled", allow_zero=False)
+        if root_idx is not None:
+            if _is_bool(root_idx) or _is_temporal(root_idx) or not isinstance(root_idx, (int, np.integer)):
+                raise ValueError(f"root_idx must be an integer or None, got {root_idx!r}")
+            root_idx = int(root_idx)
+            if embedding_param.ndim == 2 and not (0 <= root_idx < embedding_param.shape[0]):
+                raise ValueError(f"root_idx {root_idx} out of bounds for {embedding_param.shape[0]} rows")
         self._emb_param = embedding_param
         self._geometry = geom_n
         self._curvature = curv_val
         self._prod_spec = prod_spec
         self._riemannian_grad = bool(riemannian_grad)
-        self._max_poincare_scaled = float(max_poincare_scaled)
-        self._max_lorentz_scaled = None if max_lorentz_scaled is None else float(max_lorentz_scaled)
+        self._max_poincare_scaled = max_p_sc
+        self._max_lorentz_scaled = max_l_sc
         self._root_idx = root_idx
         self._clip_grad_norm = cgn
         self._euc_block_scale = euc_s
         self._has_radius = bool(has_radius_column)
         params = [embedding_param] + [p for p in extra_params if p is not embedding_param]
-        super().__init__(params, {"lr": lr, "betas": betas, "eps": eps})
+        super().__init__(params, {"lr": lr_f, "betas": betas_t, "eps": eps_f})
 
     def load_state_dict(self, state_dict):
         _restore_lowp_state_dict(self, state_dict)

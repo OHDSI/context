@@ -70,9 +70,13 @@ def refit_selected(selection_folder, args):
         raise ValueError("output_directory must be a non-empty path")
     if not isinstance(getattr(args, "experiment_id", None), str) or not args.experiment_id:
         raise ValueError("experiment_id must be a non-empty string")
-    if args.graph_file is not None and (not isinstance(args.graph_file, (str, Path)) or "\x00" in str(args.graph_file)):
+    req_graph_file = getattr(args, "graph_file", None)
+    req_concept_map = getattr(args, "concept_map", None)
+    req_device = getattr(args, "device", "cpu")
+    req_resume = getattr(args, "resume", False)
+    if req_graph_file is not None and (not isinstance(req_graph_file, (str, Path)) or "\x00" in str(req_graph_file)):
         raise ValueError("graph_file must be a path string")
-    if getattr(args, "concept_map", None) is not None and (not isinstance(args.concept_map, (str, Path)) or "\x00" in str(args.concept_map)):
+    if req_concept_map is not None and (not isinstance(req_concept_map, (str, Path)) or "\x00" in str(req_concept_map)):
         raise ValueError("concept_map must be a path string")
     if not isinstance(selection_folder, (str, Path)) or not str(selection_folder) or "\x00" in str(selection_folder):
         raise ValueError("selection_folder must be a valid path string")
@@ -109,9 +113,9 @@ def refit_selected(selection_folder, args):
     spec, _ = resolve_method_spec(saved.training_method)
     cfg = resolve_method_config(saved)
     selected = replace(saved, output_directory=args.output_directory, experiment_id=args.experiment_id,
-                       graph_file=args.graph_file or saved.graph_file, edges=None, nodes=None, device=args.device, resume=args.resume,
-                       concept_map=args.concept_map or saved.concept_map, refit_from=None)
-    if args.graph_file is None and (not selected.graph_file or not Path(selected.graph_file).is_file()):
+                       graph_file=req_graph_file or saved.graph_file, edges=None, nodes=None, device=req_device, resume=req_resume,
+                       concept_map=req_concept_map or saved.concept_map, refit_from=None)
+    if req_graph_file is None and (not selected.graph_file or not Path(selected.graph_file).is_file()):
         relative = output_folder(saved, saved.geometry).relative_to(Path(saved.output_directory) / saved.experiment_id)
         if relative.parts:
             idx = len(relative.parts) - 1

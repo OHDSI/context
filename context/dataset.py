@@ -28,10 +28,40 @@ class GraphEdges(Dataset):
     def _set_edges(self, concept_ids, pairs):
         self.concept_ids = concept_ids
         self.num_nodes = len(concept_ids)
-        if len(set(concept_ids)) != self.num_nodes:
+        try:
+            unique_count = len(set(concept_ids))
+        except TypeError as error:
+            raise ValueError(f"Graph node labels must be hashable: {error}") from error
+        if unique_count != self.num_nodes:
             raise ValueError("Graph node labels must be unique")
-        pairs = np.asarray(pairs, dtype=np.int64)
-        if pairs.ndim != 2 or pairs.shape[1] != 2 or (pairs.size and (pairs.min() < 0 or pairs.max() >= self.num_nodes)):
+        if isinstance(pairs, torch.Tensor):
+            if pairs.is_floating_point() or pairs.is_complex() or pairs.dtype == torch.bool:
+                raise ValueError(f"Expected integer edge indices, got dtype {pairs.dtype}")
+            raw_pairs = pairs.detach().cpu().numpy()
+        else:
+            raw_pairs = np.asarray(pairs)
+        if raw_pairs.ndim != 2 or raw_pairs.shape[1] != 2:
+            raise ValueError("Expected edges between existing concept rows")
+        if raw_pairs.size:
+            if raw_pairs.dtype.kind == "O":
+                flat = []
+                for x in raw_pairs.ravel():
+                    if isinstance(x, (bool, np.bool_, np.datetime64, np.timedelta64)) or not isinstance(x, (int, np.integer)):
+                        raise ValueError(f"Expected integer edge indices, got {x!r}")
+                    xi = int(x)
+                    if not (0 <= xi < self.num_nodes):
+                        raise ValueError("Expected edges between existing concept rows")
+                    flat.append(xi)
+                pairs = np.asarray(flat, dtype=np.int64).reshape(-1, 2)
+            elif raw_pairs.dtype.kind not in ("i", "u"):
+                raise ValueError(f"Expected integer edge indices, got dtype {raw_pairs.dtype}")
+            else:
+                if raw_pairs.dtype.kind == "u" and int(raw_pairs.max()) >= self.num_nodes:
+                    raise ValueError("Expected edges between existing concept rows")
+                pairs = np.asarray(raw_pairs, dtype=np.int64)
+        else:
+            pairs = np.empty((0, 2), dtype=np.int64)
+        if pairs.size and (pairs.min() < 0 or pairs.max() >= self.num_nodes):
             raise ValueError("Expected edges between existing concept rows")
         pairs = pairs[pairs[:, 0] != pairs[:, 1]]
         edge_keys = pairs[:, 0] * self.num_nodes + pairs[:, 1]

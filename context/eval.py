@@ -12,6 +12,7 @@ from context.model import (
     _comp_dtype,
     _is_bool,
     _is_complex,
+    _is_temporal,
     _mul_by_pos_float_safe,
     _safe_upcast_lowp,
     lorentz_logmap0,
@@ -146,7 +147,7 @@ def to_linear_features(embeddings: torch.Tensor | dict, geometry: str | None = N
         if ds_raw is None:
             ds_f = 1.0
         else:
-            if _is_bool(ds_raw) or _is_complex(ds_raw) or getattr(ds_raw, "ndim", 0) != 0:
+            if _is_bool(ds_raw) or _is_complex(ds_raw) or _is_temporal(ds_raw) or getattr(ds_raw, "ndim", 0) != 0:
                 raise ValueError("Euclidean distance_scale must be finite and positive")
             try:
                 ds_f = float(ds_raw)
@@ -206,37 +207,81 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
         if decimals > 0:
             arr = raw.copy()
             if decimals <= 22:
-                # 10**decimals is bit-exact in IEEE-754 float64; values >= 2^52 / 10^d already have ULP >= 10^(-d)
-                safe_max = (2.0 ** 52) / (10.0 ** decimals)
-                need_round = np.isfinite(raw) & (np.abs(raw) < safe_max)
+                # 10**decimals is bit-exact in float64; values >= 2^54 / 10^d satisfy ULP > 2*10^(-d) so round(v, d) == v
+                scale = 10.0 ** decimals
+                limit = (2.0 ** 54) / scale
+                need_round = np.isfinite(raw) & (np.abs(raw) < limit)
                 if need_round.any():
-                    arr[need_round] = np.round(raw[need_round], decimals=decimals)
+                    vals = raw[need_round]
+                    scaled = vals * scale
+                    frac = scaled - np.floor(scaled)
+                    near_tie = (np.abs(scaled) >= (2.0 ** 44)) | (np.abs(frac - 0.5) <= 0.004)
+                    rounded = np.round(vals, decimals=decimals)
+                    if near_tie.any():
+                        rounded[near_tie] = np.fromiter(
+                            (round(float(v), decimals) for v in vals[near_tie]),
+                            dtype=np.float64,
+                            count=int(near_tie.sum()),
+                        )
+                    arr[need_round] = rounded
             elif decimals <= 324:
-                # Only tiny values |x| < 2^52 * 10^(-d) have fractional digits at 10^(-d); use exact Decimal quantize
+                # Only tiny values |x| < 2^54 * 10^(-d) can round differently from themselves; CPython float.__round__ uses exact dtoa
                 if decimals <= 300:
-                    limit = (2.0 ** 52) * (10.0 ** (-decimals))
+                    limit = (2.0 ** 54) * (10.0 ** (-decimals))
                 else:
                     s1 = 10.0 ** 150
                     s2 = 10.0 ** (decimals - 150)
-                    limit = ((2.0 ** 52) / s1) / s2
+                    limit = ((2.0 ** 54) / s1) / s2
                 need_round = np.isfinite(raw) & (np.abs(raw) < limit)
                 if need_round.any():
-                    q = Decimal(1).scaleb(-decimals)
                     vals = raw[need_round]
+                    arr[need_round] = np.fromiter(
+                        (round(float(v), decimals) for v in vals),
+                        dtype=np.float64,
+                        count=len(vals),
+                    )
+        elif decimals < 0:
+            neg_d = -decimals
+            if neg_d >= 309:
+                arr = np.where(np.isfinite(raw), 0.0, raw)
+            elif neg_d >= 293:
+                # Every finite float64 has |v| / 10^neg_d < 2^53, so integer quotients fit bit-exactly in float64 without overflow
+                arr = raw.copy()
+                fin = np.isfinite(raw)
+                if fin.any():
+                    vals = raw[fin]
                     with localcontext() as ctx:
                         ctx.prec = 64
-                        arr[need_round] = np.fromiter(
-                            (float(Decimal.from_float(float(v)).quantize(q, rounding=ROUND_HALF_EVEN)) for v in vals),
+                        arr[fin] = np.fromiter(
+                            (float(Decimal.from_float(float(v)).scaleb(decimals).to_integral_value(rounding=ROUND_HALF_EVEN)) for v in vals),
                             dtype=np.float64,
                             count=len(vals),
                         )
-        elif decimals < 0:
-            neg_d = -decimals
-            if neg_d > 308:
-                arr = np.where(np.isfinite(raw), 0.0, raw)
             else:
+                arr = raw.copy()
                 step = 10.0 ** neg_d
-                arr = np.where(np.isfinite(raw), np.round(raw / step), raw)
+                limit = (2.0 ** (53 if neg_d == 292 else 54)) * step
+                need_round = np.isfinite(raw) & (np.abs(raw) < limit)
+                if need_round.any():
+                    vals = raw[need_round]
+                    if neg_d <= 22:
+                        scaled = vals / step
+                        frac = scaled - np.floor(scaled)
+                        near_tie = (np.abs(scaled) >= (2.0 ** 44)) | (np.abs(frac - 0.5) <= 0.004)
+                        rounded = np.round(vals, decimals=decimals)
+                        if near_tie.any():
+                            rounded[near_tie] = np.fromiter(
+                                (round(float(v), decimals) for v in vals[near_tie]),
+                                dtype=np.float64,
+                                count=int(near_tie.sum()),
+                            )
+                        arr[need_round] = rounded
+                    else:
+                        arr[need_round] = np.fromiter(
+                            (round(float(v), decimals) for v in vals),
+                            dtype=np.float64,
+                            count=len(vals),
+                        )
         else:
             arr = np.round(raw, decimals=0)
     else:
@@ -269,6 +314,8 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
 def fast_average_precision(y_true, y_score):
     if y_true.ndim != 1 or y_score.ndim != 1 or y_true.shape != y_score.shape:
         raise ValueError("y_true and y_score must be 1-D tensors with matching lengths")
+    if y_true.is_complex() or y_score.is_complex() or y_score.dtype == torch.bool:
+        raise ValueError(f"Expected real numeric y_score and non-complex y_true, got {y_true.dtype} and {y_score.dtype}")
     if torch.isnan(y_score).any():
         raise ValueError("y_score must not contain NaN values")
     scores, order = y_score.sort(descending=True)

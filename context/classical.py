@@ -444,9 +444,16 @@ def laplacian_coordinates(adjacency, args):
 
 def fit_classical(dataset, args, root, stage):
     _validate_seed(args.seed)
+    if (
+        _is_bool(args.embedding_dim)
+        or isinstance(args.embedding_dim, (np.timedelta64, np.datetime64))
+        or not isinstance(args.embedding_dim, (int, np.integer))
+        or int(args.embedding_dim) < 1
+    ):
+        raise ValueError(f"embedding_dim must be a positive integer, got {args.embedding_dim!r}")
     spec, _ = resolve_method_spec(args.training_method)
     cfg = resolve_method_config(args)
-    parent, method, n, d = spec.name, args.training_method, dataset.num_nodes, args.embedding_dim
+    parent, method, n, d = spec.name, args.training_method, dataset.num_nodes, int(args.embedding_dim)
     if n == 0:
         raise ValueError("A nonempty graph is required")
     if parent == "random":

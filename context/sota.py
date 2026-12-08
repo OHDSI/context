@@ -50,6 +50,7 @@ from context.model import (
     _unit_ball_distance,
     _is_bool,
     _is_complex,
+    _is_temporal,
     _lorentz_half_diff,
     _mul_by_pos_float_safe,
     _safe_l2,
@@ -217,7 +218,7 @@ def _product_global_scale(prod_spec, *, comp_dtype: torch.dtype = torch.float32)
 
 
 def _check_distance_scale(distance_scale) -> float:
-    if distance_scale is None or _is_bool(distance_scale) or _is_complex(distance_scale) or getattr(distance_scale, "ndim", 0) != 0:
+    if distance_scale is None or _is_bool(distance_scale) or _is_complex(distance_scale) or _is_temporal(distance_scale) or getattr(distance_scale, "ndim", 0) != 0:
         raise ValueError("distance_scale must be finite and positive")
     try:
         ds = float(distance_scale)
@@ -412,7 +413,7 @@ def cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: float = 0.
     orig_dtype = torch.result_type(parent, child)
     comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(curvature, dtype=comp_dtype)
-    if _is_bool(aperture) or _is_complex(aperture) or aperture is None or getattr(aperture, "ndim", 0) != 0:
+    if _is_bool(aperture) or _is_complex(aperture) or _is_temporal(aperture) or aperture is None or getattr(aperture, "ndim", 0) != 0:
         raise ValueError("aperture must lie in (0, 1)")
     try:
         aperture = float(aperture)
@@ -528,7 +529,7 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
     orig_dtype = torch.result_type(parent, child)
     comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(curvature, dtype=comp_dtype)
-    if _is_bool(aperture) or _is_complex(aperture) or aperture is None or getattr(aperture, "ndim", 0) != 0:
+    if _is_bool(aperture) or _is_complex(aperture) or _is_temporal(aperture) or aperture is None or getattr(aperture, "ndim", 0) != 0:
         raise ValueError("aperture must lie in (0, 1)")
     try:
         aperture = float(aperture)
@@ -833,7 +834,7 @@ def _stable_logaddexp(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _check_box_param(value, name: str, comp_dtype: torch.dtype, *, mult_bound: float = 1.0) -> float:
-    if value is None or _is_bool(value) or _is_complex(value) or getattr(value, "ndim", 0) != 0:
+    if value is None or _is_bool(value) or _is_complex(value) or _is_temporal(value) or getattr(value, "ndim", 0) != 0:
         raise ValueError(f"{name} must be finite and positive")
     try:
         v = float(value)

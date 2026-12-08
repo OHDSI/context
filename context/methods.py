@@ -1511,42 +1511,67 @@ def resolve_method_config(args: Any, method: str | None = None, *, validate: boo
                     f = valid_fields[cfg_field]
                     values[cfg_field] = _coerce_value(None, getattr(base_cfg, cfg_field), cfg_field, f.type)
                 continue
-            # Unwrap 0-D arrays/tensors safely after rejecting non-scalar / complex / bool / temporal
-            if type(cur_v).__module__ == "numpy" and getattr(cur_v, "ndim", None) == 0:
-                unwrapped = cur_v.item()
-                u_dt = str(getattr(unwrapped, "dtype", "")).lower()
-                u_cls = type(unwrapped).__name__.lower()
-                if (
-                    isinstance(unwrapped, complex)
-                    or "complex" in u_dt or "datetime" in u_dt or "timedelta" in u_dt
-                    or (type(unwrapped).__module__ == "numpy" and u_cls.startswith(("complex", "datetime", "timedelta")))
-                ):
-                    raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) has unsupported type: {cur_v!r}")
-                if isinstance(unwrapped, bool) or (type(unwrapped).__module__ == "numpy" and u_cls in ("bool", "bool_")):
-                    is_bool_cur = True
-                cur_v = unwrapped
-            elif hasattr(cur_v, "item") and cur_dtype.startswith("torch."):
-                unwrapped = cur_v.item()
-                if isinstance(unwrapped, complex):
-                    raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) cannot be complex: {cur_v!r}")
-                if isinstance(unwrapped, bool):
-                    is_bool_cur = True
-                cur_v = unwrapped
-            elif not is_bool_cur and type(cur_v).__module__ == "numpy" and hasattr(cur_v, "dtype"):
-                if cur_v.dtype.kind in ("M", "m"):
-                    raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) has unsupported temporal type: {cur_v!r}")
-                if cur_v.dtype.kind in ("i", "u"):
-                    cur_v = int(cur_v)
-                elif cur_v.dtype.kind == "f":
-                    cur_v = float(cur_v)
+            # Iteratively unwrap 0-D arrays/tensors safely after rejecting non-scalar / complex / bool / temporal
+            for _ in range(8):
+                cur_ndim = getattr(cur_v, "ndim", None)
+                if cur_ndim is not None:
+                    if cur_ndim != 0:
+                        raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) must be a scalar, got {cur_ndim}-D value")
+                    u_dt = str(getattr(cur_v, "dtype", "")).lower()
+                    u_cls = type(cur_v).__name__.lower()
+                    if (
+                        "complex" in u_dt or "datetime" in u_dt or "timedelta" in u_dt
+                        or (type(cur_v).__module__ == "numpy" and u_cls.startswith(("complex", "datetime", "timedelta")))
+                    ):
+                        raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) has unsupported type: {cur_v!r}")
+                    if "bool" in u_dt or (type(cur_v).__module__ == "numpy" and u_cls in ("bool", "bool_")):
+                        is_bool_cur = True
+                    if type(cur_v).__module__ == "numpy" and hasattr(cur_v, "dtype"):
+                        if cur_v.dtype.kind in ("M", "m"):
+                            raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) has unsupported temporal type: {cur_v!r}")
+                        if type(cur_v).__name__ == "ndarray":
+                            cur_v = cur_v.item()
+                            continue
+                        if not is_bool_cur:
+                            if cur_v.dtype.kind in ("i", "u"):
+                                cur_v = int(cur_v)
+                            elif cur_v.dtype.kind == "f":
+                                cur_v = float(cur_v)
+                        break
+                    elif hasattr(cur_v, "item") and u_dt.startswith("torch."):
+                        cur_v = cur_v.item()
+                        continue
+                    else:
+                        raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) has unsupported array type: {cur_v!r}")
+                break
+            if getattr(cur_v, "ndim", 0) != 0 or type(cur_v).__name__ == "ndarray":
+                raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) must be a scalar")
+            u_cls_post = type(cur_v).__name__.lower()
+            if (
+                isinstance(cur_v, complex)
+                or (type(cur_v).__module__ == "numpy" and u_cls_post.startswith(("complex", "datetime", "timedelta")))
+            ):
+                raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) has unsupported type: {cur_v!r}")
+            if isinstance(cur_v, bool) or (type(cur_v).__module__ == "numpy" and u_cls_post in ("bool", "bool_")):
+                is_bool_cur = True
             type_mismatch = (
                 (is_bool_cur and not isinstance(def_v, bool))
                 or (isinstance(def_v, bool) and not is_bool_cur)
                 or (isinstance(def_v, int) and not isinstance(def_v, bool) and not isinstance(cur_v, int))
+                or (isinstance(def_v, float) and (is_bool_cur or not isinstance(cur_v, (int, float))))
+                or (isinstance(def_v, str) and not isinstance(cur_v, str))
             )
-            if type_mismatch or cur_v != def_v or values.get(cfg_field) is None:
+            if type_mismatch or values.get(cfg_field) is None:
                 f = valid_fields[cfg_field]
                 values[cfg_field] = _coerce_value(cur_v, getattr(base_cfg, cfg_field), cfg_field, f.type)
+            else:
+                try:
+                    differs = bool(cur_v != def_v)
+                except Exception as error:
+                    raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) has invalid value {cur_v!r}: {error}") from error
+                if differs:
+                    f = valid_fields[cfg_field]
+                    values[cfg_field] = _coerce_value(cur_v, getattr(base_cfg, cfg_field), cfg_field, f.type)
 
     # Layer 4: unified `--method_params` and `--param key=value` overrides
     overrides = parse_param_overrides(getattr(args, "method_params", None), getattr(args, "param", None))

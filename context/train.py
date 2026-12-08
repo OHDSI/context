@@ -596,7 +596,10 @@ def _train_geometries(args, fixed_rates, selection_identity):
         graph_digest = file_sha(graph_path)
         if selection_identity and selection_identity.get("graph_sha256", graph_digest) != graph_digest:
             raise ValueError("Refit requires the graph used for selection")
-        subgraph = graph.select(args.graph_id)
+        try:
+            subgraph = graph.select(args.graph_id)
+        except KeyError as error:
+            raise ValueError(f"Graph {graph_path} does not contain graph_id {args.graph_id!r}") from error
         spec_run, _ = resolve_method_spec(args.training_method)
         cfg_run = resolve_method_config(args)
         is_direct_contrastive = spec_run.name == "contrastive" and cfg_run.pairs == "direct"

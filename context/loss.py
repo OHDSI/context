@@ -3,11 +3,11 @@ import math
 import torch
 from torch.nn import functional as F
 
-from context.model import _IsolateBadRows, _cast_back_lowp, _is_bool, _is_complex, _safe_upcast_lowp, safe_clamp
+from context.model import _IsolateBadRows, _cast_back_lowp, _is_bool, _is_complex, _is_temporal, _safe_upcast_lowp, safe_clamp
 
 
 def _check_temperature(temperature) -> float:
-    if temperature is None or _is_bool(temperature) or _is_complex(temperature) or getattr(temperature, "ndim", 0) != 0:
+    if temperature is None or _is_bool(temperature) or _is_complex(temperature) or _is_temporal(temperature) or getattr(temperature, "ndim", 0) != 0:
         raise ValueError("Softmax temperature must be finite and positive")
     try:
         t = float(temperature)

@@ -6221,6 +6221,288 @@ def test_audit6_wave14_security_recovery_and_cli(tmp_path):
         recovery._validate_loaded_optimizer(opt_ma)
 
 
+def test_audit6_wave15_math_retrieval_eval_and_guards():
+    """Wave 15 regression: _raw_ball_distance masked d_tiny backward, poincare_mobius_add exterior backward, _poincare_dist_np tiny margins, hyperbolic fast-path underflow, exact collision_rate across all decimals, complex fast_average_precision, sibling timedelta64 guards."""
+    import math
+    import numpy as np
+    from context.eval import collision_rate, fast_average_precision, to_linear_features
+    from context.loss import candidate_loss, safe_infonce_loss
+    from context.model import (
+        create_embedding,
+        pairwise_distance,
+        poincare_expmap,
+        poincare_mobius_add,
+        poincare_project,
+    )
+    from context.optim import ManifoldAdam, RowWiseSGD
+    from context.retrieval import edge_index, rank_neighbors
+    from context.sota import box_intersection, box_log_probability, cone_energy, disk_subsumption_margin, lorentz_cone_energy
+
+    devices = ["cpu", "mps"] if torch.backends.mps.is_available() else ["cpu"]
+    for dev in devices:
+        # 1. _raw_ball_distance backward finite for valid interior point
+        a = torch.tensor([[1e36, 0.0]], dtype=torch.float32, device=dev, requires_grad=True)
+        b = torch.tensor([[1e17, 0.0]], dtype=torch.float32, device=dev, requires_grad=True)
+        d = pairwise_distance(a, b, curvature=1e-35, geometry="hyperbolic")
+        d.sum().backward()
+        assert torch.isfinite(d).all() and torch.isfinite(b.grad).all()
+
+        # 2. poincare_mobius_add exterior near-antipodal backward finite
+        x = torch.tensor([[1e20, 0.0]], dtype=torch.float32, device=dev, requires_grad=True)
+        y = torch.tensor([[-1e20, 1.5e10]], dtype=torch.float32, device=dev, requires_grad=True)
+        out = poincare_mobius_add(x, y, 1.0)
+        out.sum().backward()
+        assert torch.isfinite(out).all() and torch.isfinite(x.grad).all() and torch.isfinite(y.grad).all()
+
+    # 3. _poincare_dist_np preserves open-ball margins in (0, 1e-15) consistently with single c=1.0
+    pts_m = np.array([
+        [0.1, 0.0],
+        [0.0, math.sqrt(1.0 - 8.881784197001252e-16)],   # margin 8.88e-16 < 1e-15 (truly closer)
+        [math.sqrt(1.0 - 1.1102230246251565e-16), 0.0],  # margin 2.22e-16 < 1e-15 (truly farther)
+    ], dtype=np.float64)
+    adj_m = edge_index([[0, 1]], 3)
+    assert rank_neighbors(pts_m, adj_m, [0], curvature=1.0, geometry="hyperbolic")["mean_rank"] == 1.0
+    assert rank_neighbors(pts_m * (2.0 ** 200), adj_m, [0], curvature=2.0 ** -400, geometry="hyperbolic")["mean_rank"] == 1.0
+    assert rank_neighbors(pts_m * (2.0 ** -200), adj_m, [0], curvature=2.0 ** 400, geometry="hyperbolic")["mean_rank"] == 1.0
+    assert rank_neighbors(pts_m, adj_m, [0], geometry="product", block_spec=([(0, 2)], ["hyperbolic"], [1.0], [1.0]))["mean_rank"] == 1.0
+
+    # 4. _block_scores hyperbolic fast path avoids left * sqrt(c) underflow
+    pts_u = np.array([[0.0, 0.0], [1e-280, 0.0], [1.5e-280, 0.0], [1e-270, 0.0]], dtype=np.float64)
+    adj_u = edge_index([(0, 1), (1, 2)], 4)
+    for c_u in (1e-101, 1e-100, 1e-90):
+        r_u = rank_neighbors(pts_u, adj_u, np.array([0, 1]), curvature=c_u, geometry="hyperbolic")
+        assert r_u["mean_rank"] == 1.0 and r_u["macro_average_precision"] == 1.0
+
+    # 5. collision_rate exactness across [2^52/10^d, 2^53/10^d), near-half ties, >22, and negative <= -23
+    assert collision_rate(torch.tensor([[450404998733.32336], [450404998733.3234]], dtype=torch.float64), decimals=4) == 1.0
+    assert collision_rate(torch.tensor([[454863562364420.2], [454863562364420.25]], dtype=torch.float64), decimals=1) == 1.0
+    a_v, b_v, c_v = 450359962737049.125, 450359962737049.0625, 450359962737049.0
+    assert collision_rate(torch.tensor([[a_v], [b_v]], dtype=torch.float64), decimals=1) == 1.0
+    assert collision_rate(torch.tensor([[b_v], [c_v]], dtype=torch.float64), decimals=1) == 0.0
+    assert collision_rate(torch.tensor([[4.5040499873332336e-08], [4.504049987333234e-08]], dtype=torch.float64), decimals=23) == 1.0
+    assert collision_rate(torch.tensor([[5e24], [1e25]], dtype=torch.float64), decimals=-25) == 1.0
+    assert collision_rate(torch.tensor([[5e24], [0.0]], dtype=torch.float64), decimals=-25) == 0.0
+    assert collision_rate(torch.tensor([[1.7e308], [1.0e308]], dtype=torch.float64), decimals=-308) == 0.0
+    assert collision_rate(torch.tensor([[1.7e308], [1.75e308]], dtype=torch.float64), decimals=-308) == 1.0
+
+    # 6. fast_average_precision complex y_score & sibling np.timedelta64(1) scalar guards
+    with pytest.raises(ValueError):
+        fast_average_precision(torch.tensor([1, 0]), torch.tensor([1 + 1j, 2 + 0j]))
+    td1 = np.timedelta64(1)
+    p = torch.nn.Parameter(torch.randn(4, 4))
+    m_e = create_embedding(4, 2, geometry="euclidean")
+    for fn in (
+        lambda: ManifoldAdam(p, lr=td1),
+        lambda: ManifoldAdam(p, betas=(td1, 0.999)),
+        lambda: ManifoldAdam(p, eps=td1),
+        lambda: ManifoldAdam(p, euc_block_scale=td1),
+        lambda: ManifoldAdam(p, clip_grad_norm=td1),
+        lambda: ManifoldAdam(p, max_poincare_scaled=td1),
+        lambda: ManifoldAdam(p, root_idx=td1),
+        lambda: RowWiseSGD(m_e, lr=td1),
+        lambda: safe_infonce_loss(torch.randn(4, 3), td1),
+        lambda: candidate_loss(torch.randn(4, 3), td1),
+        lambda: poincare_project(torch.zeros((2, 2)), 1.0, max_scaled=td1),
+        lambda: poincare_expmap(torch.zeros((2, 2)), torch.zeros((2, 2)), 1.0, step_scale=td1),
+        lambda: disk_subsumption_margin(torch.ones((2, 3)), torch.ones((2, 3)), "euclidean", distance_scale=td1),
+        lambda: box_intersection(torch.zeros((2, 2)), torch.ones((2, 2)), torch.zeros((2, 2)), torch.ones((2, 2)), beta=td1),
+        lambda: box_log_probability(torch.zeros((2, 2)), torch.ones((2, 2)), torch.zeros((2, 2)), torch.ones((2, 2)), temp=td1),
+        lambda: cone_energy(torch.zeros((2, 2)), torch.zeros((2, 2)), 1.0, aperture=td1),
+        lambda: lorentz_cone_energy(torch.zeros((2, 2)), torch.zeros((2, 2)), 1.0, aperture=td1),
+        lambda: to_linear_features(torch.zeros((2, 2)), "euclidean", metadata={"distance_scale": td1}),
+    ):
+        with pytest.raises(ValueError):
+            fn()
+
+
+def test_audit6_wave15_io_unwrapping_plp_and_classical(tmp_path):
+    """Wave 15 regression: temporal/bytes/memoryview unwrapping in export/graph/relations/hierarchy/taxonomy, Graph._from_taxonomy M8[ns], GraphEdges strict edge dtype, PLP pl.Object/non-iterable/memoryview, Fraction in select_taxonomy, table_taxonomy root, save_checkpoint/export_embedding guards, fit_classical embedding_dim."""
+    from fractions import Fraction
+    from types import SimpleNamespace
+    import numpy as np
+    import polars as pl
+    import rustworkx as rx
+    from context import classical, export as cexport, hierarchy, plp, relations
+    from context.dataset import GraphEdges
+    from context.graph import Graph
+    from context.model import create_embedding
+
+    m = create_embedding(2, 4, "euclidean", None, None, 1.0)
+    # 1. export_embedding & save_checkpoint guards
+    for bad_ids in (np.array([10, 20], dtype="m8[ns]"), np.array([10, 20], dtype="M8[ns]"),
+                    b"ab", bytearray(b"ab"), memoryview(b"ab"), "ab"):
+        with pytest.raises(ValueError):
+            cexport.export_embedding(tmp_path / "ex_bad", m, bad_ids, ["a", "b"], 1, write_tsv=False)
+    for bad_labels in (123, "ab", b"ab", memoryview(b"ab"), np.array("a")):
+        with pytest.raises(ValueError):
+            cexport.export_embedding(tmp_path / "ex_bad_lbl", m, [1, 2], bad_labels, 1, write_tsv=False)
+    for bad_losses in (torch.tensor(1.0), np.array(1.0), torch.tensor([[1.0]])):
+        with pytest.raises(ValueError):
+            cexport.save_checkpoint(tmp_path / "ck_bad.pt", m, Args(), 1, bad_losses)
+
+    # 2. Graph._unwrap_id_sequence & Graph._from_taxonomy M8[ns]
+    g = Graph(pl.DataFrame({"parent": [1, 97], "child": [2, 98], "relation": ["r", "r"]}))
+    assert list(g.ancestral_subgraph(np.array([2], dtype="m8[ns]")).nodes()) == []
+    for bad_seq in (b"b", bytearray(b"b"), memoryview(b"b"), "b"):
+        with pytest.raises(ValueError):
+            g.selective_subgraph(bad_seq)
+    arr_ns = np.array([1, 2, 3], dtype="M8[ns]")
+    tbl_ns, ret_ns, summ_ns = hierarchy.select_taxonomy(arr_ns, arr_ns[:1], arr_ns[1:2], None, None, "all")
+    g_ns = Graph._from_taxonomy(tbl_ns, ret_ns, summ_ns, "ancestral")
+    assert g_ns.full_graph.num_nodes() == 3 and g_ns.full_graph.num_edges() == 1
+    assert len(g_ns.ancestral_subgraph(np.array([2], dtype="M8[ns]")).nodes()) == 2
+
+    # 3. relations._unwrap_1d_ids rejects temporal & bytes/str/memoryview
+    rcsv = tmp_path / "rel.csv"
+    rcsv.write_text("source,relation,target\n1,assoc,2\n97,assoc,98\n")
+    for bad_cids in (np.array([1, 2], dtype="m8[ns]"), b"ab", bytearray(b"ab"), memoryview(b"ab"), "12"):
+        with pytest.raises(ValueError):
+            relations.load_extra_relationships(rcsv, bad_cids)
+
+    # 4. GraphEdges strict edge dtype & unhashable nodes
+    rg = rx.PyDiGraph()
+    rg.add_nodes_from([10, 20, 30])
+    rg.add_edge(0, 1, "r")
+    ds = GraphEdges(rg)
+    for bad_edges in (np.array([[False, True]]), np.array([[0.5, 1.9]]),
+                      np.array([[np.timedelta64(0, "D"), np.timedelta64(1, "D")]])):
+        with pytest.raises(ValueError):
+            ds.with_training_edges(bad_edges)
+    rg_bad = rx.PyDiGraph()
+    rg_bad.add_nodes_from([[1], [2]])
+    with pytest.raises(ValueError):
+        GraphEdges(rg_bad)
+
+    # 5. PLP pl.Object columns, non-iterable data, memoryview analysis_ids
+    assert plp.extract_plp_concepts({"conceptId": np.array([10, 20], dtype=object)}) == [10, 20]
+    assert plp.extract_plp_concepts(
+        {"conceptId": np.array([10, 20], dtype=object), "analysisId": np.array([1, 2], dtype=object)},
+        analysis_ids=[1],
+    ) == [10]
+    with pytest.raises(ValueError):
+        plp.extract_plp_concepts(123)
+    with pytest.raises(ValueError):
+        plp.extract_plp_concepts({"conceptId": [10, 20], "analysisId": [49, 12]}, analysis_ids=memoryview(b"12"))
+
+    # 6. hierarchy nested 0-D bool/temporal, Fraction consistency, table_taxonomy root, memoryview seeds
+    def _box0d(val):
+        a = np.empty((), dtype=object)
+        a[()] = val
+        return a
+
+    for bad_int_id in (_box0d(np.array(True)), _box0d(torch.tensor(True)), _box0d(_box0d(np.timedelta64(5, "ns")))):
+        with pytest.raises(ValueError):
+            hierarchy.integer_id(bad_int_id)
+    v_fr = np.array([1, Fraction(3, 2)], dtype=object)
+    _, ret_fr, _ = hierarchy.select_taxonomy(v_fr, np.array([1], dtype=object), np.array([Fraction(3, 2)], dtype=object), None, Fraction(3, 2), "subtree")
+    assert len(ret_fr) == 1
+    ecsv = tmp_path / "e_str.csv"
+    ecsv.write_text("parent,child\nTrue,x\n")
+    with pytest.raises(ValueError):
+        hierarchy.table_taxonomy(ecsv, id_type="string", root=True, scope="subtree")
+    with pytest.raises(ValueError):
+        hierarchy.select_taxonomy(np.array([1, 2]), [1], [2], memoryview(b"\x01\x02"), None, "seeds")
+
+    # 7. fit_classical validates embedding_dim directly
+    for bad_dim in (0, -1, True, np.timedelta64(4, "D")):
+        ns = SimpleNamespace(
+            training_method="fastrp", geometry="euclidean", device="cpu", embedding_dim=bad_dim,
+            seed=1, curvature=0.05, euclidean_root="fixed", euclidean_distance_scale=1.0,
+            batch_size=32, negative_samples=5, directed=False, method_params=None,
+        )
+        with pytest.raises(ValueError):
+            classical.fit_classical(ds, ns, 0, None)
+
+
+def test_audit6_wave15_walks_methods_recovery_stopper_refit(tmp_path):
+    """Wave 15 regression: WalkCorpus np.int32 seed overflow deadlock, walk.model.* sidecar FIFO/symlink guard, missing graph_id ValueError, methods Decimal/Fraction/nested-0d, save_progress symlink/str, stopper nested-0d, refit_selected partial namespace."""
+    from decimal import Decimal
+    from fractions import Fraction
+    import os
+    from types import SimpleNamespace
+    import numpy as np
+    import rustworkx as rx
+    from context import methods as cmethods, recovery, refit, stopper, train as ctrain, walks
+    from context.dataset import GraphEdges
+    from context.graph import Graph
+    from context.model import create_embedding
+
+    # 1. WalkCorpus np.int32(2**31-1) & np.uint32(2**32-1) fresh-epoch seed overflow fixed
+    rg = rx.PyDiGraph()
+    ns = [rg.add_node(f"n{i}") for i in range(5)]
+    for i in range(4):
+        rg.add_edge(ns[i], ns[i + 1], None)
+    ds = GraphEdges(rg, directed=False)
+    for seed_v in (np.int32((1 << 31) - 1), np.uint32((1 << 32) - 1)):
+        st = tmp_path / f"w_{type(seed_v).__name__}"
+        st.mkdir()
+        a_w = Args(training_method="deepwalk", geometry="euclidean", embedding_dim=4,
+                   walk_epochs=2, walks_per_node=2, walk_length=4, walk_window=2,
+                   walk_fresh_epochs=True, seed=seed_v, threads=1)
+        coords, _ = walks.walk_coordinates(ds, a_w, st)
+        assert coords.shape == (5, 4) and np.isfinite(coords).all()
+
+    # 2. walk.model.* sidecar FIFO & symlink rejected before Word2Vec.load
+    for kind in ("fifo", "symlink"):
+        st = tmp_path / f"w_sidecar_{kind}"
+        st.mkdir()
+        (st / "walk.model").write_bytes(b"placeholder")
+        sc = st / "walk.model.wv.vectors.npy"
+        if kind == "fifo":
+            os.mkfifo(sc)
+        else:
+            ext = tmp_path / "ext_vec.npy"
+            ext.write_bytes(b"x")
+            sc.symlink_to(ext)
+        with pytest.raises(ValueError):
+            walks.walk_coordinates(ds, Args(training_method="deepwalk", geometry="euclidean", embedding_dim=4, walk_epochs=1, threads=1), st)
+
+    # 3. train() missing graph_id raises ValueError (not KeyError)
+    ecsv = tmp_path / "g.csv"
+    ecsv.write_text("parent,child\na,b\nb,c\n")
+    gp = tmp_path / "g.pkl"
+    Graph.from_edge_table(ecsv, id_type="string", name="t").save(gp)
+    with pytest.raises(ValueError, match="graph_id"):
+        ctrain.train(Args(graph_file=str(gp), output_directory=str(tmp_path / "out"), experiment_id="e1", graph_id="missing", epochs=1))
+
+    # 4. methods.py Decimal('sNaN'), Decimal('0.5')/Fraction(1,2) for float defaults, and nested 0-D tensor
+    def _box0d(val):
+        a = np.empty((), dtype=object)
+        a[()] = val
+        return a
+
+    for bad_dec in (Decimal("sNaN"), Decimal("0.5"), Fraction(1, 2), _box0d(torch.tensor([0.5, 0.6]))):
+        with pytest.raises(ValueError):
+            cmethods.resolve_method_config(Args(training_method="ancestor", ancestor_decay=bad_dec))
+
+    # 5. recovery.save_progress rejects symlink stage and accepts str stage
+    real_st = tmp_path / "real_st"
+    real_st.mkdir()
+    (real_st / "identity").write_text("id1")
+    sym_st = tmp_path / "sym_st"
+    sym_st.symlink_to(real_st)
+    m_e = create_embedding(3, 2, geometry="euclidean")
+    opt_e = torch.optim.SGD([m_e.coordinates()], lr=0.1)
+    sched_e = torch.optim.lr_scheduler.ReduceLROnPlateau(opt_e)
+    gen_e = torch.Generator().manual_seed(1)
+    rng_e = np.random.default_rng(1)
+    with pytest.raises(ValueError):
+        recovery.save_progress(sym_st, m_e, opt_e, gen_e, rng_e, sched_e, stopper.EarlyStopper(2), {"epoch": 1})
+    recovery.save_progress(str(real_st), m_e, opt_e, gen_e, rng_e, sched_e, stopper.EarlyStopper(2), {"epoch": 1})
+    assert (real_st / "progress.pt").is_file()
+
+    # 6. EarlyStopper rejects doubly-nested 0-D object array holding bool/str/torch.bool
+    es = stopper.EarlyStopper(2)
+    for bad_loss in (_box0d(_box0d(True)), _box0d(_box0d("1.5")), _box0d(_box0d(torch.tensor(True)))):
+        with pytest.raises(ValueError):
+            es.update(bad_loss)
+
+    # 7. refit_selected handles partial SimpleNamespace without AttributeError
+    with pytest.raises(ValueError, match="Selection summary"):
+        refit.refit_selected(tmp_path / "nonexistent_sel", SimpleNamespace(output_directory=str(tmp_path / "rf_out"), experiment_id="rf1"))
+
+
+
 
 
 

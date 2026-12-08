@@ -40,20 +40,29 @@ def scoped_torch_seed(seed: int, device: torch.device | str | None = None):
             torch.cuda.set_rng_state(cuda_state, cuda_idx)
 
 
+def _unwrap_0d(value):
+    for _ in range(8):
+        if isinstance(value, np.ndarray) and value.ndim == 0:
+            if value.dtype.kind in ("M", "m"):
+                return value[()]
+            value = value.item()
+        else:
+            break
+    return value
+
+
 def _is_bool(value) -> bool:
     if isinstance(value, (bool, np.bool_)) or str(getattr(value, "dtype", "")) in ("bool", "torch.bool"):
         return True
-    if isinstance(value, np.ndarray) and value.ndim == 0 and isinstance(value.item(), (bool, np.bool_)):
-        return True
-    return False
+    u = _unwrap_0d(value)
+    return isinstance(u, (bool, np.bool_)) or str(getattr(u, "dtype", "")) in ("bool", "torch.bool")
 
 
 def _is_complex(value) -> bool:
     if isinstance(value, (complex, np.complexfloating)) or "complex" in str(getattr(value, "dtype", "")):
         return True
-    if isinstance(value, np.ndarray) and value.ndim == 0 and isinstance(value.item(), (complex, np.complexfloating)):
-        return True
-    return False
+    u = _unwrap_0d(value)
+    return isinstance(u, (complex, np.complexfloating)) or "complex" in str(getattr(u, "dtype", ""))
 
 
 class _SafeUpcastLowP(torch.autograd.Function):
@@ -211,9 +220,8 @@ def _is_temporal(value) -> bool:
     dt = getattr(value, "dtype", None)
     if getattr(dt, "kind", None) in ("m", "M"):
         return True
-    if isinstance(value, np.ndarray) and value.ndim == 0 and isinstance(value.item(), (np.timedelta64, np.datetime64)):
-        return True
-    return False
+    u = _unwrap_0d(value)
+    return isinstance(u, (np.timedelta64, np.datetime64)) or getattr(getattr(u, "dtype", None), "kind", None) in ("m", "M")
 
 
 def _check_curvature(curvature, *, dtype: torch.dtype | None = None) -> float:
@@ -277,13 +285,20 @@ def _clamp_lowp_open_ball(out: torch.Tensor, c: float) -> torch.Tensor:
 
 def poincare_project(x: torch.Tensor, c: float, max_scaled: float = 0.995) -> torch.Tensor:
     """MPS-, low-precision-, scale-, and overflow-safe open Poincaré ball projection keeping sqrt(c) * ||x|| <= max_scaled."""
+    if _is_bool(max_scaled) or _is_complex(max_scaled) or _is_temporal(max_scaled) or getattr(max_scaled, "ndim", 0) != 0:
+        raise ValueError(f"max_scaled must be a finite positive real scalar, got {max_scaled!r}")
+    try:
+        eff_max_scaled = float(max_scaled)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"max_scaled must be a finite positive real scalar, got {max_scaled!r}") from error
+    if not math.isfinite(eff_max_scaled) or eff_max_scaled <= 0.0:
+        raise ValueError(f"max_scaled must be a finite positive real scalar, got {max_scaled!r}")
     orig_dtype = x.dtype
     x_raw = _safe_upcast_lowp(x)
     if x_raw.shape[-1] == 0:
         return _cast_back_lowp(x_raw, orig_dtype)
     bad = (~torch.isfinite(x_raw.detach())).any(dim=-1, keepdim=True)
     x_c = torch.where(bad, torch.zeros_like(x_raw), x_raw)
-    eff_max_scaled = float(max_scaled)
     if orig_dtype in (torch.float16, torch.bfloat16) and eff_max_scaled < 1.0:
         eff_max_scaled = min(eff_max_scaled, 1.0 - 2.0 * float(torch.finfo(orig_dtype).eps))
     tiny = float(torch.finfo(x_c.dtype).tiny)
@@ -387,7 +402,7 @@ def poincare_mobius_add(x: torch.Tensor, y: torch.Tensor, c: float) -> torch.Ten
     den_eps = 1e-30 if comp_dtype == torch.float64 else 1e-20
     denom_s = safe_clamp_min((mx * my) * inv_sc2 + s_sq_s, den_eps)
     term1 = _div_by_pos_float_safe(((mx * inv_sc) / denom_s) * s_s, sqrt_c)
-    both_out_cancel = over_unit & (mx.detach() <= 0.0) & (my.detach() <= 0.0) & (s_sq_s.detach() <= den_eps)
+    both_out_cancel = over_unit & (mx.detach() <= 0.0) & (my.detach() <= 0.0)
     ratio_t2 = torch.where(both_out_cancel, (s_sq_s / denom_s).detach(), s_sq_s / denom_s)
     term2 = ratio_t2 * x_c
     out_gen = term1 + term2
@@ -433,13 +448,28 @@ def poincare_expmap0(v: torch.Tensor, c: float) -> torch.Tensor:
 
 def poincare_expmap(x: torch.Tensor, v: torch.Tensor, c: float, *, step_scale: float = 1.0, max_scaled: float = 0.995) -> torch.Tensor:
     """MPS-, low-precision-, scale-, and overflow-safe exponential map on B_c^d (exact gradcheck at v=0)."""
+    if _is_bool(step_scale) or _is_complex(step_scale) or _is_temporal(step_scale) or getattr(step_scale, "ndim", 0) != 0:
+        raise ValueError(f"step_scale must be a finite real scalar, got {step_scale!r}")
+    try:
+        step_f = float(step_scale)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"step_scale must be a finite real scalar, got {step_scale!r}") from error
+    if not math.isfinite(step_f):
+        raise ValueError(f"step_scale must be a finite real scalar, got {step_scale!r}")
+    if _is_bool(max_scaled) or _is_complex(max_scaled) or _is_temporal(max_scaled) or getattr(max_scaled, "ndim", 0) != 0:
+        raise ValueError(f"max_scaled must be a finite positive real scalar, got {max_scaled!r}")
+    try:
+        max_sc_f = float(max_scaled)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"max_scaled must be a finite positive real scalar, got {max_scaled!r}") from error
+    if not math.isfinite(max_sc_f) or max_sc_f <= 0.0:
+        raise ValueError(f"max_scaled must be a finite positive real scalar, got {max_scaled!r}")
     orig_dtype = torch.result_type(x, v)
     comp_dtype = _comp_dtype(orig_dtype)
     x_raw = _safe_upcast_lowp(x).to(comp_dtype)
     v_raw = _safe_upcast_lowp(v).to(comp_dtype)
     if x_raw.shape[-1] == 0:
         return _cast_back_lowp(x_raw + 0.0 * v_raw, orig_dtype)
-    step_f = float(step_scale)
     if step_f == 0.0:
         x_b, _ = torch.broadcast_tensors(x_raw, v_raw)
         bad_x = (~torch.isfinite(x_b.detach())).any(dim=-1, keepdim=True)
@@ -578,7 +608,9 @@ def _raw_ball_distance(raw_chord, left_margin, right_margin, curvature):
     s_raw = unit_chord / denom
     tiny_thr = 1e-8 if raw_chord.dtype == torch.float64 else 1e-4
     is_tiny = s_raw.detach() < tiny_thr
-    d_tiny = 2.0 * (raw_chord / denom)
+    rc_t = torch.where(is_tiny, raw_chord, torch.zeros_like(raw_chord))
+    dn_t = torch.where(is_tiny, denom, torch.ones_like(denom))
+    d_tiny = 2.0 * (rc_t / dn_t)
     d_gen = _unit_ball_distance(torch.where(is_tiny, torch.zeros_like(unit_chord), unit_chord), left_margin, right_margin, curvature, unit_scale=False)
     return torch.where(is_tiny, d_tiny, d_gen)
 

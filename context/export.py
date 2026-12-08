@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 import hashlib
 import json
 import math
@@ -52,12 +53,27 @@ def save_checkpoint(path, model, args, epoch, losses):
     ):
         raise ValueError(f"Checkpoint epoch must be a non-negative integer, got {epoch!r}")
     epoch = int(epoch)
-    if isinstance(losses, (str, bytes, bytearray, memoryview)) or not hasattr(losses, "__iter__"):
+    if isinstance(losses, (str, bytes, bytearray, memoryview, Mapping)) or not hasattr(losses, "__iter__"):
         raise ValueError(f"Checkpoint losses must be an iterable of finite floats, got {type(losses).__name__}")
-    losses_seq = list(losses)
+    if hasattr(losses, "ndim") and losses.ndim != 1:
+        raise ValueError(f"Checkpoint losses must be a 1-D sequence of finite floats, got {losses.ndim}-D {type(losses).__name__}")
+    try:
+        losses_seq = list(losses)
+    except TypeError as error:
+        raise ValueError(f"Checkpoint losses must be an iterable of finite floats, got {type(losses).__name__}") from error
     clean_losses = []
     for item in losses_seq[:epoch]:
-        if isinstance(item, (bool, np.bool_, np.datetime64, np.timedelta64)) or str(getattr(item, "dtype", "")) in ("bool", "torch.bool"):
+        for _ in range(8):
+            if hasattr(item, "ndim"):
+                if item.ndim != 0:
+                    raise ValueError(f"Checkpoint loss entries must be scalar floats, got {item!r}")
+                dt_s = str(getattr(item, "dtype", "")).lower()
+                if "bool" in dt_s or "complex" in dt_s or "datetime" in dt_s or "timedelta" in dt_s:
+                    raise ValueError(f"Checkpoint loss entries must be numeric, got {item!r}")
+                item = item.item()
+            else:
+                break
+        if hasattr(item, "ndim") or isinstance(item, (bool, np.bool_, complex, np.complexfloating, np.datetime64, np.timedelta64, str, bytes, bytearray, memoryview)):
             raise ValueError(f"Checkpoint loss entries must be numeric, got {item!r}")
         try:
             lv = float(item)
@@ -117,20 +133,40 @@ def _strict_json_equal(a, b) -> bool:
 
 
 def _unwrap_1d_concept_ids(concept_ids):
-    if isinstance(concept_ids, (torch.Tensor, np.ndarray)):
+    if isinstance(concept_ids, (str, bytes, bytearray, memoryview, Mapping)):
+        raise ValueError(f"concept_ids must be a 1-D sequence of concept IDs, not {type(concept_ids).__name__}")
+    if isinstance(concept_ids, torch.Tensor):
         if concept_ids.ndim != 1:
-            raise ValueError(f"concept_ids must be 1-D, got {concept_ids.ndim}-D {type(concept_ids).__name__}")
-        return concept_ids.detach().cpu().tolist() if isinstance(concept_ids, torch.Tensor) else concept_ids.tolist()
-    try:
-        items = list(concept_ids)
-    except TypeError as error:
-        raise ValueError(f"concept_ids must be an iterable, got {type(concept_ids).__name__}") from error
+            raise ValueError(f"concept_ids must be 1-D, got {concept_ids.ndim}-D Tensor")
+        return concept_ids.detach().cpu().tolist()
+    if isinstance(concept_ids, np.ndarray):
+        if concept_ids.ndim != 1:
+            raise ValueError(f"concept_ids must be 1-D, got {concept_ids.ndim}-D ndarray")
+        if concept_ids.dtype.kind in ("M", "m"):
+            return [concept_ids[i] for i in range(len(concept_ids))]
+        if concept_ids.dtype.kind != "O":
+            return concept_ids.tolist()
+        items = [concept_ids[i] for i in range(len(concept_ids))]
+    else:
+        try:
+            items = list(concept_ids)
+        except TypeError as error:
+            raise ValueError(f"concept_ids must be an iterable, got {type(concept_ids).__name__}") from error
     out = []
     for x in items:
+        for _ in range(8):
+            if isinstance(x, torch.Tensor):
+                if x.ndim != 0:
+                    raise ValueError(f"concept_ids elements must be scalars, got {x.ndim}-D element")
+                x = x.item()
+            elif isinstance(x, np.ndarray):
+                if x.ndim != 0:
+                    raise ValueError(f"concept_ids elements must be scalars, got {x.ndim}-D element")
+                x = x[()] if x.dtype.kind in ("M", "m") else x.item()
+            else:
+                break
         if isinstance(x, (torch.Tensor, np.ndarray)):
-            if x.ndim != 0:
-                raise ValueError(f"concept_ids elements must be scalars, got {x.ndim}-D element")
-            x = x.item()
+            raise ValueError("concept_ids elements must be scalars")
         out.append(x)
     return out
 
@@ -400,7 +436,14 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
         if "payload_sha256" in provenance:
             raise ValueError("provenance cannot override reserved key 'payload_sha256'")
     concept_ids = _unwrap_1d_concept_ids(concept_ids)
-    labels = list(labels)
+    if isinstance(labels, (str, bytes, bytearray, memoryview, Mapping)) or not hasattr(labels, "__iter__"):
+        raise ValueError(f"labels must be a 1-D sequence of display labels, not {type(labels).__name__}")
+    if hasattr(labels, "ndim") and labels.ndim != 1:
+        raise ValueError(f"labels must be 1-D, got {labels.ndim}-D {type(labels).__name__}")
+    try:
+        labels = list(labels)
+    except TypeError as error:
+        raise ValueError(f"labels must be an iterable of display labels, got {type(labels).__name__}") from error
     values = model.coordinates().detach().cpu().contiguous()
     info = metadata(model)
     root = model.root_concept_index

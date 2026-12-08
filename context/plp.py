@@ -25,15 +25,20 @@ import polars as pl
 
 
 def _integer_id(value, field):
-    if getattr(value, "ndim", 0) != 0:
+    for _ in range(8):
+        if getattr(value, "ndim", 0) != 0:
+            raise ValueError(f"Invalid {field}")
+        dtype_name = str(getattr(value, "dtype", "")).lower()
+        if "bool" in dtype_name or "complex" in dtype_name or "datetime" in dtype_name or "timedelta" in dtype_name:
+            raise ValueError(f"Expected a nonnegative integer for {field}")
+        if isinstance(value, np.ndarray):
+            value = value[()] if value.dtype.kind in ("M", "m") else value.item()
+        elif hasattr(value, "item") and dtype_name.startswith("torch."):
+            value = value.item()
+        else:
+            break
+    if isinstance(value, np.ndarray) or getattr(value, "ndim", 0) != 0 or str(getattr(value, "dtype", "")).lower().startswith("torch."):
         raise ValueError(f"Invalid {field}")
-    dtype_name = str(getattr(value, "dtype", ""))
-    if "bool" in dtype_name or "complex" in dtype_name or "datetime" in dtype_name or "timedelta" in dtype_name:
-        raise ValueError(f"Expected a nonnegative integer for {field}")
-    if isinstance(value, np.ndarray) and value.ndim == 0:
-        value = value[()] if value.dtype.kind in ("M", "m") else value.item()
-    elif hasattr(value, "item") and dtype_name.startswith("torch."):
-        value = value.item()
     if isinstance(value, (np.datetime64, np.timedelta64)):
         raise ValueError(f"Expected a nonnegative integer for {field}")
     if isinstance(value, (bytes, bytearray)):
@@ -309,7 +314,21 @@ def _table_concepts(table, analysis_ids):
         analysis_col = col_map["analysisid"]
         analysis = pl.col(analysis_col)
         col_dtype = schema[analysis_col]
-        if not col_dtype.is_numeric():
+        if col_dtype == pl.Object:
+            aid_set = set(analysis_ids)
+            try:
+                df_obj = table.select(pl.col(concept_col), pl.col(analysis_col)).collect()
+            except _pl_panic as error:
+                raise ValueError(f"Could not evaluate PLP table: {error}") from error
+            matched = []
+            for cid_v, aid_v in zip(df_obj[concept_col].to_list(), df_obj[analysis_col].to_list()):
+                if aid_v is None or (isinstance(aid_v, (float, np.floating)) and math.isnan(float(aid_v))) or (isinstance(aid_v, Decimal) and aid_v.is_nan()):
+                    continue
+                if _integer_id(aid_v, "analysisId") in aid_set:
+                    if cid_v is not None:
+                        matched.append(cid_v)
+            return _mapped_ids(matched)
+        elif not col_dtype.is_numeric():
             analysis = analysis.cast(pl.String)
             analysis_ids = [str(i) for i in analysis_ids]
             table = table.filter(analysis.is_in(analysis_ids))
@@ -333,7 +352,7 @@ def _table_concepts(table, analysis_ids):
         else:
             table = table.filter(analysis.is_in(analysis_ids))
     expr = pl.col(concept_col).drop_nulls()
-    if not isinstance(schema[concept_col], pl.Decimal):
+    if not isinstance(schema[concept_col], (pl.Decimal, pl.Object)):
         expr = expr.unique()
     try:
         series = table.select(expr).collect().to_series()
@@ -346,7 +365,12 @@ def _sources(data):
     if isinstance(data, (str, PathLike, Mapping, pl.DataFrame, pl.LazyFrame,
                          sqlite3.Connection, duckdb.DuckDBPyConnection)) or hasattr(data, "__dataframe__"):
         return [data]
-    return list(data)
+    if isinstance(data, (bytes, bytearray, memoryview)) or not hasattr(data, "__iter__"):
+        raise ValueError(f"Expected a PLP source or iterable of sources, got {type(data).__name__}")
+    try:
+        return list(data)
+    except TypeError as error:
+        raise ValueError(f"Expected a PLP source or iterable of sources, got {type(data).__name__}") from error
 
 
 def extract_plp_concepts(data, analysis_ids=None, root_concept_id=None, *, allow_partial=False):
@@ -354,7 +378,7 @@ def extract_plp_concepts(data, analysis_ids=None, root_concept_id=None, *, allow
     if analysis_ids is not None:
         aid_dtype = str(getattr(analysis_ids, "dtype", ""))
         if (
-            isinstance(analysis_ids, (bool, np.bool_, complex, np.complexfloating, np.datetime64, np.timedelta64))
+            isinstance(analysis_ids, (bool, np.bool_, complex, np.complexfloating, np.datetime64, np.timedelta64, memoryview))
             or "bool" in aid_dtype or "complex" in aid_dtype or "datetime" in aid_dtype or "timedelta" in aid_dtype
         ):
             raise ValueError(f"Expected an integer analysisId, got {analysis_ids!r}")

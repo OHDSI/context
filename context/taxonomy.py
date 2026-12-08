@@ -85,7 +85,7 @@ def omop_taxonomy(concept_file, relationship_file, concept_ids, root, scope, voc
     except pl.exceptions.PolarsError as error:
         raise ValueError(f"Could not read OMOP relationships from {relationship_file}: {error}") from error
     if concept_ids is not None:
-        if isinstance(concept_ids, (str, bytes, bytearray)):
+        if isinstance(concept_ids, (str, bytes, bytearray, memoryview)):
             raise ValueError("concept_ids must be a 1-D sequence of concept IDs, not a string or bytes")
         cid_ndim = getattr(concept_ids, "ndim", None)
         if cid_ndim is not None and cid_ndim != 1:
@@ -244,7 +244,7 @@ def sql_omop_taxonomy(
         if not isinstance(vocabulary_id, str) or not vocabulary_id.strip():
             raise ValueError("vocabulary_id must be a non-empty string")
     if concept_ids is not None:
-        if isinstance(concept_ids, (str, bytes, bytearray)):
+        if isinstance(concept_ids, (str, bytes, bytearray, memoryview)):
             raise ValueError("concept_ids must be a 1-D sequence of concept IDs, not a string or bytes")
         cid_ndim = getattr(concept_ids, "ndim", None)
         if cid_ndim is not None and cid_ndim != 1:
