@@ -76,5 +76,7 @@ def poincare_original_loss(distances: torch.Tensor, targets: torch.Tensor) -> to
         raise ValueError("Positive and negative targets are required")
     orig_dtype = distances.dtype
     comp = _safe_upcast_lowp(distances)
+    cap = 1e290 if comp.dtype == torch.float64 else 1e25
+    comp = safe_clamp(comp, -cap, cap)
     loss = (F.softplus(comp[targets]).mean() + F.softplus(-comp[~targets]).mean()) / 2
     return _cast_back_lowp(loss, orig_dtype)

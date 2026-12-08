@@ -2503,6 +2503,306 @@ def test_audit6_wave4_walks_recovery_methods_train_refit_and_panel(tmp_path, ric
         walk_coordinates(ds, Args(training_method="deepwalk", geometry="euclidean", embedding_dim=8, walk_epochs=2), wstage)
 
 
+def test_audit6_wave5_math_mps_poincare_cones_boxes(rich_dag, tmp_path):
+    """Audit #6 Wave 5: MPS safe_clamp NaN, cancellation-free Mobius add, extreme cone/box/loss/eval, and high-c SOTA init."""
+    import warnings
+    import numpy as np
+    from context.eval import _check_points, collision_rate, evaluate_mean_rank_and_map
+    from context.loss import poincare_original_loss
+    from context.model import (
+        EuclideanEmbedding,
+        create_embedding,
+        lorentz_to_poincare,
+        poincare_euc_to_tangent,
+        poincare_expmap,
+        poincare_expmap0,
+        poincare_mobius_add,
+        poincare_project,
+        safe_clamp,
+        safe_clamp_max,
+        safe_clamp_min,
+    )
+    from context.optim import RowWiseSGD
+    from context.retrieval import evaluate, rank_neighbors
+    from context.sota import box_intersection, box_log_probability, lorentz_cone_energy
+
+    # 1. MPS safe_clamp NaN preservation (Metal minNum previously swallowed NaN)
+    if torch.backends.mps.is_available():
+        t_nan = torch.tensor([float("nan"), -5.0, 0.5, 5.0], device="mps", dtype=torch.float32)
+        assert torch.isnan(safe_clamp_min(t_nan, 0.0)[0]).item()
+        assert torch.isnan(safe_clamp_max(t_nan, 1.0)[0]).item()
+        assert torch.isnan(safe_clamp(t_nan, 0.0, 1.0)[0]).item()
+        assert safe_clamp(t_nan, 0.0, 1.0)[1:].cpu().tolist() == [0.0, 0.5, 1.0]
+
+    # 2. Cancellation-free poincare_mobius_add, overflow/f16-safe poincare ops & lorentz_to_poincare, RowWiseSGD huge grad
+    x_a = torch.tensor([[0.9999, 0.0]], dtype=torch.float32)
+    assert torch.allclose(poincare_mobius_add(x_a, -x_a, 1.0), torch.zeros_like(x_a), atol=1e-7)
+    assert poincare_mobius_add(x_a, torch.tensor([[-0.9998, 0.0]]), 1.0)[0, 0].item() > 0.3
+    z16 = torch.zeros((2, 4), dtype=torch.float16)
+    for out in (
+        poincare_project(z16, 1.0), poincare_expmap0(z16, 1.0),
+        poincare_expmap(z16, z16, 1.0), poincare_mobius_add(z16, z16, 1.0),
+        poincare_euc_to_tangent(z16, z16, 1.0),
+    ):
+        assert torch.isfinite(out).all()
+    big_v = torch.tensor([[1e20, 0.0], [3e38, 3e38]], dtype=torch.float32)
+    assert torch.isfinite(poincare_project(big_v, 1.0)).all()
+    assert poincare_expmap0(big_v, 1.0)[0, 0].item() > 0.99
+    assert poincare_expmap(torch.tensor([[0.1, 0.0], [0.1, 0.0]]), big_v, 1.0, step_scale=-20.0)[0, 0].item() < -0.9
+    assert abs(lorentz_to_poincare(torch.tensor([[1e20, 0.0]]), curvature=1.0)[0, 0].item() - 1.0) < 1e-6
+
+    m_p = create_embedding(4, 2, geometry="hyperbolic", curvature=1.0)
+    opt = RowWiseSGD(m_p, lr=20.0)
+    m_p.coordinates().grad = torch.full_like(m_p.coordinates(), 1e38)
+    opt.step()
+    assert torch.isfinite(m_p.coordinates()).all()
+
+    # 3. poincare_original_loss extreme finite values & lorentz_cone_energy extreme f32/f64 + gradcheck
+    for dt, val in ((torch.float32, 2e38), (torch.float64, 1e308)):
+        d_t = torch.tensor([val, -val], dtype=dt, requires_grad=True)
+        lv = poincare_original_loss(d_t, torch.tensor([True, False]))
+        assert torch.isfinite(lv).item()
+        lv.backward()
+        assert torch.isfinite(d_t.grad).all()
+    for dt, r, c in ((torch.float32, 1e19, 10.0), (torch.float32, 1e35, 1.0), (torch.float64, 1e154, 1.0)):
+        p = torch.tensor([[r, 0.0], [0.0, r]], dtype=dt, requires_grad=True)
+        q = torch.tensor([[r * 1.1, r * 0.5], [r, -r]], dtype=dt, requires_grad=True)
+        en = lorentz_cone_energy(p, q, curvature=c, aperture=0.1)
+        assert torch.isfinite(en).all()
+        en.sum().backward()
+        assert torch.isfinite(p.grad).all() and torch.isfinite(q.grad).all()
+
+    # 4. box_intersection / box_log_probability extreme f16/f32 & scalar validation
+    lo_a = torch.tensor([[3500.0, -3500.0]], dtype=torch.float16, requires_grad=True)
+    hi_a = torch.tensor([[3600.0, -3400.0]], dtype=torch.float16, requires_grad=True)
+    lo_b = torch.tensor([[3510.0, -3490.0]], dtype=torch.float16, requires_grad=True)
+    hi_b = torch.tensor([[3590.0, -3410.0]], dtype=torch.float16, requires_grad=True)
+    assert torch.isfinite(box_log_probability(lo_a, hi_a, lo_b, hi_b, beta=0.05, temp=0.25)).all()
+    assert torch.isfinite(box_log_probability(lo_a.float(), hi_a.float(), lo_b.float(), hi_b.float(), beta="0.05", temp="0.25")).all()
+    for bad in ("bad", torch.tensor(1 + 0j), np.array(1 + 0j), np.array(True)):
+        with pytest.raises(ValueError):
+            box_log_probability(lo_a.float(), hi_a.float(), lo_b.float(), hi_b.float(), beta=bad)
+    big_b = torch.tensor([[1e30]], dtype=torch.float32)
+    assert all(torch.isfinite(t).all() for t in box_intersection(big_b, big_b + 1e29, big_b, big_b + 1e29, beta=1e-10))
+
+    # 5. _check_points f16, collision_rate extreme decimals, complex/non-int retrieval & EuclideanEmbedding
+    _check_points(torch.tensor([[500.0, 0.0]], dtype=torch.float16), 1e-6, geometry="hyperbolic")
+    with pytest.raises(ValueError):
+        _check_points(torch.tensor([[1e-4, 0.0]], dtype=torch.float16), 1e10, geometry="hyperbolic")
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        for dec in (309, 400, 1000, -10, -25, -400):
+            assert 0.0 <= collision_rate(torch.tensor([[1.0, 2.0], [1.0, 2.0]]), decimals=dec) <= 1.0
+            assert 0.0 <= collision_rate(torch.tensor([[10, 20], [10, 20]], dtype=torch.int64), decimals=dec) <= 1.0
+        assert not w
+    for bad in (1 + 0j, np.complex128(1 + 0j), torch.tensor(1 + 0j), np.array(1 + 0j), np.array(True)):
+        with pytest.raises(ValueError):
+            EuclideanEmbedding(4, 2, distance_scale=bad)
+    graph_path, _, _ = rich_dag
+    from context.dataset import GraphEmbeddingDataset
+    from context.graph import Graph
+    ds = GraphEmbeddingDataset(Graph.load(str(graph_path)).full_graph)
+    with pytest.raises(ValueError):
+        evaluate_mean_rank_and_map(ds, torch.zeros((ds.num_nodes, 2)), ds.num_nodes, batch_size=1.5, geometry="euclidean")
+    with pytest.raises(ValueError):
+        rank_neighbors(np.zeros((ds.num_nodes, 2)), ds.adjacency(False), np.array([0]), geometry="euclidean", batch_size=1.5)
+    with pytest.raises(ValueError):
+        evaluate(np.zeros((ds.num_nodes, 2)), "euclidean", [(0, 1)], [(0, 1)], np.array([0]), distance_scale=torch.tensor(1 + 0j))
+
+    # 6. High-curvature Poincaré & product SOTA init stays strictly inside open ball without boundary collapse
+    for meth, geom, gprm, prm in (
+        ("contrastive", "poincare", [], ["pairs=transitive", "init_mode=random", "landmarks=6"]),
+        ("dual_context", "poincare", [], ["landmarks=6"]),
+        ("disks", "poincare", [], ["init_mode=random", "landmarks=6"]),
+        ("dual_context", "product", ["blocks=poincare:4@100.0,euclidean:2"], ["landmarks=6"]),
+    ):
+        a = Args(
+            graph_file=str(graph_path), graph_id="full", output_directory=str(tmp_path),
+            experiment_id=f"hc_{meth}_{geom}", training_method=meth, geometry=geom,
+            curvature=100.0, embedding_dim=6, epochs=2, learning_rate=0.01,
+            batch_size=32, negative_samples=4, eval_interval=0, seed=5, write_tsv=False,
+            param=prm, geometry_param=gprm,
+        )
+        train(a)
+        art = load_embedding(output_folder(a, geom) / "embedding.pt")
+        assert torch.isfinite(art["embeddings"]).all()
+
+
+def test_audit6_wave5_io_hierarchy_plp_export_dataset(tmp_path):
+    """Audit #6 Wave 5: hierarchy object/float/0-d guards, PLP 2**63/complex, export float/f16, dataset/controls/landmarks."""
+    import hashlib
+    import numpy as np
+    import rustworkx as rx
+    from context.controls import permute_embedding
+    from context.dataset import GraphEdges, GraphEmbeddingDataset
+    from context.export import export_embedding
+    from context.hierarchy import integer_id, select_taxonomy
+    from context.landmarks import landmark_distances
+    from context.model import EuclideanEmbedding, create_embedding
+    from context.plp import extract_plp_concepts
+
+    # 1. hierarchy 0-d complex/bool & object-dtype [True, 1, 2] preservation
+    for bad in (torch.tensor(1 + 0j), torch.tensor(True), np.array(1 + 0j)):
+        with pytest.raises(ValueError):
+            integer_id(bad)
+    v_obj = np.array([1, 2, 3], dtype=object)
+    _, ret_ids, _ = select_taxonomy(v_obj, np.array([1, 1], dtype=object), np.array([2, 3], dtype=object), [True, 1, 2], 1, "seeds")
+    assert 1 in ret_ids.tolist() and 2 in ret_ids.tolist()
+    v_flt = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    with pytest.raises(ValueError):
+        select_taxonomy(v_flt, np.array([1.0]), np.array([2.0]), [torch.tensor(True)], 1.0, "seeds")
+    with pytest.raises(ValueError):
+        select_taxonomy(v_flt, np.array([1.0]), np.array([2.0]), None, torch.tensor(1 + 0j), "all")
+
+    # 2. PLP np.float64(2**63) & complex analysis_ids
+    with pytest.raises(ValueError):
+        extract_plp_concepts({"conceptId": [np.float64(2**63)]})
+    for bad_aid in (1 + 0j, np.complex128(1 + 0j), torch.tensor(1 + 0j)):
+        with pytest.raises(ValueError):
+            extract_plp_concepts({"conceptId": [1], "analysisId": [1]}, analysis_ids=bad_aid)
+
+    # 3. export float nodes rejected & f16 double-rounding curvature accepted
+    m_e = EuclideanEmbedding(3, 2)
+    export_embedding(tmp_path / "exp_f", m_e, [1, 2, 3], ["a", "b", "c"], 1, write_tsv=False)
+    pt_p = tmp_path / "exp_f" / "embedding.pt"
+    js_p = tmp_path / "exp_f" / "embedding.json"
+    pl_d = torch.load(pt_p, weights_only=True)
+    pl_d["metadata"]["nodes"] = 3.0
+    torch.save(pl_d, pt_p)
+    meta_s = dict(pl_d["metadata"])
+    meta_s["payload_sha256"] = hashlib.sha256(pt_p.read_bytes()).hexdigest()
+    js_p.write_text(json.dumps(meta_s))
+    with pytest.raises(ValueError):
+        load_embedding(pt_p)
+
+    m_h = create_embedding(3, 2, geometry="hyperbolic", curvature=0.05)
+    m_h.to(torch.float16)
+    export_embedding(tmp_path / "exp_h16", m_h, [1, 2, 3], ["a", "b", "c"], 1, write_tsv=False)
+    assert load_embedding(tmp_path / "exp_h16" / "embedding.pt", geometry="hyperbolic", curvature=0.05) is not None
+
+    # 4. dataset seed, MPS sparse adjacency, controls seed, landmarks root/count
+    g = rx.PyDiGraph()
+    g.add_nodes_from([0, 1, 2])
+    g.add_edges_from([(0, 1, None), (1, 2, None)])
+    with pytest.raises(ValueError):
+        GraphEmbeddingDataset(g, seed=True)
+    with pytest.raises(ValueError):
+        GraphEmbeddingDataset(g, seed=-1)
+    if torch.backends.mps.is_available():
+        sp = GraphEdges(g, device=torch.device("mps")).directed_adjacency_matrix
+        assert sp.is_sparse and sp.device.type == "cpu"
+    ds = GraphEmbeddingDataset(g)
+    with pytest.raises(ValueError):
+        landmark_distances(ds, root=True, count=2, seed=1)
+    with pytest.raises(ValueError):
+        landmark_distances(ds, root=0, count=2.5, seed=1)
+    export_embedding(tmp_path / "exp_ok", m_e, [1, 2, 3], ["a", "b", "c"], 1, write_tsv=False)
+    with pytest.raises(ValueError):
+        permute_embedding(tmp_path / "exp_ok" / "embedding.pt", tmp_path / "perm_bad", seed=-1)
+    with pytest.raises(ValueError):
+        permute_embedding(tmp_path / "exp_ok" / "embedding.pt", tmp_path / "perm_bad2", seed=True)
+
+
+def test_audit6_wave5_recovery_cli_methods_refit_panel(rich_dag, tmp_path):
+    """Audit #6 Wave 5: recovery traversal/EarlyStopper/NaN, autoencoder/walks/refit/panel/methods/train validation."""
+    import numpy as np
+    from context.autoencoder import autoencoder_coordinates
+    from context.dataset import GraphEdges
+    from context.export import export_embedding
+    from context.graph import Graph
+    from context.methods import resolve_product_geometry
+    from context.model import EuclideanEmbedding
+    from context.panel import _permutation
+    from context.recovery import recover, save_progress
+    from context.refit import refit_selected
+    from context.stopper import EarlyStopper
+    from context.train import _args_with_defaults, _validate
+
+    # 1. recovery state['kept'] traversal, EarlyStopper actual fields, NaN losses/rates, bad scheduler
+    m_e = EuclideanEmbedding(3, 2)
+    stage = tmp_path / "stage"
+    (stage / "models").mkdir(parents=True)
+    (stage / "identity").write_text("id1")
+    opt_r = torch.optim.SGD(m_e.parameters(), lr=0.1)
+    sch_r = torch.optim.lr_scheduler.ReduceLROnPlateau(opt_r)
+    stp_r = EarlyStopper(patience=5)
+    ord_r = torch.Generator().manual_seed(1)
+    neg_r = np.random.default_rng(1)
+    base_state = {
+        "burn_completed": 0, "losses": [1.0], "rates": [0.1], "records": [{"epoch": 1}],
+        "kept": [(1.0, 1, "m1.pt")], "best_validation": 0.5, "best_epoch": 1, "done": False,
+    }
+    save_progress(stage, m_e, opt_r, ord_r, neg_r, sch_r, stp_r, base_state)
+    assert recover(stage, m_e, opt_r, ord_r, neg_r, sch_r, stp_r)["best_epoch"] == 1
+
+    for mutator in (
+        lambda d: d["state"].__setitem__("kept", [(1.0, 1, "../../evil.pt")]),
+        lambda d: d["stopper"].__setitem__("counter", "bad"),
+        lambda d: d["stopper"].__setitem__("tolerance", float("nan")),
+        lambda d: d["scheduler"].__setitem__("factor", 2.0),
+        lambda d: d["state"].__setitem__("losses", [float("nan")]),
+        lambda d: d["state"].__setitem__("records", [{"no_epoch": 1}]),
+    ):
+        save_progress(stage, m_e, opt_r, ord_r, neg_r, sch_r, stp_r, base_state)
+        p_d = torch.load(stage / "progress.pt", weights_only=True)
+        mutator(p_d)
+        torch.save(p_d, stage / "progress.pt")
+        with pytest.raises(ValueError):
+            recover(stage, m_e, opt_r, ord_r, neg_r, sch_r, stp_r)
+
+    # 2. autoencoder epoch > cfg.epochs rejected
+    graph_path, _, _ = rich_dag
+    ds = GraphEdges(Graph.load(str(graph_path)).full_graph, directed=True)
+    astage = tmp_path / "astage"
+    astage.mkdir()
+    (astage / "identity").write_text("ae_id")
+    torch.save({"identity": "ae_id", "epoch": 99, "model": {}, "optimizer": {}, "rng": {}}, astage / "progress.pt")
+    with pytest.raises(ValueError, match="Malformed autoencoder"):
+        autoencoder_coordinates(ds, Args(training_method="autoencoder", geometry="euclidean", embedding_dim=4, gae_epochs=2), astage)
+
+    # 3. methods & train validation + torch.device / np.bool_ normalization
+    with pytest.raises(ValueError):
+        resolve_product_geometry(Args(geometry="product", embedding_dim=np.array([2, 2])))
+    with pytest.raises(ValueError):
+        resolve_method_config(Args(training_method="diffusion", diffusion_steps=torch.tensor([1, 2])))
+    with pytest.raises(ValueError):
+        resolve_method_config(Args(training_method="hope", katz_beta=0.1 + 0j))
+    a_ok = _args_with_defaults(Args(device=torch.device("cpu"), directed=np.bool_(False)))
+    assert a_ok.device == "cpu" and a_ok.directed is False
+    _validate(a_ok)
+    for bad_a in (
+        Args(geometry="euclidean", geometry_param=0),
+        Args(geometry="euclidean", geometry_param={}),
+        Args(directed="yes"),
+        Args(box_beta=float("nan")),
+        Args(katz_beta=float("inf")),
+        Args(graph_file=123),
+        Args(epochs=np.bool_(True)),
+        Args(training_method="svd", diffusion_steps=torch.tensor([1, 2])),
+    ):
+        with pytest.raises(ValueError):
+            _validate(_args_with_defaults(bad_a))
+
+    # 4. panel _permutation missing payload/keys & refit non-string saved path
+    export_embedding(tmp_path / "p_src", m_e, [1, 2, 3], ["a", "b", "c"], 1, write_tsv=False)
+    p_emb = tmp_path / "p_src" / "embedding.pt"
+    (p_emb.parent / "permutation-none-9").mkdir()
+    with pytest.raises(ValueError, match="Missing embedding payload"):
+        _permutation(p_emb, tmp_path, None, "arm", "euclidean", "abc", {"matching": "none", "seed": 9}, False)
+
+    sel_dir = tmp_path / "bad_sel"
+    sel_dir.mkdir()
+    sel_cfg = vars(Args(output_directory=str(tmp_path), experiment_id="s1", geometry="euclidean", training_method="svd"))
+    sel_cfg["concept_map"] = 12345
+    (sel_dir / "training.json").write_text(json.dumps({
+        "training_scope": "held_out_edge_selection", "settings": sel_cfg,
+        "graph_sha256": "abc", "selected_epoch": None, "learning_rates": [],
+    }))
+    with pytest.raises(ValueError, match="concept_map"):
+        refit_selected(sel_dir, Args(output_directory=str(tmp_path), experiment_id="r1", geometry="euclidean"))
+
+
+
 
 
 

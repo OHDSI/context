@@ -13,15 +13,46 @@ def edge_index(edges, num_nodes):
 
 
 def _is_bool_scalar(value) -> bool:
-    return isinstance(value, (bool, np.bool_)) or str(getattr(value, "dtype", "")) in ("bool", "torch.bool")
+    if isinstance(value, (bool, np.bool_)) or str(getattr(value, "dtype", "")) in ("bool", "torch.bool"):
+        return True
+    if isinstance(value, np.ndarray) and value.ndim == 0 and isinstance(value.item(), (bool, np.bool_)):
+        return True
+    return False
+
+
+def _is_complex_scalar(value) -> bool:
+    if isinstance(value, (complex, np.complexfloating)) or "complex" in str(getattr(value, "dtype", "")):
+        return True
+    if isinstance(value, np.ndarray) and value.ndim == 0 and isinstance(value.item(), (complex, np.complexfloating)):
+        return True
+    return False
+
+
+def _finite_real_scalar(value) -> float:
+    if value is None or _is_bool_scalar(value) or _is_complex_scalar(value) or getattr(value, "ndim", 0) != 0:
+        raise ValueError("Expected a finite real scalar")
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Expected a finite real scalar") from error
+    if not np.isfinite(out):
+        raise ValueError("Expected a finite real scalar")
+    return out
 
 
 def query_rows(adjacency, limit, seed):
-    if _is_bool_scalar(limit) or _is_bool_scalar(seed):
+    if (
+        _is_bool_scalar(limit) or _is_bool_scalar(seed)
+        or not isinstance(limit, (int, np.integer)) or not isinstance(seed, (int, np.integer))
+    ):
         raise ValueError("Query limit and seed must be non-bool integers")
+    limit = int(limit)
+    seed = int(seed)
     eligible = np.flatnonzero(np.diff(adjacency.indptr))
     if limit < 0:
         raise ValueError("Query limit must be nonnegative")
+    if seed < 0:
+        raise ValueError("Query seed must be nonnegative")
     if limit and limit < len(eligible):
         return np.sort(np.random.default_rng(seed).choice(eligible, limit, replace=False))
     return eligible
@@ -156,23 +187,34 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
         raise ValueError("Eligible query rows are required")
     if (
         _is_bool_scalar(batch_size) or _is_bool_scalar(candidate_block)
-        or batch_size < 1 or candidate_block < 1
+        or not isinstance(batch_size, (int, np.integer)) or not isinstance(candidate_block, (int, np.integer))
+        or int(batch_size) < 1 or int(candidate_block) < 1
     ):
         raise ValueError("Ranking block sizes must be positive")
+    batch_size = int(batch_size)
+    candidate_block = int(candidate_block)
     if geometry is None:
         geometry = "hyperbolic" if curvature is not None else "euclidean"
     else:
         geometry = normalize_geometry(geometry)
     aux = None
     if geometry == "hyperbolic":
-        if curvature is None or _is_bool_scalar(curvature) or isinstance(curvature, (complex, np.complexfloating)) or not np.isfinite(curvature) or curvature <= 0:
+        try:
+            curvature = _finite_real_scalar(curvature)
+        except ValueError as error:
+            raise ValueError("Curvature must be finite and positive") from error
+        if curvature <= 0:
             raise ValueError("Curvature must be finite and positive")
         with np.errstate(over="ignore", invalid="ignore"):
             aux = 1.0 - curvature * np.einsum("ij,ij->i", points, points)
         if not np.isfinite(aux).all() or (aux <= 0).any():
             raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif geometry == "lorentz":
-        if curvature is None or _is_bool_scalar(curvature) or isinstance(curvature, (complex, np.complexfloating)) or not np.isfinite(curvature) or curvature <= 0:
+        try:
+            curvature = _finite_real_scalar(curvature)
+        except ValueError as error:
+            raise ValueError("Curvature must be finite and positive") from error
+        if curvature <= 0:
             raise ValueError("Curvature must be finite and positive")
         with np.errstate(over="ignore", invalid="ignore"):
             aux = np.sqrt((1.0 / float(curvature)) + np.einsum("ij,ij->i", points, points))
@@ -189,6 +231,8 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
         ):
             raise ValueError("Product block_spec entries (slices, geoms, curvs, weights) must be non-empty and of equal length")
         norm_slices = []
+        norm_curvs = []
+        norm_weights = []
         for sl, bg, bc, bw in zip(slices, geoms, curvs, weights):
             if not isinstance(sl, (list, tuple)) or len(sl) != 2:
                 raise ValueError(f"Invalid product block slice {sl!r}")
@@ -199,36 +243,57 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
             ):
                 raise ValueError(f"Product block slice {(s, e)!r} is out of bounds for width {points.shape[1]}")
             norm_slices.append((int(s), int(e)))
-            if _is_bool_scalar(bw) or isinstance(bw, (complex, np.complexfloating)) or not np.isfinite(bw) or float(bw) <= 0:
+            try:
+                bw_f = _finite_real_scalar(bw)
+            except ValueError as error:
+                raise ValueError("Product block weights must be finite and positive") from error
+            if bw_f <= 0:
                 raise ValueError("Product block weights must be finite and positive")
+            norm_weights.append(bw_f)
             if not isinstance(bg, str):
                 raise ValueError(f"Unsupported product block geometry {bg!r}")
             bg_n = normalize_geometry(bg)
             if bg_n not in ("euclidean", "hyperbolic", "lorentz"):
                 raise ValueError(f"Unsupported product block geometry {bg!r}")
             if bg_n == "euclidean":
-                if _is_bool_scalar(bc) or isinstance(bc, (complex, np.complexfloating)) or bc is None or not np.isfinite(bc) or float(bc) != 0.0:
+                try:
+                    bc_f = _finite_real_scalar(bc)
+                except ValueError as error:
+                    raise ValueError(f"Euclidean product block curvature must be 0.0, got {bc!r}") from error
+                if bc_f != 0.0:
                     raise ValueError(f"Euclidean product block curvature must be 0.0, got {bc!r}")
+                norm_curvs.append(0.0)
             elif bg_n == "hyperbolic":
-                if _is_bool_scalar(bc) or isinstance(bc, (complex, np.complexfloating)) or bc is None or not np.isfinite(bc) or float(bc) <= 0:
+                try:
+                    bc_f = _finite_real_scalar(bc)
+                except ValueError as error:
+                    raise ValueError("Poincaré product block curvature must be finite and positive") from error
+                if bc_f <= 0:
                     raise ValueError("Poincaré product block curvature must be finite and positive")
+                norm_curvs.append(bc_f)
                 blk = points[:, int(s):int(e)]
                 with np.errstate(over="ignore", invalid="ignore"):
-                    m_blk = 1.0 - float(bc) * np.einsum("ij,ij->i", blk, blk)
+                    m_blk = 1.0 - bc_f * np.einsum("ij,ij->i", blk, blk)
                 if not np.isfinite(m_blk).all() or (m_blk <= 0).any():
                     raise ValueError("Poincaré product block coordinates lie outside the open Poincaré ball")
             elif bg_n == "lorentz":
-                if _is_bool_scalar(bc) or isinstance(bc, (complex, np.complexfloating)) or bc is None or not np.isfinite(bc) or float(bc) <= 0:
+                try:
+                    bc_f = _finite_real_scalar(bc)
+                except ValueError as error:
+                    raise ValueError("Lorentz product block curvature must be finite and positive") from error
+                if bc_f <= 0:
                     raise ValueError("Lorentz product block curvature must be finite and positive")
+                norm_curvs.append(bc_f)
                 blk = points[:, int(s):int(e)]
                 with np.errstate(over="ignore", invalid="ignore"):
-                    t_blk = np.sqrt((1.0 / float(bc)) + np.einsum("ij,ij->i", blk, blk))
+                    t_blk = np.sqrt((1.0 / bc_f) + np.einsum("ij,ij->i", blk, blk))
                 if not np.isfinite(t_blk).all():
                     raise ValueError("Lorentz product block coordinates overflow finite float64 hyperboloid time coordinate")
         sorted_sl = sorted(norm_slices)
         for (_, pe), (cs, _) in zip(sorted_sl, sorted_sl[1:]):
             if pe > cs:
                 raise ValueError(f"Product block_slices must not overlap: {norm_slices!r}")
+        block_spec = (tuple(norm_slices), tuple(geoms), tuple(norm_curvs), tuple(norm_weights))
     elif geometry != "euclidean":
         raise ValueError(f"Unsupported embedding geometry {geometry!r}")
     edge_rank_sum = macro_rank_sum = ap_sum = 0.0
@@ -279,11 +344,11 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
 
 def evaluate(points, geometry, targets, known, queries, curvature=1.0, distance_scale=1.0, *, block_spec=None):
     g = normalize_geometry(geometry)
-    if (
-        g not in ("euclidean", "hyperbolic", "lorentz", "product")
-        or _is_bool_scalar(distance_scale) or isinstance(distance_scale, (complex, np.complexfloating))
-        or distance_scale is None or not np.isfinite(distance_scale) or distance_scale <= 0
-    ):
+    try:
+        ds = _finite_real_scalar(distance_scale)
+    except ValueError as error:
+        raise ValueError("Expected a supported geometry and a positive distance scale") from error
+    if g not in ("euclidean", "hyperbolic", "lorentz", "product") or ds <= 0:
         raise ValueError("Expected a supported geometry and a positive distance scale")
     curv = curvature if g in ("hyperbolic", "lorentz") else None
     return rank_neighbors(points, edge_index(targets, len(points)), queries,

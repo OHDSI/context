@@ -42,12 +42,12 @@ class RowWiseSGD(torch.optim.Optimizer):
                     c_pts, r_pts = points[:, :-1], points[:, -1:]
                     c_val_g, r_val_g = values[:, :-1], values[:, -1:]
                     tangent = poincare_euc_to_tangent(c_pts, c_val_g, c_val)
-                    updated = torch.cat([poincare_expmap(c_pts, -lr * tangent, c_val), r_pts - lr * r_val_g], dim=-1)
+                    updated = torch.cat([poincare_expmap(c_pts, tangent, c_val, step_scale=-lr), r_pts - lr * r_val_g], dim=-1)
                     weights.index_copy_(0, rows, updated)
                 else:
                     points = weights.index_select(0, rows)
                     tangent = poincare_euc_to_tangent(points, values, c_val)
-                    weights.index_copy_(0, rows, poincare_expmap(points, -lr * tangent, c_val))
+                    weights.index_copy_(0, rows, poincare_expmap(points, tangent, c_val, step_scale=-lr))
             else:
                 values = weights.grad
                 if c_val is None:
@@ -56,11 +56,11 @@ class RowWiseSGD(torch.optim.Optimizer):
                     c_pts, r_pts = weights[:, :-1], weights[:, -1:]
                     c_val_g, r_val_g = values[:, :-1], values[:, -1:]
                     tangent = poincare_euc_to_tangent(c_pts, c_val_g, c_val)
-                    weights[:, :-1].copy_(poincare_expmap(c_pts, -lr * tangent, c_val))
+                    weights[:, :-1].copy_(poincare_expmap(c_pts, tangent, c_val, step_scale=-lr))
                     weights[:, -1:].copy_(r_pts - lr * r_val_g)
                 else:
                     tangent = poincare_euc_to_tangent(weights, values, c_val)
-                    weights.copy_(poincare_expmap(weights, -lr * tangent, c_val))
+                    weights.copy_(poincare_expmap(weights, tangent, c_val, step_scale=-lr))
             if self._root_idx is not None:
                 if self.has_radius_column:
                     weights[self._root_idx, :-1].zero_()

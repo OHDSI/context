@@ -9,10 +9,14 @@ from scipy.sparse.csgraph import breadth_first_order, connected_components
 def _parse_int_id(value, *, lo: int, hi: int) -> int:
     if getattr(value, "ndim", 0) != 0:
         raise ValueError(f"Expected a scalar integer concept ID, got {value!r}")
+    dtype_name = str(getattr(value, "dtype", ""))
+    if "bool" in dtype_name or "complex" in dtype_name:
+        raise ValueError(f"Expected an integer concept ID, got {value!r}")
     if isinstance(value, np.ndarray) and value.ndim == 0:
         value = value.item()
-    dtype_name = str(getattr(value, "dtype", ""))
-    if isinstance(value, (bool, np.bool_)) or dtype_name in ("bool", "torch.bool"):
+    elif hasattr(value, "item") and dtype_name.startswith("torch."):
+        value = value.item()
+    if isinstance(value, (bool, np.bool_, complex, np.complexfloating)):
         raise ValueError(f"Expected an integer concept ID, got {value!r}")
     try:
         number = int(value)
@@ -75,11 +79,14 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             if root_row == len(valid_ids) or valid_cmp_r[root_row] != root:
                 raise ValueError(f"Root {root!r} is absent from the taxonomy")
         else:
-            if (
-                getattr(root, "ndim", 0) != 0
-                or isinstance(root, (bool, np.bool_, complex, np.complexfloating))
-                or str(getattr(root, "dtype", "")) in ("bool", "torch.bool")
-            ):
+            r_dtype = str(getattr(root, "dtype", ""))
+            if getattr(root, "ndim", 0) != 0 or "bool" in r_dtype or "complex" in r_dtype:
+                raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+            if isinstance(root, np.ndarray) and root.ndim == 0:
+                root = root.item()
+            elif hasattr(root, "item") and r_dtype.startswith("torch."):
+                root = root.item()
+            if isinstance(root, (bool, np.bool_, complex, np.complexfloating)):
                 raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
             root_row = int(valid_ids.searchsorted(root))
             if root_row == len(valid_ids) or valid_ids[root_row] != root:
@@ -132,7 +139,17 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             requested_count = len(requested)
         elif valid_ids.dtype.kind in ("U", "S", "O"):
             expected_cls = bytes if valid_ids.dtype.kind == "S" else (str if valid_ids.dtype.kind == "U" else None)
-            dedup_raw = list(dict.fromkeys(concept_ids))
+            seen_typed = set()
+            dedup_raw = []
+            for x in concept_ids:
+                try:
+                    tkey = (type(x), x)
+                    if tkey in seen_typed:
+                        continue
+                    seen_typed.add(tkey)
+                except TypeError:
+                    pass
+                dedup_raw.append(x)
             requested_count = len(dedup_raw)
             if expected_cls is not None:
                 same_type = [x for x in dedup_raw if isinstance(x, expected_cls)]
@@ -149,14 +166,18 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             eligible_ids = np.intersect1d(valid_cmp, requested_arr, assume_unique=True)
             covered = np.intersect1d(below_root, valid_cmp.searchsorted(eligible_ids), assume_unique=True)
         else:
-            raw_list = list(concept_ids)
-            for x in raw_list:
-                if (
-                    getattr(x, "ndim", 0) != 0
-                    or isinstance(x, (bool, np.bool_, complex, np.complexfloating))
-                    or str(getattr(x, "dtype", "")) in ("bool", "torch.bool")
-                ):
+            raw_list = []
+            for x in concept_ids:
+                x_dtype = str(getattr(x, "dtype", ""))
+                if getattr(x, "ndim", 0) != 0 or "bool" in x_dtype or "complex" in x_dtype:
                     raise ValueError(f"Incompatible seed ID {x!r} for taxonomy dtype {valid_ids.dtype}")
+                if isinstance(x, np.ndarray) and x.ndim == 0:
+                    x = x.item()
+                elif hasattr(x, "item") and x_dtype.startswith("torch."):
+                    x = x.item()
+                if isinstance(x, (bool, np.bool_, complex, np.complexfloating)):
+                    raise ValueError(f"Incompatible seed ID {x!r} for taxonomy dtype {valid_ids.dtype}")
+                raw_list.append(x)
             requested = np.unique(np.asarray(raw_list, dtype=valid_ids.dtype))
             eligible_ids = np.intersect1d(valid_ids, requested, assume_unique=True)
             covered = np.intersect1d(below_root, valid_ids.searchsorted(eligible_ids), assume_unique=True)

@@ -461,7 +461,8 @@ def resolve_product_geometry(args: Any) -> Tuple[list[tuple[int, int]], list[str
     cfg = ProductGeometryConfig(**merged)
     raw_dim = getattr(args, "embedding_dim", 16)
     if (
-        isinstance(raw_dim, bool)
+        getattr(raw_dim, "ndim", 0) != 0
+        or isinstance(raw_dim, bool)
         or str(getattr(raw_dim, "dtype", "")) in ("bool", "torch.bool")
         or type(raw_dim).__name__ in ("bool", "bool_")
         or not isinstance(raw_dim, int) and not (hasattr(raw_dim, "dtype") and str(raw_dim.dtype).startswith(("int", "uint")))
@@ -1458,9 +1459,14 @@ def resolve_method_config(args: Any, method: str | None = None, *, validate: boo
         if hasattr(args, legacy_attr):
             cur_v = getattr(args, legacy_attr)
             def_v = getattr(default_args, legacy_attr, None)
+            if getattr(cur_v, "ndim", 0) != 0:
+                raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) must be a scalar, got {cur_v!r}")
+            cur_dtype = str(getattr(cur_v, "dtype", ""))
+            if isinstance(cur_v, complex) or "complex" in cur_dtype:
+                raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) cannot be complex: {cur_v!r}")
             is_bool_cur = (
                 isinstance(cur_v, bool)
-                or str(getattr(cur_v, "dtype", "")) in ("bool", "torch.bool")
+                or cur_dtype in ("bool", "torch.bool")
                 or (type(cur_v).__module__ == "numpy" and type(cur_v).__name__ in ("bool", "bool_"))
             )
             if cur_v is None:
@@ -1468,13 +1474,27 @@ def resolve_method_config(args: Any, method: str | None = None, *, validate: boo
                     f = valid_fields[cfg_field]
                     values[cfg_field] = _coerce_value(None, getattr(base_cfg, cfg_field), cfg_field, f.type)
                 continue
-            # Normalize NumPy non-bool integer/float scalars to native Python scalars for _coerce_value
-            if not is_bool_cur and type(cur_v).__module__ == "numpy" and getattr(cur_v, "ndim", 0) == 0:
-                if hasattr(cur_v, "dtype") and cur_v.dtype.kind in ("i", "u"):
+            # Unwrap 0-D arrays/tensors safely after rejecting non-scalar / complex / bool
+            if type(cur_v).__module__ == "numpy" and getattr(cur_v, "ndim", None) == 0:
+                unwrapped = cur_v.item()
+                if isinstance(unwrapped, complex):
+                    raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) cannot be complex: {cur_v!r}")
+                if isinstance(unwrapped, bool):
+                    is_bool_cur = True
+                cur_v = unwrapped
+            elif hasattr(cur_v, "item") and cur_dtype.startswith("torch."):
+                unwrapped = cur_v.item()
+                if isinstance(unwrapped, complex):
+                    raise ValueError(f"Parameter {cfg_field!r} (via {legacy_attr!r}) cannot be complex: {cur_v!r}")
+                if isinstance(unwrapped, bool):
+                    is_bool_cur = True
+                cur_v = unwrapped
+            elif not is_bool_cur and type(cur_v).__module__ == "numpy" and hasattr(cur_v, "dtype"):
+                if cur_v.dtype.kind in ("i", "u"):
                     cur_v = int(cur_v)
-                elif hasattr(cur_v, "dtype") and cur_v.dtype.kind == "f":
+                elif cur_v.dtype.kind == "f":
                     cur_v = float(cur_v)
-            type_mismatch = (is_bool_cur and not isinstance(def_v, bool)) or (isinstance(def_v, bool) and not isinstance(cur_v, bool))
+            type_mismatch = (is_bool_cur and not isinstance(def_v, bool)) or (isinstance(def_v, bool) and not is_bool_cur)
             if type_mismatch or cur_v != def_v or values.get(cfg_field) is None:
                 f = valid_fields[cfg_field]
                 values[cfg_field] = _coerce_value(cur_v, getattr(base_cfg, cfg_field), cfg_field, f.type)

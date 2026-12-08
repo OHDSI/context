@@ -228,10 +228,14 @@ def walk_coordinates(dataset, args, stage):
         if type(epoch_done) is not int or not (0 <= epoch_done <= cfg.epochs):
             raise ValueError(f"Malformed walk recovery checkpoint: {checkpoint}")
         corpus_count = getattr(model, "corpus_count", None)
+        wv_vecs = getattr(getattr(model, "wv", None), "vectors", None)
         if (
             not hasattr(model, "wv") or len(model.wv) == 0
             or type(corpus_count) is not int or corpus_count <= 0
-            or getattr(model.wv, "vector_size", None) != args.embedding_dim
+            or type(getattr(model.wv, "vector_size", None)) is not int
+            or model.wv.vector_size != args.embedding_dim
+            or not isinstance(wv_vecs, np.ndarray)
+            or wv_vecs.ndim != 2 or wv_vecs.shape[1] != args.embedding_dim
         ):
             raise ValueError(f"Incompatible or uninitialized walk recovery checkpoint: {checkpoint}")
     else:

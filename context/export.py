@@ -148,7 +148,7 @@ def _validate_export(ids, values, info):
     elif not isinstance(ids, list) or not all(isinstance(label, str) for label in ids) or len(set(ids)) != len(ids):
         raise ValueError("Expected unique string labels")
     if (
-        isinstance(info["nodes"], (bool, np.bool_)) or isinstance(info["dimensions"], (bool, np.bool_))
+        type(info["nodes"]) is not int or type(info["dimensions"]) is not int
         or tuple(values.shape) != (len(ids), info["dimensions"]) or info["nodes"] != len(ids)
     ):
         raise ValueError("Embedding dimensions and concept IDs disagree")
@@ -273,8 +273,13 @@ def load_embedding(path, *, geometry=None, curvature=None):
             or math.isclose(float(saved_c), req_f32, rel_tol=1e-6, abs_tol=1e-12)
         )
         if not matches and isinstance(result["embeddings"], torch.Tensor) and result["embeddings"].dtype in (torch.float16, torch.bfloat16):
-            req_lp = torch.tensor(req_f64, dtype=result["embeddings"].dtype).item()
-            matches = math.isclose(float(saved_c), req_lp, rel_tol=1e-6, abs_tol=1e-12)
+            lp = result["embeddings"].dtype
+            req_lp64 = torch.tensor(req_f64, dtype=lp).item()
+            req_lp32 = torch.tensor(req_f32, dtype=lp).item()
+            matches = (
+                math.isclose(float(saved_c), req_lp64, rel_tol=1e-6, abs_tol=1e-12)
+                or math.isclose(float(saved_c), req_lp32, rel_tol=1e-6, abs_tol=1e-12)
+            )
         if not matches:
             raise ValueError("Embedding curvature differs from the requested curvature")
     _validate_export(result["concept_ids"], result["embeddings"], info)

@@ -64,10 +64,11 @@ class GraphEdges(Dataset):
         return self.num_edges
 
     def create_sparse_adjacency_matrix(self, directed):
-        indices = self.edges_list.T
+        dev = torch.device("cpu") if self.device.type == "mps" else self.device
+        indices = self.edges_list.to(dev).T
         if not directed:
             indices = torch.unique(torch.cat((indices, indices.flip(0)), dim=1), dim=1)
-        return torch.sparse_coo_tensor(indices, torch.ones(indices.size(1), device=self.device),
+        return torch.sparse_coo_tensor(indices, torch.ones(indices.size(1), device=dev),
                                        (self.num_nodes, self.num_nodes)).coalesce()
 
     @cached_property
@@ -97,6 +98,15 @@ class GraphEmbeddingDataset(GraphEdges):
             or num_negative_samples < 1
         ):
             raise ValueError("At least one negative sample is required")
+        if seed is not None:
+            if (
+                isinstance(seed, (bool, np.bool_))
+                or str(getattr(seed, "dtype", "")) in ("bool", "torch.bool")
+                or not isinstance(seed, (int, np.integer))
+                or int(seed) < 0
+            ):
+                raise ValueError("Dataset seed must be None or a non-negative integer")
+            seed = int(seed)
         self.num_negative_samples = int(num_negative_samples)
         self._seed = seed
         super().__init__(graph, device=device, directed=directed)

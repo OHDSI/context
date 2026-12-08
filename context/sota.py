@@ -331,11 +331,21 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
     inv_c = 1.0 / c
     eps = 1e-12 if comp_dtype == torch.float64 else 1e-6
     eps_sq = 1e-24 if comp_dtype == torch.float64 else 1e-14
-    u_sq = parent.square().sum(dim=-1)
-    v_sq = child.square().sum(dim=-1)
-    tx = torch.sqrt(inv_c + u_sq)
-    ty = torch.sqrt(inv_c + v_sq)
-    norm_x = torch.sqrt(u_sq + eps_sq) if torch.is_grad_enabled() else safe_clamp_min(torch.sqrt(u_sq), eps)
+    su = safe_clamp_min(parent.abs().amax(dim=-1, keepdim=True), 1.0).detach()
+    sv = safe_clamp_min(child.abs().amax(dim=-1, keepdim=True), 1.0).detach()
+    p_s = parent / su
+    c_s = child / sv
+    u_s_sq = p_s.square().sum(dim=-1)
+    v_s_sq = c_s.square().sum(dim=-1)
+    su_1 = su.squeeze(-1)
+    sv_1 = sv.squeeze(-1)
+    inv_su = 1.0 / su_1
+    inv_sv = 1.0 / sv_1
+    ru = (torch.sqrt(u_s_sq + eps_sq) if torch.is_grad_enabled() else torch.sqrt(u_s_sq)) * su_1
+    rv = (torch.sqrt(v_s_sq + eps_sq) if torch.is_grad_enabled() else torch.sqrt(v_s_sq)) * sv_1
+    tx = su_1 * torch.sqrt((inv_c * inv_su) * inv_su + u_s_sq)
+    ty = sv_1 * torch.sqrt((inv_c * inv_sv) * inv_sv + v_s_sq)
+    norm_x = ru if torch.is_grad_enabled() else safe_clamp_min(ru, eps)
     # Exact inner-ball half-aperture saturation (pi/2) with zero asin boundary grad blowup
     sin_aper_raw = 2.0 * aperture / (sqrt_c * norm_x)
     clamped_aper = sin_aper_raw >= (1.0 - eps)
@@ -346,23 +356,37 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
         torch.asin(safe_clamp(sin_aper_safe, -1.0 + eps, 1.0 - eps)),
     )
 
-    # 3-regime cancellation-free delta and normalized numerator with branch input masking (zero torch.where NaN leaks)
-    thresh = 1e-2 * inv_c
-    far_u = u_sq > thresh
-    far_v = v_sq > thresh
+    # 3-regime cancellation- and overflow-free delta and cosine with branch input masking (zero torch.where NaN leaks)
+    thresh_r = 0.1 / sqrt_c
+    far_u = ru > thresh_r
+    far_v = rv > thresh_r
     use_polar = far_u & far_v
     both_near = (~far_u) & (~far_v)
     mixed = (~use_polar) & (~both_near)
 
-    ru_safe = torch.sqrt(safe_clamp_min(u_sq, thresh))
-    rv_safe = torch.sqrt(safe_clamp_min(v_sq, thresh))
+    ru_safe = safe_clamp_min(ru, thresh_r)
+    rv_safe = safe_clamp_min(rv, thresh_r)
     a_rad = tx + ru_safe
     b_rad = ty + rv_safe
     u_hat = parent / ru_safe.unsqueeze(-1)
     v_hat = child / rv_safe.unsqueeze(-1)
-    rad_term = (a_rad - b_rad) / (torch.sqrt(2.0 * a_rad) * torch.sqrt(b_rad))
-    ang_vec = (math.sqrt(0.5 * c) * torch.sqrt(ru_safe) * torch.sqrt(rv_safe)).unsqueeze(-1) * (u_hat - v_hat)
-    delta_polar = rad_term.square() + ang_vec.square().sum(dim=-1)
+    s_rad = (a_rad - b_rad) / (2.0 * torch.sqrt(a_rad) * torch.sqrt(b_rad))
+    s_ang_vec = (0.5 * sqrt_c * torch.sqrt(ru_safe) * torch.sqrt(rv_safe)).unsqueeze(-1) * (u_hat - v_hat)
+    scale_p = safe_clamp_min(torch.maximum(s_rad.abs(), s_ang_vec.abs().amax(dim=-1)), 1.0).detach()
+    inv_sp = 1.0 / scale_p
+    s_rad_s = s_rad / scale_p
+    s_ang_s = s_ang_vec / scale_p.unsqueeze(-1)
+    s_ang_sq_s = s_ang_s.square().sum(dim=-1)
+    half_delta_s = s_rad_s.square() + s_ang_sq_s
+    # Exact scaled identity: cos_num_polar / (2*scale_p^2) = -s_rad_s*sqrt(s_rad_s^2 + inv_sp^2) - (tx/ru_safe)*||s_ang_s||^2
+    rad_hyp = torch.sqrt(s_rad_s.square() + inv_sp.square() + (eps_sq if torch.is_grad_enabled() else 0.0))
+    cos_num_polar_s = -s_rad_s * rad_hyp - (tx / ru_safe) * s_ang_sq_s
+    if torch.is_grad_enabled():
+        den_polar_s = torch.sqrt(half_delta_s * (half_delta_s + inv_sp.square()) + eps_sq)
+        cos_val_polar = safe_clamp(cos_num_polar_s / den_polar_s, -1.0 + eps, 1.0 - eps)
+    else:
+        den_polar_s = safe_clamp_min(torch.sqrt(half_delta_s * (half_delta_s + inv_sp.square())), eps_sq)
+        cos_val_polar = safe_clamp(cos_num_polar_s / den_polar_s, -1.0, 1.0)
 
     zero_p = torch.zeros_like(parent)
     zero_c = torch.zeros_like(child)
@@ -374,37 +398,32 @@ def lorentz_cone_energy(parent: torch.Tensor, child: torch.Tensor, curvature: fl
 
     p_dir = torch.where(mixed.unsqueeze(-1), parent, zero_p)
     c_dir = torch.where(mixed.unsqueeze(-1), child, zero_c)
-    tx_dir = torch.sqrt(inv_c + p_dir.square().sum(dim=-1))
-    ty_dir = torch.sqrt(inv_c + c_dir.square().sum(dim=-1))
+    tx_dir = torch.where(mixed, tx, torch.zeros_like(tx))
+    ty_dir = torch.where(mixed, ty, torch.zeros_like(ty))
     delta_direct = safe_clamp_min(c * (tx_dir * ty_dir - (p_dir * c_dir).sum(dim=-1)) - 1.0, 0.0)
+    delta_other = torch.where(both_near, delta_cart, delta_direct)
 
-    delta = torch.where(use_polar, delta_polar, torch.where(both_near, delta_cart, delta_direct))
-
-    # Exact algebraic identity for polar: (b^2-a^2)/(2ab) = 0.5*(b-a)*(1/a + 1/b) (overflow & cancellation free)
-    # Exact algebraic identity for other: ty - tx*(1+delta) == c*(tx*<p,c> - ||p||^2 * ty) (zero cancellation at p=0)
-    ang_vec_cos = (math.sqrt(0.5 * c) * torch.sqrt(tx) * torch.sqrt(rv_safe)).unsqueeze(-1) * (u_hat - v_hat)
-    cos_num_polar = 0.5 * (b_rad - a_rad) * ((1.0 / a_rad) + (1.0 / b_rad)) - ang_vec_cos.square().sum(dim=-1)
-
+    # Exact algebraic identity for non-polar: ty - tx*(1+delta) == c*(tx*<p,c> - ||p||^2 * ty) (zero cancellation at p=0)
     p_oth = torch.where((~use_polar).unsqueeze(-1), parent, zero_p)
     c_oth = torch.where((~use_polar).unsqueeze(-1), child, zero_c)
+    tx_oth = torch.where(~use_polar, tx, torch.zeros_like(tx))
+    ty_oth = torch.where(~use_polar, ty, torch.zeros_like(ty))
     u_sq_oth = p_oth.square().sum(dim=-1)
-    tx_oth = torch.sqrt(inv_c + u_sq_oth)
-    ty_oth = torch.sqrt(inv_c + c_oth.square().sum(dim=-1))
     norm_x_oth = torch.sqrt(u_sq_oth + eps_sq) if torch.is_grad_enabled() else safe_clamp_min(torch.sqrt(u_sq_oth), eps)
     cos_num_other = c * (tx_oth * (p_oth * c_oth).sum(dim=-1) - u_sq_oth * ty_oth) / norm_x_oth
-    cos_num = torch.where(use_polar, cos_num_polar, cos_num_other)
 
     big_thresh = 1e14 if comp_dtype == torch.float64 else 1e7
-    is_big = delta > big_thresh
-    d_small = torch.where(is_big, torch.zeros_like(delta), delta)
+    is_big = delta_other > big_thresh
+    d_small = torch.where(is_big, torch.zeros_like(delta_other), delta_other)
     if torch.is_grad_enabled():
         den_small = torch.sqrt(d_small * (d_small + 2.0) + eps_sq)
-        den = torch.where(is_big, delta + 1.0, den_small)
-        cos_val = safe_clamp(cos_num / den, -1.0 + eps, 1.0 - eps)
+        den_other = torch.where(is_big, delta_other + 1.0, den_small)
+        cos_val_other = safe_clamp(cos_num_other / den_other, -1.0 + eps, 1.0 - eps)
     else:
         den_small = safe_clamp_min(torch.sqrt(d_small * (d_small + 2.0)), eps_sq)
-        den = torch.where(is_big, delta + 1.0, den_small)
-        cos_val = safe_clamp(cos_num / den, -1.0, 1.0)
+        den_other = torch.where(is_big, delta_other + 1.0, den_small)
+        cos_val_other = safe_clamp(cos_num_other / den_other, -1.0, 1.0)
+    cos_val = torch.where(use_polar, cos_val_polar, cos_val_other)
     ext = torch.acos(cos_val)
     out = F.relu(ext - aper)
     return out.to(orig_dtype) if out.dtype != orig_dtype else out
@@ -500,9 +519,23 @@ def box_intersection(
         raise ValueError("beta must be finite and positive") from error
     if not math.isfinite(beta) or beta <= 0:
         raise ValueError("beta must be finite and positive")
-    min_int = beta * _stable_logaddexp(min_a / beta, min_b / beta)
-    max_int = -beta * _stable_logaddexp(-max_a / beta, -max_b / beta)
-    return min_int, max_int
+    orig_dtype = torch.promote_types(torch.result_type(min_a, max_a), torch.result_type(min_b, max_b))
+    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    lo_a = _safe_upcast_lowp(min_a).to(comp_dtype)
+    hi_a = _safe_upcast_lowp(max_a).to(comp_dtype)
+    lo_b = _safe_upcast_lowp(min_b).to(comp_dtype)
+    hi_b = _safe_upcast_lowp(max_b).to(comp_dtype)
+    # Overflow-free Gumbel min/max: avoids dividing huge coordinates by tiny beta (preserves exact (0.5, 0.5) tie grad)
+    cap_diff = 80.0 * beta
+    m_lo = torch.maximum(lo_a, lo_b)
+    n_lo = torch.minimum(lo_a, lo_b)
+    diff_lo = safe_clamp_max(m_lo - n_lo, cap_diff)
+    min_int = m_lo + beta * torch.log1p(torch.exp(-diff_lo / beta))
+    m_hi = torch.maximum(hi_a, hi_b)
+    n_hi = torch.minimum(hi_a, hi_b)
+    diff_hi = safe_clamp_max(m_hi - n_hi, cap_diff)
+    max_int = n_hi - beta * torch.log1p(torch.exp(-diff_hi / beta))
+    return _cast_back_lowp(min_int, orig_dtype), _cast_back_lowp(max_int, orig_dtype)
 
 
 def box_log_probability(
@@ -513,6 +546,14 @@ def box_log_probability(
     beta: float = 0.05,
     temp: float = 0.25,
 ) -> torch.Tensor:
+    if beta is None or _is_bool(beta) or _is_complex(beta) or getattr(beta, "ndim", 0) != 0:
+        raise ValueError("beta must be finite and positive")
+    try:
+        beta = float(beta)
+    except (TypeError, ValueError) as error:
+        raise ValueError("beta must be finite and positive") from error
+    if not math.isfinite(beta) or beta <= 0:
+        raise ValueError("beta must be finite and positive")
     if temp is None or _is_bool(temp) or _is_complex(temp) or getattr(temp, "ndim", 0) != 0:
         raise ValueError("temp must be finite and positive")
     try:
@@ -521,7 +562,15 @@ def box_log_probability(
         raise ValueError("temp must be finite and positive") from error
     if not math.isfinite(temp) or temp <= 0:
         raise ValueError("temp must be finite and positive")
-    min_int, max_int = box_intersection(parent_min, parent_max, child_min, child_max, beta=beta)
+    orig_dtype = torch.promote_types(
+        torch.result_type(parent_min, parent_max), torch.result_type(child_min, child_max)
+    )
+    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    p_lo = _safe_upcast_lowp(parent_min).to(comp_dtype)
+    p_hi = _safe_upcast_lowp(parent_max).to(comp_dtype)
+    c_lo = _safe_upcast_lowp(child_min).to(comp_dtype)
+    c_hi = _safe_upcast_lowp(child_max).to(comp_dtype)
+    min_int, max_int = box_intersection(p_lo, p_hi, c_lo, c_hi, beta=beta)
 
     def _log_vol(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
         u = (hi - lo - 2.0 * EULER_GAMMA * beta) / temp
@@ -535,7 +584,8 @@ def box_log_probability(
         )
         return torch.sum(log_sp + math.log(temp), dim=-1)
 
-    return safe_clamp_max(_log_vol(min_int, max_int) - _log_vol(child_min, child_max), -1e-7)
+    out = safe_clamp_max(_log_vol(min_int, max_int) - _log_vol(c_lo, c_hi), -1e-7)
+    return _cast_back_lowp(out, orig_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -729,8 +779,16 @@ def _lhydra_init_coords(dataset, basis, dim, geometry, curvature, root, seed, *,
     mdl, _ = fit_coordinates(basis, tmp_args, root)
     pts = mdl.coordinates().detach().cpu().clone()
     rng = np.random.default_rng(seed)
-    jit = 0.005 / math.sqrt(curvature) if g == "hyperbolic" else 0.015
-    pts = pts + torch.from_numpy(rng.normal(0.0, jit, size=pts.shape).astype(np.float32))
+    if g == "product" and prod_spec is not None:
+        slices, bgeoms, bcurvs, _ = prod_spec
+        noise = np.empty(pts.shape, dtype=np.float32)
+        for (s, e), bg, bc in zip(slices, bgeoms, bcurvs):
+            jit_b = min(0.005, 0.005 / math.sqrt(bc * max(1, e - s))) if normalize_geometry(bg) == "hyperbolic" else 0.015
+            noise[:, s:e] = rng.normal(0.0, jit_b, size=(pts.shape[0], e - s)).astype(np.float32)
+        pts = pts + torch.from_numpy(noise)
+    else:
+        jit = min(0.005, 0.005 / math.sqrt(curvature * max(1, dim))) if g == "hyperbolic" else 0.015
+        pts = pts + torch.from_numpy(rng.normal(0.0, jit, size=pts.shape).astype(np.float32))
     _project_geom_(pts, g, curvature, root, prod_spec=prod_spec)
     return pts
 
@@ -758,7 +816,16 @@ def _run_transitive_sampled(dag, dataset, *, geometry, dim, curvature, root, euc
                 init_pts = _lhydra_init_coords(dataset, basis, dim, geom, curvature, root, seed, prod_spec=prod_spec)
                 emb.weight.copy_(init_pts.to(device))
             else:
-                emb.weight.uniform_(-1e-3, 1e-3)
+                if geom == "hyperbolic":
+                    sc_i = min(1e-3, 0.005 / math.sqrt(curvature * max(1, dim)))
+                    emb.weight.uniform_(-sc_i, sc_i)
+                elif geom == "product" and prod_spec is not None:
+                    slices, bgeoms, bcurvs, _ = prod_spec
+                    for (s, e), bg, bc in zip(slices, bgeoms, bcurvs):
+                        sc_b = min(1e-3, 0.005 / math.sqrt(bc * max(1, e - s))) if normalize_geometry(bg) == "hyperbolic" else 1e-3
+                        emb.weight[:, s:e].uniform_(-sc_b, sc_b)
+                else:
+                    emb.weight.uniform_(-1e-3, 1e-3)
                 _project_geom_(emb.weight, geom, curvature, anchor, prod_spec=prod_spec)
             if anchor is not None:
                 emb.weight[anchor].zero_()
@@ -940,11 +1007,15 @@ def _run_dual_context(dag, dataset, args, cfg, root, device, rel_bundle=None, le
             z0 = z0 / max(1.0, float(torch.linalg.vector_norm(z0, dim=-1).mean().item())) * 1.5
             emb = nn.Parameter(z0.to(device))
         elif geom == "hyperbolic":
-            z0 = torch.randn(n, coord_dim) * (0.02 / math.sqrt(c))
+            z0 = torch.randn(n, coord_dim) * min(0.02, 0.02 / math.sqrt(c * max(1, coord_dim)))
             _project_ball_(z0, c, 0.95, None)
             emb = nn.Parameter(z0.to(device))
         elif geom == "product" and prod_spec is not None:
-            z0 = torch.randn(n, coord_dim) * 0.05
+            z0 = torch.empty(n, coord_dim)
+            slices, bgeoms, bcurvs, _ = prod_spec
+            for (s, e), bg, bc in zip(slices, bgeoms, bcurvs):
+                sc_b = min(0.05, 0.05 / math.sqrt(bc * max(1, e - s))) if normalize_geometry(bg) == "hyperbolic" else 0.05
+                z0[:, s:e] = torch.randn(n, e - s) * sc_b
             _project_geom_(z0, "product", None, None, prod_spec=prod_spec)
             emb = nn.Parameter(z0.to(device))
         else:
@@ -1347,7 +1418,7 @@ def _run_disks(dag, dataset, args, cfg, root, device):
         if cfg.init_mode == "landmark" and basis is not None:
             z0 = _lhydra_init_coords(dataset, basis, d - 1, geom, c, root, args.seed)
         else:
-            scale0 = (0.02 / math.sqrt(c)) if geom == "hyperbolic" else 0.1
+            scale0 = min(0.02, 0.02 / math.sqrt(c * max(1, d - 1))) if geom == "hyperbolic" else 0.1
             z0 = torch.randn(n, d - 1) * scale0
             _project_geom_(z0, geom, c if geom in ("hyperbolic", "lorentz") else None, None)
         centers = nn.Parameter(z0.to(device))

@@ -38,8 +38,13 @@ class LandmarkDistances:
 
 def landmark_distances(dataset, root, count, seed):
     n = dataset.num_nodes
-    if n == 0 or count < 2:
+    if _is_bool(count) or not isinstance(count, (int, np.integer)) or n == 0 or int(count) < 2:
         raise ValueError("Landmark fitting requires a nonempty graph and a landmark budget of at least two")
+    count = int(count)
+    if root is not None:
+        if _is_bool(root) or not isinstance(root, (int, np.integer)) or not (0 <= int(root) < n):
+            raise ValueError("Landmark root must be None or a valid integer node index")
+        root = int(root)
     adjacency = dataset.adjacency(False)
     components, membership = connected_components(adjacency, directed=False)
     if components > 1:

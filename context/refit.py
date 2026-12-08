@@ -57,8 +57,10 @@ def refit_selected(selection_folder, args):
         raise ValueError("output_directory must be a non-empty path")
     if not isinstance(getattr(args, "experiment_id", None), str) or not args.experiment_id:
         raise ValueError("experiment_id must be a non-empty string")
-    if args.graph_file is not None and not isinstance(args.graph_file, (str, Path)):
+    if args.graph_file is not None and (not isinstance(args.graph_file, (str, Path)) or "\x00" in str(args.graph_file)):
         raise ValueError("graph_file must be a path string")
+    if getattr(args, "concept_map", None) is not None and (not isinstance(args.concept_map, (str, Path)) or "\x00" in str(args.concept_map)):
+        raise ValueError("concept_map must be a path string")
     selection_folder = Path(selection_folder).resolve()
     selection_path = selection_folder / "training.json"
     try:
@@ -79,8 +81,10 @@ def refit_selected(selection_folder, args):
         saved = Args(**record["settings"])
     except TypeError as error:
         raise ValueError(f"Malformed selection settings in {selection_path}: {error}") from error
-    if saved.graph_file is not None and not isinstance(saved.graph_file, (str, Path)):
-        raise ValueError("Malformed selection settings: graph_file must be a string or None")
+    for pfield in ("graph_file", "concept_map", "extra_relationships", "synonyms_file", "init_embedding"):
+        pval = getattr(saved, pfield, None)
+        if pval is not None and (not isinstance(pval, (str, Path)) or "\x00" in str(pval)):
+            raise ValueError(f"Malformed selection settings: {pfield} must be a string or None")
     if not isinstance(saved.output_directory, (str, Path)) or not isinstance(saved.experiment_id, str):
         raise ValueError("Malformed selection settings: output_directory and experiment_id must be strings")
     spec, _ = resolve_method_spec(saved.training_method)

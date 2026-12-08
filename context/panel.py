@@ -93,10 +93,15 @@ def _permutation(source, output, graph, arm, geometry, source_sha, control, writ
     directory = source.parent / f"permutation-{matching}-{seed}"
     payload = directory / "embedding.pt"
     if directory.exists():
+        if not payload.is_file():
+            raise ValueError(f"Missing embedding payload in existing control directory: {directory}")
         metadata = load_embedding(payload)["metadata"]
         perm_file = directory / "permutation.npy"
         if not perm_file.is_file():
             raise ValueError(f"Missing permutation index file in existing control directory: {directory}")
+        req_keys = ("source_sha256", "seed", "matching", "permutation_sha256", "rows_with_changed_vector")
+        if any(key not in metadata for key in req_keys):
+            raise ValueError(f"Incomplete permutation metadata in existing control directory: {directory}")
         expected = (source_sha, seed, matching, file_sha(perm_file))
         if tuple(metadata[key] for key in ("source_sha256", "seed", "matching", "permutation_sha256")) != expected:
             raise ValueError(f"Existing permutation differs from the requested source or settings: {directory}")

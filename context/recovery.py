@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import shutil
 from pathlib import Path
@@ -106,26 +107,59 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         sched_state = saved["scheduler"]
         if not isinstance(sched_state, dict):
             raise TypeError("scheduler state must be a dict")
-        req_sched_ints = ("patience", "num_bad_epochs", "cooldown_counter")
-        for k in req_sched_ints:
-            if k not in sched_state or type(sched_state[k]) is not int:
-                raise TypeError(f"scheduler state missing integer {k!r}")
-        if "best" not in sched_state or isinstance(sched_state["best"], bool) or not isinstance(sched_state["best"], (int, float)):
-            raise TypeError("scheduler state missing numeric 'best'")
-        if "factor" not in sched_state or isinstance(sched_state["factor"], bool) or not isinstance(sched_state["factor"], (int, float)):
-            raise TypeError("scheduler state missing numeric 'factor'")
+        for k in ("patience", "num_bad_epochs", "cooldown_counter"):
+            if k not in sched_state or type(sched_state[k]) is not int or sched_state[k] < 0:
+                raise TypeError(f"scheduler state missing non-negative integer {k!r}")
+        if "cooldown" in sched_state and (type(sched_state["cooldown"]) is not int or sched_state["cooldown"] < 0):
+            raise TypeError("scheduler state 'cooldown' must be a non-negative integer")
+        if (
+            "best" not in sched_state or isinstance(sched_state["best"], bool)
+            or not isinstance(sched_state["best"], (int, float)) or math.isnan(float(sched_state["best"]))
+        ):
+            raise TypeError("scheduler state missing valid numeric 'best'")
+        if (
+            "factor" not in sched_state or isinstance(sched_state["factor"], bool)
+            or not isinstance(sched_state["factor"], (int, float))
+            or not math.isfinite(float(sched_state["factor"])) or not (0.0 < float(sched_state["factor"]) < 1.0)
+        ):
+            raise TypeError("scheduler state 'factor' must be finite and in (0, 1)")
+        for k in ("threshold", "eps"):
+            if k in sched_state and (
+                isinstance(sched_state[k], bool) or not isinstance(sched_state[k], (int, float))
+                or not math.isfinite(float(sched_state[k])) or float(sched_state[k]) < 0.0
+            ):
+                raise TypeError(f"scheduler state {k!r} must be finite and non-negative")
+        if "min_lrs" in sched_state:
+            ml = sched_state["min_lrs"]
+            if not isinstance(ml, list) or not all(
+                not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) >= 0.0
+                for v in ml
+            ):
+                raise TypeError("scheduler state 'min_lrs' must be a list of finite non-negative numbers")
+        if "mode" in sched_state and sched_state["mode"] not in ("min", "max"):
+            raise TypeError("scheduler state 'mode' must be 'min' or 'max'")
+        if "threshold_mode" in sched_state and sched_state["threshold_mode"] not in ("rel", "abs"):
+            raise TypeError("scheduler state 'threshold_mode' must be 'rel' or 'abs'")
         scheduler.load_state_dict(sched_state)
         stopper_state = saved["stopper"]
         if not isinstance(stopper_state, dict):
             raise TypeError("stopper state must be a dict")
-        for k in ("patience", "bad_epochs"):
-            if k in stopper_state and (type(stopper_state[k]) is not int or stopper_state[k] < 0):
+        for k in ("patience", "counter"):
+            if k not in stopper_state or type(stopper_state[k]) is not int or stopper_state[k] < 0:
                 raise TypeError(f"stopper field {k!r} must be a non-negative int")
-        for k in ("best_loss", "min_delta"):
-            if k in stopper_state and stopper_state[k] is not None:
-                if isinstance(stopper_state[k], bool) or not isinstance(stopper_state[k], (int, float)):
-                    raise TypeError(f"stopper field {k!r} must be numeric")
-        vars(stopper).update(stopper_state)
+        if (
+            "tolerance" not in stopper_state or isinstance(stopper_state["tolerance"], bool)
+            or not isinstance(stopper_state["tolerance"], (int, float))
+            or not math.isfinite(float(stopper_state["tolerance"])) or float(stopper_state["tolerance"]) < 0.0
+        ):
+            raise TypeError("stopper field 'tolerance' must be finite and non-negative")
+        if (
+            "best_loss" not in stopper_state or isinstance(stopper_state["best_loss"], bool)
+            or not isinstance(stopper_state["best_loss"], (int, float))
+            or math.isnan(float(stopper_state["best_loss"]))
+        ):
+            raise TypeError("stopper field 'best_loss' must be non-NaN numeric")
+        vars(stopper).update({k: stopper_state[k] for k in ("patience", "best_loss", "counter", "tolerance")})
         order.set_state(saved["order"])
         negatives.bit_generator.state = saved["negatives"]
     except Exception as error:
@@ -134,24 +168,46 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
     st = saved["state"]
     if not isinstance(st, dict) or any(k not in st for k in required_state):
         raise ValueError("Corrupt recovery checkpoint state")
+    models_root = (stage / "models").resolve()
+
+    def _safe_kept_entry(item) -> bool:
+        if not (
+            isinstance(item, (list, tuple)) and len(item) == 3
+            and not isinstance(item[0], bool) and isinstance(item[0], (int, float)) and math.isfinite(float(item[0]))
+            and type(item[1]) is int and item[1] >= 1
+            and isinstance(item[2], str) and item[2]
+            and item[2] not in (".", "..")
+            and "/" not in item[2] and "\\" not in item[2] and "\x00" not in item[2]
+            and Path(item[2]).name == item[2]
+        ):
+            return False
+        try:
+            return (models_root / item[2]).resolve().is_relative_to(models_root)
+        except (OSError, RuntimeError):
+            return False
+
     if (
         type(st["burn_completed"]) is not int or st["burn_completed"] < 0
         or type(st["done"]) is not bool
         or not isinstance(st["losses"], list)
-        or not all(not isinstance(x, bool) and isinstance(x, (int, float)) for x in st["losses"])
+        or not all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x)) for x in st["losses"])
         or not isinstance(st["rates"], list)
-        or not all(not isinstance(x, bool) and isinstance(x, (int, float)) and x > 0 for x in st["rates"])
+        or not all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x)) and float(x) > 0 for x in st["rates"])
         or not isinstance(st["records"], list)
-        or not all(isinstance(r, dict) for r in st["records"])
-        or not isinstance(st["kept"], list)
         or not all(
-            isinstance(item, (list, tuple)) and len(item) == 3
-            and not isinstance(item[0], bool) and isinstance(item[0], (int, float))
-            and type(item[1]) is int and item[1] >= 1
-            and isinstance(item[2], str) and item[2]
-            for item in st["kept"]
+            isinstance(r, dict) and "epoch" in r and (r["epoch"] is None or (type(r["epoch"]) is int and r["epoch"] >= 1))
+            for r in st["records"]
         )
-        or (st["best_validation"] is not None and (isinstance(st["best_validation"], bool) or not isinstance(st["best_validation"], (int, float))))
+        or not isinstance(st["kept"], list)
+        or not all(_safe_kept_entry(item) for item in st["kept"])
+        or (
+            st["best_validation"] is not None
+            and (
+                isinstance(st["best_validation"], bool)
+                or not isinstance(st["best_validation"], (int, float))
+                or not math.isfinite(float(st["best_validation"]))
+            )
+        )
         or (st["best_epoch"] is not None and (type(st["best_epoch"]) is not int or st["best_epoch"] < 1))
         or (st["done"] and not st["losses"])
     ):

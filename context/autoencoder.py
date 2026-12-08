@@ -171,7 +171,7 @@ def autoencoder_coordinates(dataset, args, stage):
         if stage_identity is not None and saved.get("identity") != stage_identity:
             raise ValueError("Recovery checkpoint belongs to another run")
         ep_val = saved["epoch"]
-        if isinstance(ep_val, bool) or not isinstance(ep_val, int) or ep_val < 0:
+        if type(ep_val) is not int or not (0 <= ep_val <= cfg.epochs):
             raise ValueError(f"Malformed autoencoder recovery checkpoint: {checkpoint}")
         try:
             model.load_state_dict(saved["model"])

@@ -136,10 +136,70 @@ def _validate(args):
         val = getattr(args, float_field, None)
         if not isinstance(val, (int, float, np.integer, np.floating)) or not math.isfinite(float(val)):
             raise ValueError(f"{float_field} must be a finite number, got {val!r}")
-    for opt_float in ("curvature", "euclidean_distance_scale"):
+    for opt_path in (
+        "graph_file", "refit_from", "concept_map", "concept_id_file",
+        "relationship_file_path", "hierarchy_file_path", "snomed_concepts",
+        "edges", "nodes", "extra_relationships", "synonyms_file", "init_embedding",
+    ):
+        pval = getattr(args, opt_path, None)
+        if pval is not None and (not isinstance(pval, (str, Path)) or "\x00" in str(pval)):
+            raise ValueError(f"{opt_path} must be a path string or None, got {pval!r}")
+    for bool_field, default_v in vars(Args()).items():
+        if isinstance(default_v, bool):
+            bval = getattr(args, bool_field, None)
+            if not isinstance(bval, (bool, np.bool_)):
+                raise ValueError(f"{bool_field} must be a bool, got {bval!r}")
+    for int_field_all, default_v in vars(Args()).items():
+        if type(default_v) is int and int_field_all != "burn_in_lr_divisor":
+            ival = getattr(args, int_field_all, None)
+            if (
+                isinstance(ival, (bool, np.bool_))
+                or str(getattr(ival, "dtype", "")) in ("bool", "torch.bool")
+                or getattr(ival, "ndim", 0) != 0
+                or not isinstance(ival, (int, np.integer))
+            ):
+                raise ValueError(f"{int_field_all} must be an integer, got {ival!r}")
+    for opt_int in ("threads", "landmarks", "transitive_samples_per_epoch"):
+        ival = getattr(args, opt_int, None)
+        if ival is not None and (
+            isinstance(ival, (bool, np.bool_))
+            or str(getattr(ival, "dtype", "")) in ("bool", "torch.bool")
+            or getattr(ival, "ndim", 0) != 0
+            or not isinstance(ival, (int, np.integer))
+        ):
+            raise ValueError(f"{opt_int} must be an integer or None, got {ival!r}")
+    for float_field, default_v in vars(Args()).items():
+        if isinstance(default_v, float):
+            fval = getattr(args, float_field, None)
+            if fval is not None:
+                if (
+                    isinstance(fval, (bool, np.bool_, complex, np.complexfloating))
+                    or "complex" in str(getattr(fval, "dtype", ""))
+                    or getattr(fval, "ndim", 0) != 0
+                    or not isinstance(fval, (int, float, np.integer, np.floating))
+                    or not math.isfinite(float(fval))
+                ):
+                    raise ValueError(f"{float_field} must be a finite number, got {fval!r}")
+    for opt_float in ("curvature", "euclidean_distance_scale", "landmark_edge_length", "inout_q"):
         val = getattr(args, opt_float, None)
-        if val is not None and (not isinstance(val, (int, float, np.integer, np.floating)) or not math.isfinite(float(val))):
+        if val is not None and (
+            isinstance(val, (bool, np.bool_, complex, np.complexfloating))
+            or "complex" in str(getattr(val, "dtype", ""))
+            or getattr(val, "ndim", 0) != 0
+            or not isinstance(val, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(val))
+        ):
             raise ValueError(f"{opt_float} must be a finite number, got {val!r}")
+    gparam = getattr(args, "geometry_param", None)
+    if gparam is not None:
+        if isinstance(gparam, str):
+            has_gparam = bool(gparam)
+        elif isinstance(gparam, (list, tuple)) and all(isinstance(item, str) for item in gparam):
+            has_gparam = len(gparam) > 0
+        else:
+            raise ValueError(f"geometry_param must be a string or list of key=value strings, got {gparam!r}")
+    else:
+        has_gparam = False
     spec, _ = resolve_method_spec(args.training_method)
     cfg = resolve_method_config(args)
     allowed = allowed_geometries(args.training_method)
@@ -154,7 +214,7 @@ def _validate(args):
         )
     if geom == "product":
         resolve_product_geometry(args)
-    elif getattr(args, "geometry_param", None):
+    elif has_gparam:
         raise ValueError(f"--geometry_param is only supported with --geometry product (got --geometry {args.geometry!r})")
     if geom in ("hyperbolic", "lorentz", "both") and (
         args.curvature is None or not isinstance(args.curvature, (int, float, np.integer, np.floating))
@@ -264,13 +324,16 @@ def _validate_sampled(args):
 
 
 def _args_with_defaults(args):
-    values = {name: getattr(args, name, default) for name, default in vars(Args()).items()}
+    defaults = vars(Args())
+    values = {name: getattr(args, name, default) for name, default in defaults.items()}
     if hasattr(args, "validation_queries"):
         values["eval_queries"] = args.validation_queries
     cleaned = {}
     for k, v in values.items():
-        if isinstance(v, Path):
+        if isinstance(v, (Path, torch.device)):
             cleaned[k] = str(v)
+        elif isinstance(v, np.bool_) and isinstance(defaults[k], bool):
+            cleaned[k] = bool(v)
         elif isinstance(v, np.integer) and not isinstance(v, (bool, np.bool_)):
             cleaned[k] = int(v)
         elif isinstance(v, np.floating) and not isinstance(v, (bool, np.bool_)):

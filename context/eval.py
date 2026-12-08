@@ -30,7 +30,8 @@ def _check_points(points, curvature, *, geometry=None, has_radius_column=False):
         coords = points
     if g == "hyperbolic" and curvature is not None:
         c = _check_curvature(curvature)
-        if (c * coords.square().sum(-1) >= 1).any():
+        coords_f = coords.double() if coords.dtype in (torch.float16, torch.bfloat16) else coords
+        if (c * coords_f.square().sum(-1) >= 1).any():
             raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif g == "lorentz" and curvature is not None:
         _check_curvature(curvature)
@@ -143,7 +144,7 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
     raw = t.double().numpy() if t.is_floating_point() else t.numpy()
     if np.issubdtype(raw.dtype, np.floating):
         if decimals > 0:
-            safe_max = 2.0 ** 52 if decimals <= 250 else (10.0 ** (305 - decimals) if decimals <= 610 else 0.0)
+            safe_max = min(2.0 ** 52, 10.0 ** (305 - decimals)) if decimals <= 300 else 0.0
             need_round = np.isfinite(raw) & (np.abs(raw) < safe_max)
             arr = raw.copy()
             if need_round.any():
@@ -158,7 +159,14 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
         else:
             arr = np.round(raw, decimals=0)
     else:
-        arr = np.round(raw, decimals=decimals)
+        if decimals >= 0:
+            arr = raw.copy()
+        else:
+            neg_d = -decimals
+            if neg_d >= 20:
+                arr = np.zeros_like(raw)
+            else:
+                arr = np.round(raw.astype(np.float64) / (10.0 ** neg_d))
     arr[arr == 0] = 0.0
     view = np.ascontiguousarray(arr).view(np.dtype((np.void, arr.dtype.itemsize * arr.shape[1]))).ravel()
     _, counts = np.unique(view, return_counts=True)
@@ -185,7 +193,8 @@ def evaluate_mean_rank_and_map(dataset, embeddings, num_nodes, batch_size=128, d
         raise ValueError(f"Unknown embedding geometry {geometry!r}")
     if (
         _is_bool(num_nodes) or _is_bool(batch_size)
-        or num_nodes != len(embeddings) or num_nodes != dataset.num_nodes or batch_size < 1
+        or not isinstance(num_nodes, (int, np.integer)) or not isinstance(batch_size, (int, np.integer))
+        or int(num_nodes) != len(embeddings) or int(num_nodes) != dataset.num_nodes or int(batch_size) < 1
     ):
         raise ValueError("Graph and embedding sizes must match and batch size must be positive")
     adjacency = dataset.adjacency(directed)

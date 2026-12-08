@@ -25,9 +25,12 @@ import polars as pl
 def _integer_id(value, field):
     if getattr(value, "ndim", 0) != 0:
         raise ValueError(f"Invalid {field}")
+    dtype_name = str(getattr(value, "dtype", ""))
+    if "bool" in dtype_name or "complex" in dtype_name:
+        raise ValueError(f"Expected a nonnegative integer for {field}")
     if isinstance(value, np.ndarray) and value.ndim == 0:
         value = value.item()
-    elif hasattr(value, "item") and str(getattr(value, "dtype", "")).startswith("torch."):
+    elif hasattr(value, "item") and dtype_name.startswith("torch."):
         value = value.item()
     if isinstance(value, (bytes, bytearray)):
         try:
@@ -39,11 +42,20 @@ def _integer_id(value, field):
             value = Decimal(value)
         except InvalidOperation:
             raise ValueError(f"Invalid {field}") from None
-    if (not isinstance(value, (Real, Decimal)) or isinstance(value, (bool, np.bool_))
-            or (isinstance(value, Decimal) and not value.is_finite())
-            or not (0 <= value <= 2**63 - 1) or value != int(value)):
+    if isinstance(value, (bool, np.bool_, complex, np.complexfloating)) or not isinstance(value, (Real, Decimal)):
         raise ValueError(f"Expected a nonnegative integer for {field}")
-    return int(value)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"Expected a nonnegative integer for {field}")
+    elif not math.isfinite(value):
+        raise ValueError(f"Expected a nonnegative integer for {field}")
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"Expected a nonnegative integer for {field}") from None
+    if number != value or not (0 <= number <= (1 << 63) - 1):
+        raise ValueError(f"Expected a nonnegative integer for {field}")
+    return number
 
 
 def _mapped_ids(values):
@@ -184,7 +196,11 @@ def _sources(data):
 def extract_plp_concepts(data, analysis_ids=None, root_concept_id=None, *, allow_partial=False):
     """Return sorted mapped concepts from one or more covariate dictionaries."""
     if analysis_ids is not None:
-        if isinstance(analysis_ids, (bool, np.bool_)) or str(getattr(analysis_ids, "dtype", "")) in ("bool", "torch.bool"):
+        aid_dtype = str(getattr(analysis_ids, "dtype", ""))
+        if (
+            isinstance(analysis_ids, (bool, np.bool_, complex, np.complexfloating))
+            or "bool" in aid_dtype or "complex" in aid_dtype
+        ):
             raise ValueError(f"Expected an integer analysisId, got {analysis_ids!r}")
         if getattr(analysis_ids, "ndim", None) == 0:
             analysis_ids = [analysis_ids.item()]

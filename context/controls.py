@@ -6,7 +6,6 @@ import tempfile
 
 from filelock import FileLock
 import numpy as np
-import polars as pl
 import torch
 
 from context.dataset import GraphEdges
@@ -37,6 +36,14 @@ def _degree_groups(source, graph_file, ids, metadata):
 
 
 def permute_embedding(source, destination, *, seed=1, matching="none", graph_file=None, observed_ids=None, strata=None, write_tsv=False):
+    if (
+        isinstance(seed, (bool, np.bool_))
+        or str(getattr(seed, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(seed, (int, np.integer))
+        or int(seed) < 0
+    ):
+        raise ValueError("Permutation seed must be a non-negative integer")
+    seed = int(seed)
     source, destination = Path(source), Path(destination)
     source_sha = file_sha(source)
     payload = load_embedding(source)
