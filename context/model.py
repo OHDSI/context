@@ -73,13 +73,17 @@ class _SafeUpcastLowP(torch.autograd.Function):
 
 
 def _safe_upcast_lowp(x: torch.Tensor) -> torch.Tensor:
+    if x.is_complex() or x.dtype == torch.bool:
+        raise ValueError(f"Expected real numeric tensor, got dtype {x.dtype}")
     if x.dtype in (torch.float16, torch.bfloat16):
         return _SafeUpcastLowP.apply(x)
+    if not x.is_floating_point():
+        return x.float()
     return x
 
 
 def _cast_back_lowp(out: torch.Tensor, orig_dtype: torch.dtype) -> torch.Tensor:
-    if out.dtype == orig_dtype:
+    if orig_dtype not in (torch.float16, torch.bfloat16) or out.dtype == orig_dtype:
         return out
     if orig_dtype == torch.float16:
         fmax = float(torch.finfo(orig_dtype).max)
@@ -87,27 +91,33 @@ def _cast_back_lowp(out: torch.Tensor, orig_dtype: torch.dtype) -> torch.Tensor:
     return out.to(orig_dtype)
 
 
+def _comp_dtype(orig_dtype: torch.dtype) -> torch.dtype:
+    if orig_dtype.is_complex or orig_dtype == torch.bool:
+        raise ValueError(f"Expected real numeric tensor, got dtype {orig_dtype}")
+    if orig_dtype in (torch.float16, torch.bfloat16) or not orig_dtype.is_floating_point:
+        return torch.float32
+    return orig_dtype
+
+
 def safe_clamp_min(x: torch.Tensor, min_val: float) -> torch.Tensor:
-    """MPS-safe lower clamp avoiding PyTorch 2.5 MPSGraph 6-decimal scalar-key cache collisions and preserving NaNs."""
+    """MPS-safe lower clamp avoiding PyTorch 2.5 MPSGraph 6-decimal collisions, preserving NaNs & exact boundary grads."""
     if x.device.type == "mps":
-        out = torch.maximum(x, x.new_tensor(min_val))
-        return torch.where(torch.isnan(x), x, out)
+        return torch.where(x < min_val, x.new_tensor(min_val), x)
     return torch.clamp(x, min=min_val)
 
 
 def safe_clamp_max(x: torch.Tensor, max_val: float) -> torch.Tensor:
-    """MPS-safe upper clamp avoiding PyTorch 2.5 MPSGraph 6-decimal scalar-key cache collisions and preserving NaNs."""
+    """MPS-safe upper clamp avoiding PyTorch 2.5 MPSGraph 6-decimal collisions, preserving NaNs & exact boundary grads."""
     if x.device.type == "mps":
-        out = torch.minimum(x, x.new_tensor(max_val))
-        return torch.where(torch.isnan(x), x, out)
+        return torch.where(x > max_val, x.new_tensor(max_val), x)
     return torch.clamp(x, max=max_val)
 
 
 def safe_clamp(x: torch.Tensor, min_val: float, max_val: float) -> torch.Tensor:
-    """MPS-safe two-sided clamp avoiding PyTorch 2.5 MPSGraph 6-decimal scalar-key cache collisions and preserving NaNs."""
+    """MPS-safe two-sided clamp avoiding PyTorch 2.5 MPSGraph 6-decimal collisions, preserving NaNs & exact boundary grads."""
     if x.device.type == "mps":
-        out = torch.minimum(torch.maximum(x, x.new_tensor(min_val)), x.new_tensor(max_val))
-        return torch.where(torch.isnan(x), x, out)
+        out = torch.where(x < min_val, x.new_tensor(min_val), x)
+        return torch.where(out > max_val, x.new_tensor(max_val), out)
     return torch.clamp(x, min=min_val, max=max_val)
 
 
@@ -130,70 +140,88 @@ def _check_curvature(curvature, *, dtype: torch.dtype | None = None) -> float:
 
 
 def poincare_project(x: torch.Tensor, c: float, max_scaled: float = 0.995) -> torch.Tensor:
-    """MPS-, low-precision-, and overflow-safe open Poincaré ball projection keeping sqrt(c) * ||x|| <= max_scaled."""
+    """MPS-, low-precision-, scale-, and overflow-safe open Poincaré ball projection keeping sqrt(c) * ||x|| <= max_scaled."""
     orig_dtype = x.dtype
     x_c = _safe_upcast_lowp(x)
-    eps = 1e-15 if x_c.dtype == torch.float64 else 1e-12
+    tiny = float(torch.finfo(x_c.dtype).tiny)
     max_n = max_scaled / math.sqrt(c)
-    scale = safe_clamp_min(x_c.abs().amax(dim=-1, keepdim=True), 1.0)
-    x_s = x_c / scale
-    n_s = safe_clamp_min(torch.linalg.vector_norm(x_s, dim=-1, keepdim=True), eps)
-    ratio = (max_n / scale) / n_s
-    out = torch.where(ratio < 1.0, (max_n / n_s) * x_s, x_c)
+    scale = x_c.abs().amax(dim=-1, keepdim=True)
+    is_zero = scale <= tiny
+    safe_scale = torch.where(is_zero, torch.ones_like(scale), scale).detach()
+    x_s = x_c / safe_scale
+    x_s_nz = torch.where(is_zero, torch.ones_like(x_s), x_s)
+    n_s = torch.linalg.vector_norm(x_s_nz, dim=-1, keepdim=True)
+    exceeds = (~is_zero) & ((n_s * safe_scale) > max_n if max_n >= 1.0 else (n_s > max_n / safe_scale))
+    out = torch.where(exceeds, (max_n / n_s) * x_s, x_c)
     return _cast_back_lowp(out, orig_dtype)
 
 
 def poincare_euc_to_tangent(x: torch.Tensor, g: torch.Tensor, c: float) -> torch.Tensor:
     """MPS- and low-precision-safe exact Poincaré conformal Riemannian gradient scaling."""
     orig_dtype = torch.result_type(x, g)
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    comp_dtype = _comp_dtype(orig_dtype)
     x_c = _safe_upcast_lowp(x).to(comp_dtype)
     g_c = _safe_upcast_lowp(g).to(comp_dtype)
-    x2 = safe_clamp_max(x_c.square().sum(dim=-1, keepdim=True), (1.0 - 1e-5) / c)
-    out = (((1.0 - c * x2) ** 2) * 0.25) * g_c
+    u2 = safe_clamp_max((math.sqrt(c) * x_c).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
+    out = (((1.0 - u2) ** 2) * 0.25) * g_c
     return _cast_back_lowp(out, orig_dtype)
 
 
 def poincare_mobius_add(x: torch.Tensor, y: torch.Tensor, c: float) -> torch.Tensor:
-    """Cancellation-free MPS- and low-precision-safe Möbius addition on the Poincaré ball of curvature -c."""
+    """Cancellation- and overflow-free MPS- and low-precision-safe Möbius addition on B_c^d."""
     orig_dtype = torch.result_type(x, y)
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    comp_dtype = _comp_dtype(orig_dtype)
     x_c = _safe_upcast_lowp(x).to(comp_dtype)
     y_c = _safe_upcast_lowp(y).to(comp_dtype)
-    s_xy = x_c + y_c
-    s_xy_sq = s_xy.square().sum(dim=-1, keepdim=True)
-    mx = safe_clamp_min(1.0 - c * x_c.square().sum(dim=-1, keepdim=True), 0.0)
-    my = safe_clamp_min(1.0 - c * y_c.square().sum(dim=-1, keepdim=True), 0.0)
-    num = mx * s_xy + (c * s_xy_sq) * x_c
+    sqrt_c = math.sqrt(c)
+    u = sqrt_c * x_c
+    v = sqrt_c * y_c
+    s_uv = u + v
+    sc = safe_clamp_min(s_uv.abs().amax(dim=-1, keepdim=True), 1.0).detach()
+    s_s = s_uv / sc
+    s_sq_s = s_s.square().sum(dim=-1, keepdim=True)
+    inv_sc = 1.0 / sc
+    inv_sc2 = inv_sc * inv_sc
+    u_sc = safe_clamp_min(u.abs().amax(dim=-1, keepdim=True), 1.0).detach()
+    v_sc = safe_clamp_min(v.abs().amax(dim=-1, keepdim=True), 1.0).detach()
+    u2 = (u / u_sc).square().sum(dim=-1, keepdim=True) * (u_sc * u_sc) if False else (
+        torch.where(u_sc > 1.0, torch.ones_like(u_sc), u.square().sum(dim=-1, keepdim=True))
+    )
+    v2 = torch.where(v_sc > 1.0, torch.ones_like(v_sc), v.square().sum(dim=-1, keepdim=True))
+    mx = safe_clamp_min(1.0 - u2, 0.0)
+    my = safe_clamp_min(1.0 - v2, 0.0)
+    num_s = (mx * inv_sc2) * s_uv + s_sq_s * u
     den_eps = 1e-30 if comp_dtype == torch.float64 else 1e-20
-    denom = safe_clamp_min(mx * my + c * s_xy_sq, den_eps)
-    return _cast_back_lowp(num / denom, orig_dtype)
+    denom_s = safe_clamp_min((mx * my) * inv_sc2 + s_sq_s, den_eps)
+    out = (num_s / denom_s) / sqrt_c
+    return _cast_back_lowp(out, orig_dtype)
 
 
 def poincare_expmap0(v: torch.Tensor, c: float) -> torch.Tensor:
-    """MPS-, low-precision-, and overflow-safe exponential map at the origin of B_c^d."""
+    """MPS-, low-precision-, scale-, and overflow-safe exponential map at the origin of B_c^d."""
     orig_dtype = v.dtype
     v_c = _safe_upcast_lowp(v)
     eps = 1e-15 if v_c.dtype == torch.float64 else 1e-12
     tiny = float(torch.finfo(v_c.dtype).tiny)
     sqrt_c = math.sqrt(c)
-    scale = safe_clamp_min(v_c.abs().amax(dim=-1, keepdim=True), 1.0)
-    v_s = v_c / scale
-    n_s = torch.linalg.vector_norm(v_s, dim=-1, keepdim=True)
-    zero_v = n_s <= tiny
-    small = (~zero_v) & (scale == 1.0) & (n_s < eps) & (sqrt_c * n_s < eps)
-    n_safe = torch.where(zero_v | small, torch.ones_like(n_s), n_s)
-    unit = torch.where(zero_v, torch.zeros_like(v_s), v_s / n_safe)
-    log_arg = math.log(sqrt_c) + torch.log(scale) + torch.log(n_safe)
-    arg = torch.exp(safe_clamp_max(log_arg, math.log(15.0)))
-    mapped = torch.where(zero_v, torch.zeros_like(v_c), torch.where(small, v_c, (torch.tanh(arg) / sqrt_c) * unit))
+    scale = v_c.abs().amax(dim=-1, keepdim=True)
+    zero_v = scale <= tiny
+    safe_scale = torch.where(zero_v, torch.ones_like(scale), scale).detach()
+    v_s = v_c / safe_scale
+    v_s_nz = torch.where(zero_v, torch.ones_like(v_s), v_s)
+    n_s = torch.linalg.vector_norm(v_s_nz, dim=-1, keepdim=True)
+    log_arg = math.log(sqrt_c) + torch.log(safe_scale) + torch.log(n_s)
+    small = zero_v | (log_arg < math.log(eps))
+    arg = torch.exp(safe_clamp_max(torch.where(small, torch.full_like(log_arg, -20.0), log_arg), math.log(15.0)))
+    unit = v_s / n_s
+    mapped = torch.where(small, v_c, (torch.tanh(arg) / sqrt_c) * unit)
     return _cast_back_lowp(poincare_project(mapped, c), orig_dtype)
 
 
 def poincare_expmap(x: torch.Tensor, v: torch.Tensor, c: float, *, step_scale: float = 1.0) -> torch.Tensor:
-    """MPS-, low-precision-, and overflow-safe exponential map on B_c^d (immune to MPSGraph clamp_min collisions)."""
+    """MPS-, low-precision-, scale-, and overflow-safe exponential map on B_c^d (exact gradcheck at v=0)."""
     orig_dtype = torch.result_type(x, v)
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    comp_dtype = _comp_dtype(orig_dtype)
     x_c = _safe_upcast_lowp(x).to(comp_dtype)
     v_c = _safe_upcast_lowp(v).to(comp_dtype)
     step_f = float(step_scale)
@@ -204,28 +232,33 @@ def poincare_expmap(x: torch.Tensor, v: torch.Tensor, c: float, *, step_scale: f
     eps = 1e-15 if comp_dtype == torch.float64 else 1e-12
     tiny = float(torch.finfo(comp_dtype).tiny)
     sqrt_c = math.sqrt(c)
-    x2 = safe_clamp_max(x_c.square().sum(dim=-1, keepdim=True), (1.0 - 1e-5) / c)
-    lambda_x = 2.0 / safe_clamp_min(1.0 - c * x2, 1e-5)
-    scale = safe_clamp_min(v_c.abs().amax(dim=-1, keepdim=True), 1.0)
-    v_s = v_c / scale
-    n_s = torch.linalg.vector_norm(v_s, dim=-1, keepdim=True)
-    zero_v = n_s <= tiny
-    n_safe = torch.where(zero_v, torch.ones_like(n_s), n_s)
-    unit = torch.where(zero_v, torch.zeros_like(v_s), v_s / n_safe)
+    u2 = safe_clamp_max((sqrt_c * x_c).square().sum(dim=-1, keepdim=True), 1.0 - 1e-5)
+    lambda_x = 2.0 / safe_clamp_min(1.0 - u2, 1e-5)
+    scale = v_c.abs().amax(dim=-1, keepdim=True)
+    zero_v = scale <= tiny
+    safe_scale = torch.where(zero_v, torch.ones_like(scale), scale).detach()
+    v_s = v_c / safe_scale
+    v_s_nz = torch.where(zero_v, torch.ones_like(v_s), v_s)
+    n_s = torch.linalg.vector_norm(v_s_nz, dim=-1, keepdim=True)
     coeff = 0.5 * sqrt_c * lambda_x
-    log_arg = torch.log(coeff) + math.log(abs_step) + torch.log(scale) + torch.log(n_safe)
-    arg = torch.exp(safe_clamp_max(log_arg, math.log(15.0)))
-    small = (~zero_v) & (scale == 1.0) & (log_arg < math.log(eps))
+    log_arg = torch.log(coeff) + math.log(abs_step) + torch.log(safe_scale) + torch.log(n_s)
+    max_step_lin = 1e290 if comp_dtype == torch.float64 else 1e30
+    can_small = abs_step <= max_step_lin
+    small = zero_v | ((log_arg < math.log(eps)) if can_small else zero_v)
+    arg = torch.exp(safe_clamp_max(torch.where(small, torch.full_like(log_arg, -20.0), log_arg), math.log(15.0)))
+    unit = v_s / n_s
+    step_lin = step_f if can_small else sign_step
+    v_small = torch.where(small, v_c, torch.zeros_like(v_c))
     second = torch.where(
-        zero_v,
-        torch.zeros_like(v_c),
-        torch.where(small, (0.5 * lambda_x * step_f) * v_c, (sign_step * torch.tanh(arg) / sqrt_c) * unit),
+        small,
+        (0.5 * lambda_x * step_lin) * v_small,
+        (sign_step * torch.tanh(arg) / sqrt_c) * unit,
     )
     out = poincare_project(poincare_mobius_add(x_c, second, c), c)
     return _cast_back_lowp(out, orig_dtype)
 
 
-def validate_product_spec(block_slices, block_geoms, block_curvatures, block_weights, coord_width: int):
+def validate_product_spec(block_slices, block_geoms, block_curvatures, block_weights, coord_width: int, *, dtype: torch.dtype | None = None):
     """Validate and normalize product-manifold block_spec=(slices, geoms, curvs, weights)."""
     if (
         not isinstance(block_slices, (list, tuple))
@@ -258,9 +291,9 @@ def validate_product_spec(block_slices, block_geoms, block_curvatures, block_wei
             raise ValueError(f"Unsupported product block geometry {bg!r}")
         if bg_n in ("hyperbolic", "lorentz"):
             try:
-                bc_f = _check_curvature(bc)
+                bc_f = _check_curvature(bc, dtype=dtype)
             except ValueError as error:
-                raise ValueError(f"Product {bg_n} block curvature must be finite and positive") from error
+                raise ValueError(f"Product {bg_n} block curvature must be finite and positive ({error})") from error
         else:
             if bc is None or _is_bool(bc) or _is_complex(bc) or getattr(bc, "ndim", 0) != 0:
                 raise ValueError("Euclidean product block curvature must be 0.0")
@@ -294,8 +327,14 @@ def _ball_distance(chord, left_margin, right_margin, curvature):
     return (2 / sqrt_c) * torch.asinh(sqrt_c * chord / (left_margin.sqrt() * right_margin.sqrt()))
 
 
+def _unit_ball_distance(unit_chord, left_margin, right_margin, curvature):
+    sqrt_c = curvature ** 0.5
+    return (2 / sqrt_c) * torch.asinh(unit_chord / (left_margin.sqrt() * right_margin.sqrt()))
+
+
 def _margin(points, curvature):
-    return 1 - curvature * points.square().sum(dim=-1)
+    u = (curvature ** 0.5) * points
+    return 1 - u.square().sum(dim=-1)
 
 
 def _asinh_safe(s: torch.Tensor) -> torch.Tensor:
@@ -307,69 +346,109 @@ def _asinh_safe(s: torch.Tensor) -> torch.Tensor:
     return torch.where(is_big, torch.log(s_big) + math.log(2.0), torch.asinh(s_small))
 
 
+def _asinh_scaled(s_k: torch.Tensor, log_k: torch.Tensor) -> torch.Tensor:
+    """Overflow-free asinh(s_k * exp(log_k)) for s_k >= 0 and log_k >= 0."""
+    big_log = math.log(1e14 if s_k.dtype == torch.float64 else 1e7)
+    tiny = float(torch.finfo(s_k.dtype).tiny)
+    s_pos = safe_clamp_min(s_k, tiny)
+    log_s = torch.log(s_pos) + log_k
+    is_big = log_s > big_log
+    s_small = torch.where(is_big, torch.zeros_like(s_k), s_k * torch.exp(torch.where(is_big, torch.zeros_like(log_k), log_k)))
+    return torch.where(is_big, log_s + math.log(2.0), torch.asinh(s_small))
+
+
 def lorentz_distance(left: torch.Tensor, right: torch.Tensor, curvature: float = 1.0) -> torch.Tensor:
     """Elementwise exact geodesic distance on the Lorentz hyperboloid L_c^d from unconstrained space coords."""
     orig_dtype = torch.result_type(left, right)
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(curvature, dtype=comp_dtype)
     sqrt_c = math.sqrt(c)
     inv_c = 1.0 / c
-    left = _safe_upcast_lowp(left)
-    right = _safe_upcast_lowp(right)
-    if left.dtype != comp_dtype:
-        left = left.to(comp_dtype)
-    if right.dtype != comp_dtype:
-        right = right.to(comp_dtype)
-    u_sq = left.square().sum(dim=-1)
-    v_sq = right.square().sum(dim=-1)
-    tl = torch.sqrt(inv_c + u_sq)
-    tr = torch.sqrt(inv_c + v_sq)
-    # 3-regime cancellation- and overflow-free identity for s = sinh(sqrt(c)*d/2) = sqrt(delta/2) >= 0:
-    #   (A) Both away from origin (c*r^2 > 1e-2): hypot(s_rad, ||s_ang_vec||) avoids both O(r^2)
-    #       cancellation and O(c*r^2) overflow even at r=1e19 (f32) / r=1e154 (f64).
-    #   (B) Both near origin (c*r^2 <= 1e-2): sqrt(0.25*c*(||u - v||^2 - (t_u - t_v)^2)).
-    #   (C) One near, one far: sqrt(0.5*(c*(t_u*t_v - u.v) - 1)).
-    thresh = 1e-2 * inv_c
+    left = _safe_upcast_lowp(left).to(comp_dtype)
+    right = _safe_upcast_lowp(right).to(comp_dtype)
     eps_s = 1e-24 if comp_dtype == torch.float64 else 1e-14
-    ru_safe = torch.sqrt(safe_clamp_min(u_sq, thresh))
-    rv_safe = torch.sqrt(safe_clamp_min(v_sq, thresh))
-    a_rad = tl + ru_safe
-    b_rad = tr + rv_safe
-    u_hat = left / ru_safe.unsqueeze(-1)
-    v_hat = right / rv_safe.unsqueeze(-1)
-    s_rad = (a_rad - b_rad) / (2.0 * torch.sqrt(a_rad) * torch.sqrt(b_rad))
-    ang_scale = 0.5 * sqrt_c * torch.sqrt(ru_safe) * torch.sqrt(rv_safe)
-    ang_vec = ang_scale.unsqueeze(-1) * (u_hat - v_hat)
-    max_ang = ang_vec.abs().amax(dim=-1)
-    scale_p = safe_clamp_min(torch.maximum(s_rad.abs(), max_ang), 1.0).detach()
-    s_sq_p = (s_rad / scale_p).square() + (ang_vec / scale_p.unsqueeze(-1)).square().sum(dim=-1)
-    s_polar = scale_p * (torch.sqrt(s_sq_p + eps_s) if torch.is_grad_enabled() else torch.sqrt(s_sq_p))
-
-    far_u = u_sq > thresh
-    far_v = v_sq > thresh
+    tiny = float(torch.finfo(comp_dtype).tiny)
+    su = safe_clamp_min(left.abs().amax(dim=-1, keepdim=True), 1.0).detach()
+    sv = safe_clamp_min(right.abs().amax(dim=-1, keepdim=True), 1.0).detach()
+    l_s = left / su
+    r_s = right / sv
+    u_s_sq = l_s.square().sum(dim=-1)
+    v_s_sq = r_s.square().sum(dim=-1)
+    su_1 = su.squeeze(-1)
+    sv_1 = sv.squeeze(-1)
+    inv_su = 1.0 / su_1
+    inv_sv = 1.0 / sv_1
+    tl_s = torch.sqrt((inv_c * inv_su) * inv_su + u_s_sq)
+    tr_s = torch.sqrt((inv_c * inv_sv) * inv_sv + v_s_sq)
+    tl = su_1 * tl_s
+    tr = sv_1 * tr_s
+    far_u = (sqrt_c * su_1) * torch.sqrt(u_s_sq.detach()) > 0.1
+    far_v = (sqrt_c * sv_1) * torch.sqrt(v_s_sq.detach()) > 0.1
     use_polar = far_u & far_v
     both_near = (~far_u) & (~far_v)
     mixed = (~use_polar) & (~both_near)
+
+    # (A) Polar regime (both far): amax-scaled & log-scaled for zero overflow even at r=2e38 / c=1e8
+    thresh_r = 0.1 / sqrt_c
+    u_s_sq_far = torch.where(far_u, u_s_sq, torch.ones_like(u_s_sq))
+    v_s_sq_far = torch.where(far_v, v_s_sq, torch.ones_like(v_s_sq))
+    ru_s = torch.where(far_u, torch.sqrt(u_s_sq_far), torch.full_like(su_1, thresh_r) * inv_su)
+    rv_s = torch.where(far_v, torch.sqrt(v_s_sq_far), torch.full_like(sv_1, thresh_r) * inv_sv)
+    a_s = tl_s + ru_s
+    b_s = tr_s + rv_s
+    m_sv = torch.maximum(su_1, sv_1).detach()
+    au = (su_1 / m_sv) * a_s
+    bv = (sv_1 / m_sv) * b_s
+    s_rad = (au - bv) / (2.0 * torch.sqrt(au) * torch.sqrt(bv))
+    u_hat = l_s / ru_s.unsqueeze(-1)
+    v_hat = r_s / rv_s.unsqueeze(-1)
+    log_ang = math.log(0.5 * sqrt_c) + 0.5 * (
+        torch.log(su_1) + torch.log(safe_clamp_min(ru_s, tiny))
+        + torch.log(sv_1) + torch.log(safe_clamp_min(rv_s, tiny))
+    )
+    log_k = safe_clamp_min(log_ang - 10.0, 0.0).detach()
+    s_rad_k = s_rad * torch.exp(-log_k)
+    ang_scale_k = torch.exp(log_ang - log_k)
+    ang_vec_k = ang_scale_k.unsqueeze(-1) * (u_hat - v_hat)
+    scale_p = safe_clamp_min(torch.maximum(s_rad_k.abs(), ang_vec_k.abs().amax(dim=-1)), 1.0).detach()
+    s_sq_p = (s_rad_k / scale_p).square() + (ang_vec_k / scale_p.unsqueeze(-1)).square().sum(dim=-1)
+    s_polar_k = scale_p * (torch.sqrt(s_sq_p + eps_s) if torch.is_grad_enabled() else torch.sqrt(s_sq_p))
+    d_polar = (2.0 / sqrt_c) * _asinh_scaled(s_polar_k, log_k)
+
+    # (B) Near-origin regime (both near): coordinate-unit distance with exact Euclidean small-c limit
     zero_l = torch.zeros_like(left)
     zero_r = torch.zeros_like(right)
     lc = torch.where(both_near.unsqueeze(-1), left, zero_l)
     rc = torch.where(both_near.unsqueeze(-1), right, zero_r)
-    tlc = torch.sqrt(inv_c + lc.square().sum(dim=-1))
-    trc = torch.sqrt(inv_c + rc.square().sum(dim=-1))
-    half_cart = safe_clamp_min(0.25 * c * ((lc - rc).square().sum(dim=-1) - (tlc - trc).square()), 0.0)
+    u_sq_c = lc.square().sum(dim=-1)
+    v_sq_c = rc.square().sum(dim=-1)
+    tlc = torch.sqrt(inv_c + u_sq_c)
+    trc = torch.sqrt(inv_c + v_sq_c)
+    dt_c = (u_sq_c - v_sq_c) / (tlc + trc)
+    cart_sq = safe_clamp_min((lc - rc).square().sum(dim=-1) - dt_c.square(), 0.0)
+    eps_cart = max(eps_s * min(1.0, inv_c), tiny * 16.0)
+    d_cart_raw = torch.sqrt(cart_sq + eps_cart) if torch.is_grad_enabled() else torch.sqrt(cart_sq)
+    s_cart = 0.5 * sqrt_c * d_cart_raw
+    small_cart = s_cart < (1e-6 if comp_dtype == torch.float64 else 1e-3)
+    d_cart = torch.where(small_cart, d_cart_raw, (2.0 / sqrt_c) * torch.asinh(s_cart))
+
+    # (C) Mixed regime (one near, one far): pre-scaled tl/tr avoiding squaring & c*r overflow
     ld = torch.where(mixed.unsqueeze(-1), left, zero_l)
     rd = torch.where(mixed.unsqueeze(-1), right, zero_r)
-    tld = torch.sqrt(inv_c + ld.square().sum(dim=-1))
-    trd = torch.sqrt(inv_c + rd.square().sum(dim=-1))
-    half_direct = safe_clamp_min(0.5 * (c * (tld * trd - (ld * rd).sum(dim=-1)) - 1.0), 0.0)
-    if torch.is_grad_enabled():
-        s_cart = torch.sqrt(half_cart + eps_s)
-        s_direct = torch.sqrt(half_direct + eps_s)
-    else:
-        s_cart = torch.sqrt(half_cart)
-        s_direct = torch.sqrt(half_direct)
-    s_val = torch.where(use_polar, s_polar, torch.where(both_near, s_cart, s_direct))
-    out = (2.0 / sqrt_c) * _asinh_safe(s_val)
+    tld = torch.where(mixed, tl, torch.zeros_like(tl))
+    trd = torch.where(mixed, tr, torch.zeros_like(tr))
+    sm = safe_clamp_min(torch.maximum(su_1, sv_1), 1.0).detach()
+    # In mixed, one of (tld, trd) is O(1/sqrt(c)) and the other is O(sm); divide the larger by sm
+    u_big = su_1 >= sv_1
+    tld_s = torch.where(u_big, tld / sm, tld)
+    trd_s = torch.where(u_big, trd, trd / sm)
+    ld_s = torch.where(u_big.unsqueeze(-1), ld / sm.unsqueeze(-1), ld)
+    rd_s = torch.where(u_big.unsqueeze(-1), rd, rd / sm.unsqueeze(-1))
+    half_dir_s = safe_clamp_min(0.5 * (c * (tld_s * trd_s - (ld_s * rd_s).sum(dim=-1)) - 1.0 / sm), 0.0)
+    s_dir_k = torch.sqrt(half_dir_s + eps_s) if torch.is_grad_enabled() else torch.sqrt(half_dir_s)
+    d_direct = (2.0 / sqrt_c) * _asinh_scaled(s_dir_k, 0.5 * torch.log(sm))
+
+    out = torch.where(use_polar, d_polar, torch.where(both_near, d_cart, d_direct))
     return _cast_back_lowp(out, orig_dtype)
 
 
@@ -416,13 +495,9 @@ def _pairwise_l2(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     if left.ndim != 2 or right.ndim != 2 or left.shape[1] != right.shape[1]:
         raise ValueError("Expected 2-D coordinate matrices with matching widths")
     orig_dtype = torch.result_type(left, right)
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
-    l_c = _safe_upcast_lowp(left)
-    r_c = _safe_upcast_lowp(right)
-    if l_c.dtype != comp_dtype:
-        l_c = l_c.to(comp_dtype)
-    if r_c.dtype != comp_dtype:
-        r_c = r_c.to(comp_dtype)
+    comp_dtype = _comp_dtype(orig_dtype)
+    l_c = _safe_upcast_lowp(left).to(comp_dtype)
+    r_c = _safe_upcast_lowp(right).to(comp_dtype)
     if torch.is_grad_enabled() and l_c.device.type == "mps":
         eps = 1e-24 if comp_dtype == torch.float64 else 1e-12
         out = torch.sqrt(safe_clamp_min(_pairwise_sq_l2(l_c, r_c), 0.0) + eps)
@@ -436,93 +511,121 @@ def lorentz_pairwise_distance(left: torch.Tensor, right: torch.Tensor, curvature
     if left.ndim != 2 or right.ndim != 2 or left.shape[1] != right.shape[1]:
         raise ValueError("Expected 2-D coordinate matrices with matching widths")
     orig_dtype = torch.result_type(left, right)
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(curvature, dtype=comp_dtype)
     sqrt_c = math.sqrt(c)
     inv_c = 1.0 / c
-    left = _safe_upcast_lowp(left)
-    right = _safe_upcast_lowp(right)
-    if left.dtype != comp_dtype:
-        left = left.to(comp_dtype)
-    if right.dtype != comp_dtype:
-        right = right.to(comp_dtype)
-    u_sq = left.square().sum(dim=-1, keepdim=True)
-    v_sq = right.square().sum(dim=-1).unsqueeze(0)
-    tl = torch.sqrt(inv_c + u_sq)
-    tr = torch.sqrt(inv_c + v_sq)
-    thresh = 1e-2 * inv_c
+    left = _safe_upcast_lowp(left).to(comp_dtype)
+    right = _safe_upcast_lowp(right).to(comp_dtype)
     eps_s = 1e-24 if comp_dtype == torch.float64 else 1e-14
-    ru_safe = torch.sqrt(safe_clamp_min(u_sq, thresh))
-    rv_safe = torch.sqrt(safe_clamp_min(v_sq, thresh))
-    a_rad = tl + ru_safe
-    b_rad = tr + rv_safe
-    u_hat = left / ru_safe
-    v_hat = right / rv_safe.transpose(0, 1)
-    s_rad = (a_rad - b_rad) / (2.0 * torch.sqrt(a_rad) * torch.sqrt(b_rad))
-    ang_scale = 0.5 * sqrt_c * torch.sqrt(ru_safe) * torch.sqrt(rv_safe)
-    if torch.is_grad_enabled():
-        s_polar = _scaled_pairwise_polar_s(u_hat, v_hat, ang_scale, s_rad, eps_s)
-    else:
-        ang_unit = torch.sqrt(safe_clamp_min(_pairwise_sq_l2(u_hat, v_hat), 0.0))
-        s_ang = ang_scale * ang_unit
-        scale_p = safe_clamp_min(torch.maximum(s_rad.abs(), s_ang), 1.0)
-        s_polar = scale_p * torch.sqrt((s_rad / scale_p).square() + (s_ang / scale_p).square())
-    far_u = u_sq > thresh
-    far_v = v_sq > thresh
+    tiny = float(torch.finfo(comp_dtype).tiny)
+    su = safe_clamp_min(left.abs().amax(dim=-1, keepdim=True), 1.0).detach()
+    sv = safe_clamp_min(right.abs().amax(dim=-1, keepdim=True), 1.0).detach()
+    l_s = left / su
+    r_s = right / sv
+    u_s_sq = l_s.square().sum(dim=-1, keepdim=True)
+    v_s_sq = r_s.square().sum(dim=-1).unsqueeze(0)
+    sv_row = sv.transpose(0, 1)
+    inv_su = 1.0 / su
+    inv_sv = 1.0 / sv_row
+    tl_s = torch.sqrt((inv_c * inv_su) * inv_su + u_s_sq)
+    tr_s = torch.sqrt((inv_c * inv_sv) * inv_sv + v_s_sq)
+    tl = su * tl_s
+    tr = sv_row * tr_s
+    far_u = (sqrt_c * su) * torch.sqrt(u_s_sq.detach()) > 0.1
+    far_v = (sqrt_c * sv_row) * torch.sqrt(v_s_sq.detach()) > 0.1
     use_polar = far_u & far_v
     both_near = (~far_u) & (~far_v)
+
+    thresh_r = 0.1 / sqrt_c
+    u_s_sq_far = torch.where(far_u, u_s_sq, torch.ones_like(u_s_sq))
+    v_s_sq_far = torch.where(far_v, v_s_sq, torch.ones_like(v_s_sq))
+    ru_s = torch.where(far_u, torch.sqrt(u_s_sq_far), torch.full_like(su, thresh_r) * inv_su)
+    rv_s = torch.where(far_v, torch.sqrt(v_s_sq_far), torch.full_like(sv_row, thresh_r) * inv_sv)
+    a_s = tl_s + ru_s
+    b_s = tr_s + rv_s
+    m_sv = torch.maximum(su, sv_row).detach()
+    au = (su / m_sv) * a_s
+    bv = (sv_row / m_sv) * b_s
+    s_rad = (au - bv) / (2.0 * torch.sqrt(au) * torch.sqrt(bv))
+    u_hat = l_s / ru_s
+    v_hat = r_s / rv_s.transpose(0, 1)
+    log_ang = math.log(0.5 * sqrt_c) + 0.5 * (
+        torch.log(su) + torch.log(safe_clamp_min(ru_s, tiny))
+        + torch.log(sv_row) + torch.log(safe_clamp_min(rv_s, tiny))
+    )
+    log_k = safe_clamp_min(log_ang - 10.0, 0.0).detach()
+    s_rad_k = s_rad * torch.exp(-log_k)
+    ang_scale_k = torch.exp(log_ang - log_k)
+    if torch.is_grad_enabled():
+        s_polar_k = _scaled_pairwise_polar_s(u_hat, v_hat, ang_scale_k, s_rad_k, eps_s)
+    else:
+        ang_unit = torch.sqrt(safe_clamp_min(_pairwise_sq_l2(u_hat, v_hat), 0.0))
+        s_ang = ang_scale_k * ang_unit
+        scale_p = safe_clamp_min(torch.maximum(s_rad_k.abs(), s_ang), 1.0)
+        s_polar_k = scale_p * torch.sqrt((s_rad_k / scale_p).square() + (s_ang / scale_p).square())
+    d_polar = (2.0 / sqrt_c) * _asinh_scaled(s_polar_k, log_k)
+
     zero_l = torch.zeros_like(left)
     zero_r = torch.zeros_like(right)
     near_u = ~far_u
     near_v_col = ~far_v.transpose(0, 1)
     lc = torch.where(near_u, left, zero_l)
     rc = torch.where(near_v_col, right, zero_r)
-    tlc = torch.sqrt(inv_c + lc.square().sum(dim=-1, keepdim=True))
-    trc = torch.sqrt(inv_c + rc.square().sum(dim=-1).unsqueeze(0))
-    half_cart = safe_clamp_min(0.25 * c * (_pairwise_sq_l2(lc, rc) - (tlc - trc).square()), 0.0)
-    lf = torch.where(far_u, left, zero_l)
-    rf = torch.where(far_v.transpose(0, 1), right, zero_r)
-    tlf = torch.where(far_u, tl, torch.zeros_like(tl))
-    trf = torch.where(far_v, tr, torch.zeros_like(tr))
+    u_sq_c = lc.square().sum(dim=-1, keepdim=True)
+    v_sq_c = rc.square().sum(dim=-1).unsqueeze(0)
+    tlc = torch.sqrt(inv_c + u_sq_c)
+    trc = torch.sqrt(inv_c + v_sq_c)
+    dt_c = (u_sq_c - v_sq_c) / (tlc + trc)
+    cart_sq = safe_clamp_min(_pairwise_sq_l2(lc, rc) - dt_c.square(), 0.0)
+    eps_cart = max(eps_s * min(1.0, inv_c), tiny * 16.0)
+    d_cart_raw = torch.sqrt(cart_sq + eps_cart) if torch.is_grad_enabled() else torch.sqrt(cart_sq)
+    s_cart = 0.5 * sqrt_c * d_cart_raw
+    small_cart = s_cart < (1e-6 if comp_dtype == torch.float64 else 1e-3)
+    d_cart = torch.where(small_cart, d_cart_raw, (2.0 / sqrt_c) * torch.asinh(s_cart))
+
+    lf_s = torch.where(far_u, l_s, zero_l)
+    rf_s = torch.where(far_v.transpose(0, 1), r_s, zero_r)
+    tlf_s = torch.where(far_u, tl_s, torch.zeros_like(tl_s))
+    trf_s = torch.where(far_v, tr_s, torch.zeros_like(tr_s))
     tln = torch.where(near_u, tl, torch.zeros_like(tl))
     trn = torch.where(near_v_col.transpose(0, 1), tr, torch.zeros_like(tr))
-    dot_mixed = (lf @ rc.T) + (lc @ rf.T)
-    prod_t_mixed = (tlf * trn) + (tln * trf)
-    half_direct = safe_clamp_min(0.5 * (c * (prod_t_mixed - dot_mixed) - 1.0), 0.0)
-    if torch.is_grad_enabled():
-        s_cart = torch.sqrt(half_cart + eps_s)
-        s_direct = torch.sqrt(half_direct + eps_s)
-    else:
-        s_cart = torch.sqrt(half_cart)
-        s_direct = torch.sqrt(half_direct)
-    s_val = torch.where(use_polar, s_polar, torch.where(both_near, s_cart, s_direct))
-    out = (2.0 / sqrt_c) * _asinh_safe(s_val)
+    sm = torch.where(far_u, su, sv_row).detach()
+    dot_mixed_s = (lf_s @ rc.T) + (lc @ rf_s.T)
+    prod_t_mixed_s = (tlf_s * trn) + (tln * trf_s)
+    half_dir_s = safe_clamp_min(0.5 * (c * (prod_t_mixed_s - dot_mixed_s) - 1.0 / sm), 0.0)
+    s_dir_k = torch.sqrt(half_dir_s + eps_s) if torch.is_grad_enabled() else torch.sqrt(half_dir_s)
+    d_direct = (2.0 / sqrt_c) * _asinh_scaled(s_dir_k, 0.5 * torch.log(sm))
+
+    out = torch.where(use_polar, d_polar, torch.where(both_near, d_cart, d_direct))
     return _cast_back_lowp(out, orig_dtype)
 
 
 def poincare_to_lorentz(points: torch.Tensor, curvature: float = 1.0, eps: float = 1e-5) -> torch.Tensor:
     """Isometric diffeomorphism from Poincaré ball B_c^d to Lorentz spatial coordinates z in R^d."""
     orig_dtype = points.dtype
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(curvature, dtype=comp_dtype)
-    points = _safe_upcast_lowp(points)
-    sq = safe_clamp_max(points.square().sum(dim=-1, keepdim=True), (1.0 - eps) / c)
-    out = (2.0 * points) / safe_clamp_min(1.0 - c * sq, eps)
+    points = _safe_upcast_lowp(points).to(comp_dtype)
+    u2 = safe_clamp_max((math.sqrt(c) * points).square().sum(dim=-1, keepdim=True), 1.0 - eps)
+    out = (2.0 * points) / safe_clamp_min(1.0 - u2, eps)
     return _cast_back_lowp(out, orig_dtype)
 
 
 def lorentz_to_poincare(points: torch.Tensor, curvature: float = 1.0, eps: float = 1e-6) -> torch.Tensor:
     """Isometric diffeomorphism from Lorentz spatial coordinates z in R^d to Poincaré ball B_c^d."""
+    del eps
     orig_dtype = points.dtype
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(curvature, dtype=comp_dtype)
-    pts = _safe_upcast_lowp(points)
+    pts = _safe_upcast_lowp(points).to(comp_dtype)
     sqrt_c = math.sqrt(c)
-    scale = safe_clamp_min(pts.abs().amax(dim=-1, keepdim=True), 1.0)
+    tiny_floor = float(torch.finfo(comp_dtype).tiny) * 16.0
+    scale = safe_clamp_min(pts.abs().amax(dim=-1, keepdim=True), 1.0).detach()
     p_s = pts / scale
     inv_scale = 1.0 / scale
     t_s = torch.sqrt(((1.0 / c) * inv_scale) * inv_scale + p_s.square().sum(dim=-1, keepdim=True))
-    out = p_s / safe_clamp_min(inv_scale + sqrt_c * t_s, eps)
+    out = p_s / safe_clamp_min(inv_scale + sqrt_c * t_s, tiny_floor)
     return _cast_back_lowp(out, orig_dtype)
 
 
@@ -530,14 +633,14 @@ def poincare_logmap0(points: torch.Tensor, curvature: float = 1.0, eps: float = 
     """Isometric logarithmic map at origin from Poincaré ball B_c^d to unit-metric tangent space (||v||_2 = d(0, x))."""
     del eps
     orig_dtype = points.dtype
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(curvature, dtype=comp_dtype)
     sqrt_c = math.sqrt(c)
-    pts = _safe_upcast_lowp(points)
+    pts = _safe_upcast_lowp(points).to(comp_dtype)
     eps_s = 1e-15 if comp_dtype == torch.float64 else 1e-6
     bnd_eps = 1e-15 if comp_dtype == torch.float64 else 1e-5
-    norm = torch.linalg.vector_norm(pts, dim=-1, keepdim=True)
-    scaled = sqrt_c * norm
+    u = sqrt_c * pts
+    scaled = torch.linalg.vector_norm(u, dim=-1, keepdim=True)
     scaled_clamped = safe_clamp(scaled, 0.0, 1.0 - bnd_eps)
     small = scaled < eps_s
     s_safe = torch.where(small, torch.ones_like(scaled_clamped), scaled_clamped)
@@ -547,20 +650,28 @@ def poincare_logmap0(points: torch.Tensor, curvature: float = 1.0, eps: float = 
 
 
 def lorentz_logmap0(points: torch.Tensor, curvature: float = 1.0, eps: float = 1e-6) -> torch.Tensor:
-    """Exact logarithmic map at origin from Lorentz spatial coordinates to tangent space T_0 L_c^d."""
+    """Exact overflow-free logarithmic map at origin from Lorentz spatial coordinates to tangent space T_0 L_c^d."""
     del eps
     orig_dtype = points.dtype
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    comp_dtype = _comp_dtype(orig_dtype)
     c = _check_curvature(curvature, dtype=comp_dtype)
     sqrt_c = math.sqrt(c)
-    pts = _safe_upcast_lowp(points)
+    pts = _safe_upcast_lowp(points).to(comp_dtype)
     eps_s = 1e-15 if comp_dtype == torch.float64 else 1e-6
-    norm = torch.linalg.vector_norm(pts, dim=-1, keepdim=True)
-    scaled = sqrt_c * norm
-    small = scaled < eps_s
-    s_safe = torch.where(small, torch.ones_like(scaled), scaled)
-    factor = torch.where(small, torch.ones_like(scaled), _asinh_safe(s_safe) / s_safe)
-    out = factor * pts
+    tiny = float(torch.finfo(comp_dtype).tiny)
+    scale = pts.abs().amax(dim=-1, keepdim=True)
+    zero_p = scale <= tiny
+    safe_scale = torch.where(zero_p, torch.ones_like(scale), scale).detach()
+    p_s = pts / safe_scale
+    p_s_nz = torch.where(zero_p, torch.ones_like(p_s), p_s)
+    n_s = torch.linalg.vector_norm(p_s_nz, dim=-1, keepdim=True)
+    log_s = math.log(sqrt_c) + torch.log(safe_scale) + torch.log(n_s)
+    small = zero_p | (log_s < math.log(eps_s))
+    log_k = safe_clamp_min(log_s - 10.0, 0.0).detach()
+    s_k = torch.exp(torch.where(small, torch.full_like(log_s, -20.0), log_s - log_k))
+    asinh_val = _asinh_scaled(s_k, log_k)
+    unit = p_s / n_s
+    out = torch.where(small, pts, (asinh_val / sqrt_c) * unit)
     return _cast_back_lowp(out, orig_dtype)
 
 
@@ -573,25 +684,28 @@ def pairwise_distance(left, right, curvature=None, *, geometry=None, block_spec=
         if left.ndim != 2 or right.ndim != 2 or left.shape[1] != right.shape[1]:
             raise ValueError("Expected 2-D coordinate matrices with matching widths")
         orig_dtype = torch.result_type(left, right)
-        comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+        comp_dtype = _comp_dtype(orig_dtype)
         c = _check_curvature(curvature, dtype=comp_dtype)
-        l_c = _safe_upcast_lowp(left).to(comp_dtype)
-        r_c = _safe_upcast_lowp(right).to(comp_dtype)
-        chord = _pairwise_l2(l_c, r_c)
-        out = _ball_distance(chord, _margin(l_c, c)[:, None], _margin(r_c, c)[None, :], c)
+        sqrt_c = math.sqrt(c)
+        l_u = sqrt_c * _safe_upcast_lowp(left).to(comp_dtype)
+        r_u = sqrt_c * _safe_upcast_lowp(right).to(comp_dtype)
+        unit_chord = _pairwise_l2(l_u, r_u)
+        ml = 1.0 - l_u.square().sum(dim=-1)
+        mr = 1.0 - r_u.square().sum(dim=-1)
+        out = _unit_ball_distance(unit_chord, ml[:, None], mr[None, :], c)
         return _cast_back_lowp(out, orig_dtype)
     if g == "lorentz":
-        return lorentz_pairwise_distance(left, right, curvature=_check_curvature(curvature))
+        return lorentz_pairwise_distance(left, right, curvature=curvature)
     if g == "product":
         if block_spec is None or not isinstance(block_spec, (list, tuple)) or len(block_spec) != 4:
             raise ValueError("Product geometry pairwise_distance requires block_spec=(slices, geoms, curvs, weights)")
         if left.ndim != 2 or right.ndim != 2 or left.shape[1] != right.shape[1]:
             raise ValueError("Expected 2-D coordinate matrices with matching widths")
         orig_dtype = torch.result_type(left, right)
-        comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+        comp_dtype = _comp_dtype(orig_dtype)
         l_c = _safe_upcast_lowp(left).to(comp_dtype)
         r_c = _safe_upcast_lowp(right).to(comp_dtype)
-        slices, geoms, curvs, weights = validate_product_spec(*block_spec, l_c.shape[1])
+        slices, geoms, curvs, weights = validate_product_spec(*block_spec, l_c.shape[1], dtype=comp_dtype)
         sq_total = torch.zeros((l_c.shape[0], r_c.shape[0]), dtype=comp_dtype, device=l_c.device)
         for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
             dk = pairwise_distance(l_c[:, s:e], r_c[:, s:e], curvature=bc if bg != "euclidean" else None, geometry=bg)
@@ -607,7 +721,7 @@ def pairwise_distance(left, right, curvature=None, *, geometry=None, block_spec=
 
 def _safe_l2(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     orig_dtype = torch.result_type(left, right)
-    comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    comp_dtype = _comp_dtype(orig_dtype)
     l_c = _safe_upcast_lowp(left).to(comp_dtype)
     r_c = _safe_upcast_lowp(right).to(comp_dtype)
     diff = l_c - r_c
@@ -635,7 +749,7 @@ class _EdgeDistances:
         if self.geometry == "lorentz":
             return lorentz_distance(left, right, float(self.curvature.item()))
         orig_dtype = torch.result_type(left, right)
-        comp_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+        comp_dtype = _comp_dtype(orig_dtype)
         l_c = _safe_upcast_lowp(left).to(comp_dtype)
         r_c = _safe_upcast_lowp(right).to(comp_dtype)
         if self.geometry == "product":
@@ -645,8 +759,10 @@ class _EdgeDistances:
                 if bg == "lorentz":
                     dk = lorentz_distance(lb, rb, bc)
                 elif bg == "hyperbolic":
-                    chord_b = _safe_l2(lb, rb)
-                    dk = _ball_distance(chord_b, _margin(lb, bc), _margin(rb, bc), bc)
+                    bc_f = _check_curvature(bc, dtype=comp_dtype)
+                    sqrt_bc = math.sqrt(bc_f)
+                    lu, ru = sqrt_bc * lb, sqrt_bc * rb
+                    dk = _unit_ball_distance(_safe_l2(lu, ru), 1.0 - lu.square().sum(dim=-1), 1.0 - ru.square().sum(dim=-1), bc_f)
                 else:
                     dk = _safe_l2(lb, rb)
                 sq = sq + float(bw) * (dk * dk)
@@ -656,13 +772,15 @@ class _EdgeDistances:
             else:
                 out = torch.sqrt(safe_clamp_min(sq, 0.0))
             return _cast_back_lowp(out, orig_dtype)
-        chord = _safe_l2(l_c, r_c)
         c = self.curvature
         if c is None:
+            chord = _safe_l2(l_c, r_c)
             out = chord if self.distance_scale == 1.0 else chord * self.distance_scale
             return _cast_back_lowp(out, orig_dtype)
         c_f = _check_curvature(float(c.item()), dtype=comp_dtype)
-        out = _ball_distance(chord, _margin(l_c, c_f), _margin(r_c, c_f), c_f)
+        sqrt_c = math.sqrt(c_f)
+        lu, ru = sqrt_c * l_c, sqrt_c * r_c
+        out = _unit_ball_distance(_safe_l2(lu, ru), 1.0 - lu.square().sum(dim=-1), 1.0 - ru.square().sum(dim=-1), c_f)
         return _cast_back_lowp(out, orig_dtype)
 
     def _lookup(self, indices):
@@ -733,19 +851,26 @@ class LorentzEmbedding(_EdgeDistances, torch.nn.Embedding):
 
     geometry = "lorentz"
 
-    def __init__(self, num_embeddings, embedding_dim, curvature=1.0, root_concept_index=None, *, has_radius_column=False):
-        c_raw = _check_curvature(curvature, dtype=torch.float32)
-        c = torch.tensor(c_raw, dtype=torch.float32).item()
+    def __init__(self, num_embeddings, embedding_dim, curvature=1.0, root_concept_index=None, *, has_radius_column=False, dtype=None):
+        eff_dtype = torch.float32 if dtype is None else dtype
+        check_dtype = torch.float32 if eff_dtype in (torch.float16, torch.bfloat16) else eff_dtype
+        c_raw = _check_curvature(curvature, dtype=check_dtype)
+        c = torch.tensor(c_raw, dtype=check_dtype).item()
         self.distance_scale = 1.0
         self.has_radius_column = bool(has_radius_column)
-        super().__init__(num_embeddings, embedding_dim)
-        self.register_buffer("_curvature", torch.tensor(c, dtype=torch.float32))
+        self._init_c = c
+        super().__init__(num_embeddings, embedding_dim, dtype=eff_dtype)
+        self.register_buffer("_curvature", torch.tensor(c, dtype=check_dtype))
         self._anchor(root_concept_index)
 
     def reset_parameters(self):
         with torch.no_grad():
-            self.weight.uniform_(-0.01, 0.01)
-            if getattr(self, "has_radius_column", False):
+            c = float(getattr(self, "_init_c", 1.0))
+            has_rad = getattr(self, "has_radius_column", False)
+            coord_dim = max(1, self.weight.shape[1] - (1 if has_rad else 0))
+            scale = min(0.01, 0.01 / math.sqrt(c * coord_dim))
+            self.weight.uniform_(-scale, scale)
+            if has_rad:
                 self.weight[:, -1].fill_(1.0)
             self._anchor(getattr(self, "root_concept_index", None))
 
@@ -774,7 +899,10 @@ class ProductManifoldEmbedding(_EdgeDistances, torch.nn.Embedding):
         root_concept_index=None,
         *,
         has_radius_column=False,
+        dtype=None,
     ):
+        eff_dtype = torch.float32 if dtype is None else dtype
+        check_dtype = torch.float32 if eff_dtype in (torch.float16, torch.bfloat16) else eff_dtype
         self.distance_scale = 1.0
         self.has_radius_column = bool(has_radius_column)
         coord_width = embedding_dim - (1 if self.has_radius_column else 0)
@@ -785,23 +913,24 @@ class ProductManifoldEmbedding(_EdgeDistances, torch.nn.Embedding):
         raw_curvs = list(block_curvatures) if block_curvatures is not None else [0.0] * len(raw_slices)
         raw_weights = list(block_weights) if block_weights is not None else [1.0] * len(raw_slices)
         self.block_slices, self.block_geoms, self.block_curvatures, self.block_weights = validate_product_spec(
-            raw_slices, raw_geoms, raw_curvs, raw_weights, coord_width
+            raw_slices, raw_geoms, raw_curvs, raw_weights, coord_width, dtype=check_dtype
         )
-        super().__init__(num_embeddings, embedding_dim)
+        super().__init__(num_embeddings, embedding_dim, dtype=eff_dtype)
         self._anchor(root_concept_index)
 
     def reset_parameters(self):
         with torch.no_grad():
             self.weight.uniform_(-0.005, 0.005)
             for (s, e), bg, bc in zip(self.block_slices, self.block_geoms, self.block_curvatures):
+                blk = self.weight[:, s:e]
+                width = max(1, e - s)
                 if bg == "hyperbolic":
-                    blk = self.weight[:, s:e]
-                    width = max(1, e - s)
                     scale = min(0.005, 0.005 / math.sqrt(bc * width))
                     blk.uniform_(-scale, scale)
-                    max_n = 0.985 / math.sqrt(bc)
-                    nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
-                    blk.mul_(safe_clamp_max(max_n / nrm, 1.0))
+                    blk.copy_(poincare_project(blk, bc, max_scaled=0.985))
+                elif bg == "lorentz":
+                    scale = min(0.005, 0.005 / math.sqrt(bc * width))
+                    blk.uniform_(-scale, scale)
             if getattr(self, "has_radius_column", False):
                 self.weight[:, -1].fill_(1.0)
             self._anchor(getattr(self, "root_concept_index", None))
@@ -814,7 +943,7 @@ class EuclideanEmbedding(_EdgeDistances, torch.nn.Embedding):
     geometry = "euclidean"
     curvature = None
 
-    def __init__(self, num_embeddings, embedding_dim, root_concept_index=None, distance_scale=1.0, *, has_radius_column=False):
+    def __init__(self, num_embeddings, embedding_dim, root_concept_index=None, distance_scale=1.0, *, has_radius_column=False, dtype=None):
         if _is_bool(distance_scale) or _is_complex(distance_scale) or distance_scale is None or getattr(distance_scale, "ndim", 0) != 0:
             raise ValueError("Euclidean distance scale must be finite and positive")
         try:
@@ -825,7 +954,7 @@ class EuclideanEmbedding(_EdgeDistances, torch.nn.Embedding):
             raise ValueError("Euclidean distance scale must be finite and positive")
         self.distance_scale = ds_f
         self.has_radius_column = bool(has_radius_column)
-        super().__init__(num_embeddings, embedding_dim)
+        super().__init__(num_embeddings, embedding_dim, dtype=torch.float32 if dtype is None else dtype)
         self._anchor(root_concept_index)
 
     def reset_parameters(self):
@@ -852,6 +981,7 @@ def create_embedding(
     block_curvatures=None,
     block_weights=None,
     has_radius_column=False,
+    dtype=None,
 ):
     if (
         _is_bool(num_embeddings) or _is_bool(embedding_dim)
@@ -861,30 +991,39 @@ def create_embedding(
         raise ValueError("Embedding table dimensions must be positive integers")
     if has_radius_column and embedding_dim < 2:
         raise ValueError("Disk representation requires embedding_dim >= 2 (center + radius)")
+    eff_dtype = torch.float32 if dtype is None else dtype
+    check_dtype = torch.float32 if eff_dtype in (torch.float16, torch.bfloat16) else eff_dtype
     g = normalize_geometry(geometry)
     if g == "euclidean":
         model = EuclideanEmbedding(
             num_embeddings, embedding_dim, root_concept_index, euclidean_distance_scale,
-            has_radius_column=has_radius_column,
+            has_radius_column=has_radius_column, dtype=eff_dtype,
         )
     elif g == "lorentz":
         model = LorentzEmbedding(
             num_embeddings, embedding_dim, curvature, root_concept_index,
-            has_radius_column=has_radius_column,
+            has_radius_column=has_radius_column, dtype=eff_dtype,
         )
     elif g == "product":
         model = ProductManifoldEmbedding(
             num_embeddings, embedding_dim, block_slices, block_geoms, block_curvatures, block_weights,
-            root_concept_index, has_radius_column=has_radius_column,
+            root_concept_index, has_radius_column=has_radius_column, dtype=eff_dtype,
         )
     elif g == "hyperbolic":
-        c_raw = _check_curvature(curvature, dtype=torch.float32)
-        curvature = torch.tensor(c_raw, dtype=torch.float32).item()
-        manifold = PoincareBall(c=Curvature(curvature, constraining_strategy=torch.nn.Identity()))
+        c_raw = _check_curvature(curvature, dtype=check_dtype)
+        curvature_val = torch.tensor(c_raw, dtype=check_dtype).item()
+        curv_obj = Curvature(curvature_val, constraining_strategy=torch.nn.Identity())
+        if check_dtype == torch.float64:
+            curv_obj.value = torch.nn.Parameter(torch.tensor(curvature_val, dtype=torch.float64), requires_grad=False)
+        manifold = PoincareBall(c=curv_obj)
         model = PoincareEmbedding(
             num_embeddings, embedding_dim, manifold, root_concept_index,
             has_radius_column=has_radius_column,
         )
+        if eff_dtype != torch.float32:
+            model = model.to(dtype=eff_dtype)
+            if check_dtype == torch.float64:
+                model.manifold.c.value.data = torch.tensor(curvature_val, dtype=torch.float64)
     else:
         raise ValueError(f"Unknown embedding geometry {geometry!r}")
     return model

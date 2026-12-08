@@ -15,14 +15,20 @@ from context.train import _args_with_defaults, _train, output_folder
 def refit(args, learning_rates, selection_identity):
     from context.methods import normalize_geometry, resolve_method_config, resolve_method_spec
 
-    if selection_identity is not None and not isinstance(selection_identity, dict):
-        raise ValueError("selection_identity must be a dict or None")
+    if selection_identity is not None:
+        if not isinstance(selection_identity, dict):
+            raise ValueError("selection_identity must be a dict or None")
+        try:
+            json.dumps(selection_identity, allow_nan=False)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"selection_identity must be finite JSON-serializable: {error}") from error
     settings = replace(_args_with_defaults(args), validation_fraction=0, eval_interval=0, retrieval_direction="observed")
     if normalize_geometry(settings.geometry) == "both":
         raise ValueError("Choose the selected geometry for the full-graph refit")
     if (
         learning_rates is None
         or isinstance(learning_rates, (str, bytes, Mapping))
+        or getattr(learning_rates, "ndim", 1) == 0
         or not hasattr(learning_rates, "__iter__")
     ):
         raise ValueError("learning_rates must be an iterable of positive finite floats")
@@ -61,6 +67,8 @@ def refit_selected(selection_folder, args):
         raise ValueError("graph_file must be a path string")
     if getattr(args, "concept_map", None) is not None and (not isinstance(args.concept_map, (str, Path)) or "\x00" in str(args.concept_map)):
         raise ValueError("concept_map must be a path string")
+    if not isinstance(selection_folder, (str, Path)) or not str(selection_folder) or "\x00" in str(selection_folder):
+        raise ValueError("selection_folder must be a valid path string")
     selection_folder = Path(selection_folder).resolve()
     selection_path = selection_folder / "training.json"
     try:
@@ -77,6 +85,8 @@ def refit_selected(selection_folder, args):
         raise ValueError("Refit requires a validation-selected run")
     if not isinstance(record["settings"], dict):
         raise ValueError("Malformed selection training.json: settings must be an object")
+    if not isinstance(record["settings"].get("geometry"), str) or not record["settings"]["geometry"].strip():
+        raise ValueError("Malformed selection training.json: settings must specify a string 'geometry'")
     try:
         saved = Args(**record["settings"])
     except TypeError as error:

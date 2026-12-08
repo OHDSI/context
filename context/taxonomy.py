@@ -29,7 +29,7 @@ def omop_taxonomy(concept_file, relationship_file, concept_ids, root, scope, voc
         raise ValueError("concept_policy must be standard or active")
     if relationship_direction not in ("child_to_parent", "parent_to_child"):
         raise ValueError("Choose the direction of the OMOP relationship")
-    active = pl.col("invalid_reason").fill_null("") == ""
+    active = pl.col("invalid_reason").fill_null("").str.strip_chars() == ""
     concepts = _scan(concept_file).filter(active)
     if root is not None:
         root = integer_id(root)
@@ -146,6 +146,8 @@ def _sql_execute(connection, sql_qmark, params=()):
         sql = sql_qmark
     if hasattr(connection, "cursor"):
         cur = connection.cursor()
+        if isinstance(connection, sqlite3.Connection):
+            cur.row_factory = None
         try:
             cur.execute(sql, params)
         except BaseException:
@@ -207,9 +209,10 @@ def sql_omop_taxonomy(
         if not isinstance(vocabulary_id, str) or not vocabulary_id.strip():
             raise ValueError("vocabulary_id must be a non-empty string")
 
+    active_sql = "TRIM(COALESCE(invalid_reason, '')) = ''"
     if not vocabulary_id:
         if root is None:
-            sql = f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = ''"
+            sql = f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE {active_sql}"
             cur, should_close = _sql_execute(connection, sql, ())
             try:
                 vocabularies = [r[0] for r in cur.fetchall() if r[0] is not None and str(r[0]).strip() != ""]
@@ -218,11 +221,11 @@ def sql_omop_taxonomy(
                     cur.close()
         else:
             vocab_set = set()
-            # Probe one active non-null concept_id to determine whether native numeric `concept_id = ?` is
-            # type-safe (avoids `VARCHAR = INTEGER` errors that abort PostgreSQL transactions).
+            # Probe one active non-null concept_id to determine whether native numeric `concept_id = ?` is needed
+            # (float/Decimal columns or dynamic-typed sqlite3; integer & VARCHAR columns match cleanly via ANSI CAST).
             cur_probe, close_probe = _sql_execute(
                 connection,
-                f"SELECT concept_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL LIMIT 1",
+                f"SELECT concept_id FROM {c_tbl} WHERE {active_sql} AND concept_id IS NOT NULL LIMIT 1",
                 (),
             )
             try:
@@ -232,31 +235,27 @@ def sql_omop_taxonomy(
                     cur_probe.close()
             sample = sample_rows[0][0] if sample_rows else None
             if sample is not None:
-                is_numeric_col = (
-                    isinstance(sample, (int, float, Decimal, np.integer, np.floating))
+                is_float_or_dec = (
+                    isinstance(sample, (float, Decimal, np.floating))
                     and not isinstance(sample, (bool, np.bool_))
                 )
-                # On sqlite3 (dynamic per-row typing), `concept_id = ?` never aborts transactions and
-                # catches REAL rows even when row 1 is TEXT.
-                if is_numeric_col or isinstance(connection, sqlite3.Connection):
+                # Run numeric equality only for sqlite3 (dynamic typing, never aborts tx) or float/Decimal columns
+                # (avoids PostgreSQL INT4 NumericValueOutOfRange aborting autocommit=False transactions).
+                if is_float_or_dec or isinstance(connection, sqlite3.Connection):
+                    cur, should_close = _sql_execute(
+                        connection,
+                        f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE {active_sql} AND concept_id = ?",
+                        (root,),
+                    )
                     try:
-                        cur, should_close = _sql_execute(
-                            connection,
-                            f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE COALESCE(invalid_reason, '') = '' AND concept_id = ?",
-                            (root,),
-                        )
-                        try:
-                            for r in cur.fetchall():
-                                if r[0] is not None and str(r[0]).strip() != "":
-                                    vocab_set.add(r[0])
-                        finally:
-                            if should_close:
-                                cur.close()
-                    except Exception:
-                        pass
-                # Always also run portable ANSI SQL canonicalized text match so VARCHAR/TEXT columns
-                # (leading zeros, +/- signs, whitespace/tabs/vt/ff, '-005'/'-0'/'+0') and mixed SQLite columns
-                # never silently miss ambiguous vocabularies.
+                        for r in cur.fetchall():
+                            if r[0] is not None and str(r[0]).strip() != "":
+                                vocab_set.add(r[0])
+                    finally:
+                        if should_close:
+                            cur.close()
+                # Portable ANSI SQL canonicalized text match covers INT2/INT4/INT8/BIGINT and VARCHAR/TEXT
+                # (leading zeros, +/- signs, whitespace/tabs/vt/ff, '-005'/'-0'/'+0') with zero tx abort risk.
                 norm_expr = (
                     "TRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
                     "CAST(concept_id AS VARCHAR), ?, ' '), ?, ' '), ?, ' '), ?, ' '), ?, ' '))"
@@ -265,7 +264,7 @@ def sql_omop_taxonomy(
                 if root == 0:
                     sql_txt = (
                         f"WITH _ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
-                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL), "
+                        f"WHERE {active_sql} AND concept_id IS NOT NULL), "
                         f"_ctx_u AS (SELECT vocabulary_id, "
                         f"CASE WHEN SUBSTR(s, 1, 1) IN ('+', '-') THEN SUBSTR(s, 2) ELSE s END AS u FROM _ctx_c) "
                         f"SELECT DISTINCT vocabulary_id FROM _ctx_u WHERE u != '' AND LTRIM(u, '0') = ''"
@@ -274,7 +273,7 @@ def sql_omop_taxonomy(
                 elif root > 0:
                     sql_txt = (
                         f"WITH _ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
-                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL), "
+                        f"WHERE {active_sql} AND concept_id IS NOT NULL), "
                         f"_ctx_u AS (SELECT vocabulary_id, "
                         f"CASE WHEN SUBSTR(s, 1, 1) = '+' THEN SUBSTR(s, 2) ELSE s END AS u FROM _ctx_c) "
                         f"SELECT DISTINCT vocabulary_id FROM _ctx_u WHERE LTRIM(u, '0') = ?"
@@ -283,7 +282,7 @@ def sql_omop_taxonomy(
                 else:
                     sql_txt = (
                         f"WITH _ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
-                        f"WHERE COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL) "
+                        f"WHERE {active_sql} AND concept_id IS NOT NULL) "
                         f"SELECT DISTINCT vocabulary_id FROM _ctx_c "
                         f"WHERE SUBSTR(s, 1, 1) = '-' AND LTRIM(SUBSTR(s, 2), '0') = ?"
                     )
@@ -305,7 +304,7 @@ def sql_omop_taxonomy(
     cur, should_close = _sql_execute(
         connection,
         f"SELECT DISTINCT concept_id FROM {c_tbl} "
-        f"WHERE vocabulary_id = ? AND COALESCE(invalid_reason, '') = '' AND concept_id IS NOT NULL{std_clause} ORDER BY concept_id",
+        f"WHERE vocabulary_id = ? AND {active_sql} AND concept_id IS NOT NULL{std_clause} ORDER BY concept_id",
         (vocabulary_id,),
     )
     try:
@@ -318,7 +317,7 @@ def sql_omop_taxonomy(
     cur, should_close = _sql_execute(
         connection,
         f"SELECT {p_col}, {c_col} FROM {r_tbl} "
-        f"WHERE relationship_id = ? AND COALESCE(invalid_reason, '') = '' AND {p_col} IS NOT NULL AND {c_col} IS NOT NULL",
+        f"WHERE relationship_id = ? AND {active_sql} AND {p_col} IS NOT NULL AND {c_col} IS NOT NULL",
         (relationship_id,),
     )
     try:

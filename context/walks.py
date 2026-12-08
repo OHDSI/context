@@ -224,20 +224,45 @@ def walk_coordinates(dataset, args, stage):
             model = Word2Vec.load(str(checkpoint))
         except Exception as error:
             raise ValueError(f"Corrupt walk recovery checkpoint: {checkpoint}") from error
+        if not isinstance(model, Word2Vec):
+            raise ValueError(f"Malformed walk recovery checkpoint: {checkpoint}")
         epoch_done = getattr(model, "context_walk_epoch", None)
         if type(epoch_done) is not int or not (0 <= epoch_done <= cfg.epochs):
             raise ValueError(f"Malformed walk recovery checkpoint: {checkpoint}")
         corpus_count = getattr(model, "corpus_count", None)
         wv_vecs = getattr(getattr(model, "wv", None), "vectors", None)
+        vocab_n = len(model.wv) if hasattr(model, "wv") else 0
         if (
-            not hasattr(model, "wv") or len(model.wv) == 0
+            vocab_n == 0
             or type(corpus_count) is not int or corpus_count <= 0
             or type(getattr(model.wv, "vector_size", None)) is not int
             or model.wv.vector_size != args.embedding_dim
             or not isinstance(wv_vecs, np.ndarray)
-            or wv_vecs.ndim != 2 or wv_vecs.shape[1] != args.embedding_dim
+            or wv_vecs.ndim != 2 or wv_vecs.shape != (vocab_n, args.embedding_dim)
+            or not np.issubdtype(wv_vecs.dtype, np.floating)
+            or not np.isfinite(wv_vecs).all()
+            or getattr(model, "hs", None) != int(hs)
+            or getattr(model, "negative", None) != neg_k
         ):
             raise ValueError(f"Incompatible or uninitialized walk recovery checkpoint: {checkpoint}")
+        if int(hs):
+            syn1 = getattr(model, "syn1", None)
+            if (
+                not isinstance(syn1, np.ndarray) or syn1.ndim != 2
+                or syn1.shape != (vocab_n, args.embedding_dim)
+                or not np.issubdtype(syn1.dtype, np.floating)
+                or not np.isfinite(syn1).all()
+            ):
+                raise ValueError(f"Corrupt hierarchical-softmax weights in walk recovery checkpoint: {checkpoint}")
+        if neg_k > 0:
+            syn1neg = getattr(model, "syn1neg", None)
+            if (
+                not isinstance(syn1neg, np.ndarray) or syn1neg.ndim != 2
+                or syn1neg.shape != (vocab_n, args.embedding_dim)
+                or not np.issubdtype(syn1neg.dtype, np.floating)
+                or not np.isfinite(syn1neg).all()
+            ):
+                raise ValueError(f"Corrupt negative-sampling weights in walk recovery checkpoint: {checkpoint}")
     else:
         model = Word2Vec(
             vector_size=args.embedding_dim, window=cfg.window, min_count=1, sg=1,

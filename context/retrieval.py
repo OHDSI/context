@@ -146,7 +146,8 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
     if geometry == "euclidean":
         return cdist(left, right, metric="sqeuclidean")
     if geometry == "hyperbolic":
-        scores = cdist(left, right, metric="sqeuclidean")
+        sc = np.sqrt(float(curvature))
+        scores = cdist(left * sc, right * sc, metric="sqeuclidean")
         return scores / right_meta[None, :]
     if geometry == "lorentz":
         return _lorentz_sinh_half_np(left, right, float(curvature), left_meta, right_meta)
@@ -161,10 +162,11 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
             elif bg_n == "hyperbolic":
                 c = float(bc)
                 sc = np.sqrt(c)
-                ml = 1.0 - c * np.einsum("ij,ij->i", lb, lb)
-                mr = 1.0 - c * np.einsum("ij,ij->i", rb, rb)
-                chord = cdist(lb, rb, metric="euclidean")
-                dk = (2.0 / sc) * np.arcsinh(sc * chord / (np.sqrt(ml)[:, None] * np.sqrt(mr)[None, :]))
+                lu, ru = lb * sc, rb * sc
+                ml = 1.0 - np.einsum("ij,ij->i", lu, lu)
+                mr = 1.0 - np.einsum("ij,ij->i", ru, ru)
+                chord = cdist(lu, ru, metric="euclidean")
+                dk = (2.0 / sc) * np.arcsinh(chord / (np.sqrt(ml)[:, None] * np.sqrt(mr)[None, :]))
                 dk2 = dk * dk
             else:  # lorentz
                 c = float(bc)
@@ -205,8 +207,10 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
             raise ValueError("Curvature must be finite and positive") from error
         if curvature <= 0:
             raise ValueError("Curvature must be finite and positive")
+        sc_p = np.sqrt(curvature)
         with np.errstate(over="ignore", invalid="ignore"):
-            aux = 1.0 - curvature * np.einsum("ij,ij->i", points, points)
+            pu = points * sc_p
+            aux = 1.0 - np.einsum("ij,ij->i", pu, pu)
         if not np.isfinite(aux).all() or (aux <= 0).any():
             raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif geometry == "lorentz":
@@ -272,8 +276,10 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
                     raise ValueError("Poincaré product block curvature must be finite and positive")
                 norm_curvs.append(bc_f)
                 blk = points[:, int(s):int(e)]
+                sc_b = np.sqrt(bc_f)
                 with np.errstate(over="ignore", invalid="ignore"):
-                    m_blk = 1.0 - bc_f * np.einsum("ij,ij->i", blk, blk)
+                    bu = blk * sc_b
+                    m_blk = 1.0 - np.einsum("ij,ij->i", bu, bu)
                 if not np.isfinite(m_blk).all() or (m_blk <= 0).any():
                     raise ValueError("Poincaré product block coordinates lie outside the open Poincaré ball")
             elif bg_n == "lorentz":

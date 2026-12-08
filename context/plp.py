@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import tempfile
 import warnings
+import zlib
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
@@ -45,7 +46,7 @@ def _integer_id(value, field):
     if isinstance(value, (bool, np.bool_, complex, np.complexfloating)) or not isinstance(value, (Real, Decimal)):
         raise ValueError(f"Expected a nonnegative integer for {field}")
     if isinstance(value, Decimal):
-        if not value.is_finite():
+        if not value.is_finite() or value < 0 or value > Decimal((1 << 63) - 1):
             raise ValueError(f"Expected a nonnegative integer for {field}")
     elif not math.isfinite(value):
         raise ValueError(f"Expected a nonnegative integer for {field}")
@@ -61,7 +62,7 @@ def _integer_id(value, field):
 def _mapped_ids(values):
     concepts = set()
     for value in values:
-        if value is None or (isinstance(value, float) and math.isnan(value)):
+        if value is None or (isinstance(value, (float, np.floating)) and math.isnan(float(value))):
             continue
         concept = _integer_id(value, "conceptId")
         if concept:
@@ -146,8 +147,11 @@ def _file_concepts(source, analysis_ids):
             raise ValueError("Expected exactly one SQLite or DuckDB database in the Andromeda archive")
         with tempfile.TemporaryDirectory() as temporary:
             database = Path(temporary) / "covariates"
-            with archive.open(databases[0]) as member, database.open("wb") as target:
-                shutil.copyfileobj(member, target, length=1024 * 1024)
+            try:
+                with archive.open(databases[0]) as member, database.open("wb") as target:
+                    shutil.copyfileobj(member, target, length=1024 * 1024)
+            except (zlib.error, RuntimeError, NotImplementedError, BadZipFile, EOFError) as error:
+                raise ValueError(f"Corrupt or unsupported Andromeda archive {path}: {error}") from error
             return _read_database(database, _engine(database), analysis_ids)
 
 
@@ -176,10 +180,19 @@ def _table_concepts(table, analysis_ids):
             raise ValueError("analysisId is required for filtering")
         analysis_col = col_map["analysisid"]
         analysis = pl.col(analysis_col)
-        if not schema[analysis_col].is_numeric():
+        col_dtype = schema[analysis_col]
+        if not col_dtype.is_numeric():
             analysis = analysis.cast(pl.String)
             analysis_ids = [str(i) for i in analysis_ids]
-        table = table.filter(analysis.is_in(analysis_ids))
+            table = table.filter(analysis.is_in(analysis_ids))
+        elif col_dtype.is_float() and any(i > (1 << 53) for i in analysis_ids):
+            # Avoid Float64 precision collision above 2^53 (where 2^53 + 1 rounds to 2^53)
+            exact_f = [i for i in analysis_ids if int(float(i)) == i]
+            if not exact_f:
+                return set()
+            table = table.filter((analysis.is_finite()) & (analysis == analysis.floor()) & (analysis.cast(pl.Int64, strict=False).is_in(exact_f)))
+        else:
+            table = table.filter(analysis.is_in(analysis_ids))
     expr = pl.col(concept_col).drop_nulls()
     if not isinstance(schema[concept_col], pl.Decimal):
         expr = expr.unique()

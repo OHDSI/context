@@ -18,22 +18,30 @@ def _check_temperature(temperature) -> float:
     return t
 
 
+def _clamp_finite(x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+    """Clamp only finite huge values so +/-inf and NaN propagate honestly rather than being silently masked."""
+    return torch.where(torch.isfinite(x), safe_clamp(x, lo, hi), x)
+
+
 def _scale_shifted(shifted: torch.Tensor, temperature: float) -> torch.Tensor:
     max_val = 1e300 if shifted.dtype == torch.float64 else 1e30
     t_floor = 1e-305 if shifted.dtype == torch.float64 else 1e-36
     fmax = float(torch.finfo(shifted.dtype).max)
+    fin = torch.isfinite(shifted)
     if temperature < t_floor:
-        return shifted * 0.0 + torch.sign(shifted.detach()) * max_val
+        sat = shifted * 0.0 + torch.sign(shifted.detach()) * max_val
+        return torch.where(fin, sat, shifted)
     if temperature > fmax:
-        return shifted * 0.0
+        return torch.where(fin, shifted * 0.0, shifted)
     if temperature == 1.0:
-        return safe_clamp(shifted, -max_val, max_val)
+        return _clamp_finite(shifted, -max_val, max_val)
     bound = max_val * temperature
     if bound >= fmax:
-        return safe_clamp(shifted / temperature, -max_val, max_val)
-    in_range = shifted.abs() <= bound
+        return _clamp_finite(shifted / temperature, -max_val, max_val)
+    in_range = fin & (shifted.abs() <= bound)
     d_safe = torch.where(in_range, shifted, torch.zeros_like(shifted))
-    return torch.where(in_range, d_safe / temperature, shifted * 0.0 + torch.sign(shifted.detach()) * max_val)
+    sat = shifted * 0.0 + torch.sign(shifted.detach()) * max_val
+    return torch.where(in_range, d_safe / temperature, torch.where(fin, sat, shifted))
 
 
 def candidate_loss(distances: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
@@ -43,7 +51,7 @@ def candidate_loss(distances: torch.Tensor, temperature: float = 1.0) -> torch.T
     orig_dtype = distances.dtype
     comp = _safe_upcast_lowp(distances)
     half_cap = 1e299 if comp.dtype == torch.float64 else 1e29
-    comp = safe_clamp(comp, -half_cap, half_cap)
+    comp = _clamp_finite(comp, -half_cap, half_cap)
     diff = comp[:, :1] - comp
     scaled = _scale_shifted(diff, t)
     loss = torch.logsumexp(scaled, dim=-1).mean()
@@ -60,7 +68,7 @@ def poincare_embeddings_loss(distances: torch.Tensor, targets: torch.Tensor, tem
     orig_dtype = distances.dtype
     comp = _safe_upcast_lowp(distances)
     half_cap = 1e299 if comp.dtype == torch.float64 else 1e29
-    comp = safe_clamp(comp, -half_cap, half_cap)
+    comp = _clamp_finite(comp, -half_cap, half_cap)
     offset = comp.min(dim=-1, keepdim=True).values
     logits = _scale_shifted(offset - comp, t)
     positive = logits.masked_fill(~targets, -torch.inf)
@@ -77,6 +85,28 @@ def poincare_original_loss(distances: torch.Tensor, targets: torch.Tensor) -> to
     orig_dtype = distances.dtype
     comp = _safe_upcast_lowp(distances)
     cap = 1e290 if comp.dtype == torch.float64 else 1e25
-    comp = safe_clamp(comp, -cap, cap)
+    comp = _clamp_finite(comp, -cap, cap)
     loss = (F.softplus(comp[targets]).mean() + F.softplus(-comp[~targets]).mean()) / 2
     return _cast_back_lowp(loss, orig_dtype)
+
+
+def safe_infonce_loss(
+    scores: torch.Tensor,
+    temperature: float = 1.0,
+    bad_neg: torch.Tensor | None = None,
+    reduction: str = "mean",
+) -> torch.Tensor:
+    """Overflow-safe InfoNCE cross-entropy (positive at column 0) with exact -inf negative masking."""
+    t = _check_temperature(temperature)
+    if bad_neg is not None:
+        neg_scores = scores[:, 1:].masked_fill(bad_neg, -torch.inf)
+        scores = torch.cat([scores[:, :1], neg_scores], dim=1)
+        is_neg_inf = torch.isneginf(scores)
+        valid_max = scores.max(dim=-1, keepdim=True).values.detach()
+        shifted = scores - valid_max
+        scaled = _scale_shifted(torch.where(is_neg_inf, torch.zeros_like(shifted), shifted), t)
+        scaled = scaled.masked_fill(is_neg_inf, -torch.inf)
+    else:
+        valid_max = scores.max(dim=-1, keepdim=True).values.detach()
+        scaled = _scale_shifted(scores - valid_max, t)
+    return F.cross_entropy(scaled, torch.zeros(len(scores), dtype=torch.long, device=scores.device), reduction=reduction)

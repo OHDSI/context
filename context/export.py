@@ -63,9 +63,8 @@ def load_model(path, device="cpu"):
             block_curvatures=checkpoint.get("block_curvatures"),
             block_weights=checkpoint.get("block_weights"),
             has_radius_column=bool(checkpoint.get("has_radius_column", False)),
+            dtype=weight.dtype,
         )
-    if weight.dtype != model.coordinates().dtype:
-        model = model.to(dtype=weight.dtype)
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device=device).eval()
 
@@ -245,6 +244,11 @@ def load_embedding(path, *, geometry=None, curvature=None):
                 "distance_scale": result.get("distance_scale", 1.0),
                 "dimensions": result["embedding_dim"], "nodes": len(ids_v1),
                 "selected_epoch": result["epoch"]}
+        for bkey in ("block_slices", "block_geoms", "block_curvatures", "block_weights"):
+            if bkey in result:
+                info[bkey] = result[bkey]
+        if result.get("has_radius_column"):
+            info["representation_format"] = "disk_center_plus_radius"
         result["metadata"] = info
     elif not isinstance(info, dict) or info != expected:
         raise ValueError("Missing or mismatched embedding metadata sidecar")
@@ -258,27 +262,30 @@ def load_embedding(path, *, geometry=None, curvature=None):
             isinstance(curvature, (bool, np.bool_))
             or not isinstance(curvature, (int, float, np.integer, np.floating))
             or not math.isfinite(float(curvature))
+            or float(curvature) <= 0
         ):
-            raise ValueError("Requested curvature must be finite")
+            raise ValueError("Requested curvature must be finite and positive")
         saved_c = info["effective_curvature_magnitude"]
         if (
             saved_c is None or isinstance(saved_c, (bool, np.bool_))
             or not isinstance(saved_c, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(saved_c))
+            or float(saved_c) <= 0
         ):
             raise ValueError("Embedding curvature differs from the requested curvature")
         req_f64 = float(curvature)
         req_f32 = torch.tensor(req_f64, dtype=torch.float32).item()
         matches = (
-            math.isclose(float(saved_c), req_f64, rel_tol=1e-6, abs_tol=1e-12)
-            or math.isclose(float(saved_c), req_f32, rel_tol=1e-6, abs_tol=1e-12)
+            math.isclose(float(saved_c), req_f64, rel_tol=1e-6, abs_tol=0.0)
+            or (req_f32 > 0 and math.isclose(float(saved_c), req_f32, rel_tol=1e-6, abs_tol=0.0))
         )
         if not matches and isinstance(result["embeddings"], torch.Tensor) and result["embeddings"].dtype in (torch.float16, torch.bfloat16):
             lp = result["embeddings"].dtype
             req_lp64 = torch.tensor(req_f64, dtype=lp).item()
             req_lp32 = torch.tensor(req_f32, dtype=lp).item()
             matches = (
-                math.isclose(float(saved_c), req_lp64, rel_tol=1e-6, abs_tol=1e-12)
-                or math.isclose(float(saved_c), req_lp32, rel_tol=1e-6, abs_tol=1e-12)
+                (req_lp64 > 0 and math.isclose(float(saved_c), req_lp64, rel_tol=1e-6, abs_tol=0.0))
+                or (req_lp32 > 0 and math.isclose(float(saved_c), req_lp32, rel_tol=1e-6, abs_tol=0.0))
             )
         if not matches:
             raise ValueError("Embedding curvature differs from the requested curvature")

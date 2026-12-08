@@ -285,6 +285,15 @@ class ProductGeometryConfig:
     block_weights: str = "auto"
 
     def parse_blocks(self, total_dim: int) -> Tuple[list[tuple[int, int]], list[str], list[float], list[float]]:
+        if (
+            getattr(total_dim, "ndim", 0) != 0
+            or isinstance(total_dim, bool)
+            or str(getattr(total_dim, "dtype", "")) in ("bool", "torch.bool")
+            or type(total_dim).__name__ in ("bool", "bool_")
+            or (not isinstance(total_dim, int) and not (hasattr(total_dim, "dtype") and str(total_dim.dtype).startswith(("int", "uint"))))
+        ):
+            raise ValueError(f"embedding_dim must be a positive integer, got {total_dim!r}")
+        total_dim = int(total_dim)
         if total_dim < 1:
             raise ValueError("embedding_dim must be positive")
         if self.blocks is not None:

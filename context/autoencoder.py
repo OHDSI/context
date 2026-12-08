@@ -8,6 +8,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from context.export import atomic_save
+from context.loss import safe_infonce_loss
 from context.methods import resolve_method_config
 from context.model import _is_bool, safe_clamp_min, scoped_torch_seed
 
@@ -105,9 +106,7 @@ def _appnp_cosine_infonce(adjacency, dataset, args, cfg):
                 z = _safe_l2_normalize(propagate(h0))
                 sim_pos = (z[u] * z[v]).sum(dim=-1, keepdim=True)
                 sim_neg = (z[u].unsqueeze(1) * z[negs]).sum(dim=-1)
-                logits = torch.cat([sim_pos, sim_neg], dim=1) / float(cfg.temperature)
-                logits[:, 1:] = logits[:, 1:].masked_fill(bad_neg, -1e9)
-                loss = F.cross_entropy(logits, torch.zeros(len(u), dtype=torch.long, device=device))
+                loss = safe_infonce_loss(torch.cat([sim_pos, sim_neg], dim=1), float(cfg.temperature), bad_neg=bad_neg)
                 if not torch.isfinite(loss):
                     raise ValueError("Nonfinite APPNP graph autoencoder loss")
                 opt.zero_grad(set_to_none=True)
@@ -179,6 +178,12 @@ def autoencoder_coordinates(dataset, args, stage):
             rng.bit_generator.state = saved["rng"]
         except Exception as error:
             raise ValueError(f"Corrupt autoencoder recovery checkpoint: {checkpoint}") from error
+        if not all(torch.isfinite(p).all() for p in model.parameters()):
+            raise ValueError(f"Non-finite model parameters in autoencoder checkpoint: {checkpoint}")
+        for grp in optimizer.param_groups:
+            lr_g = grp.get("lr")
+            if isinstance(lr_g, (bool, np.bool_)) or not isinstance(lr_g, (int, float, np.integer, np.floating)) or not math.isfinite(float(lr_g)) or float(lr_g) <= 0:
+                raise ValueError(f"Invalid optimizer learning rate in autoencoder checkpoint: {checkpoint}")
         completed = ep_val
     for epoch in range(completed + 1, cfg.epochs + 1):
         positives, negatives = pairs.draw(rng, cfg.edge_budget, cfg.negatives)

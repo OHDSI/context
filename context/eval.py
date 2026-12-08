@@ -17,6 +17,8 @@ from context.retrieval import query_rows, rank_neighbors
 
 
 def _check_points(points, curvature, *, geometry=None, has_radius_column=False):
+    if points.is_complex() or points.dtype == torch.bool:
+        raise ValueError(f"Expected real numeric embedding coordinates, got dtype {points.dtype}")
     if points.ndim != 2 or not torch.isfinite(points).all():
         raise ValueError("Expected a finite matrix of embedding coordinates")
     g = normalize_geometry(geometry) if geometry is not None else ("hyperbolic" if curvature is not None else "euclidean")
@@ -30,9 +32,18 @@ def _check_points(points, curvature, *, geometry=None, has_radius_column=False):
         coords = points
     if g == "hyperbolic" and curvature is not None:
         c = _check_curvature(curvature)
-        coords_f = coords.double() if coords.dtype in (torch.float16, torch.bfloat16) else coords
-        if (c * coords_f.square().sum(-1) >= 1).any():
-            raise ValueError("Coordinates lie outside the open Poincaré ball")
+        # Overflow- and underflow-free open ball test (MPS-safe: never calls .double() on MPS)
+        coords_f = coords.float() if coords.device.type == "mps" else coords.double()
+        scale = coords_f.abs().amax(dim=-1)
+        nonzero = scale > 0
+        if nonzero.any():
+            nz_coords = coords_f[nonzero]
+            nz_scale = scale[nonzero]
+            n_s_sq = (nz_coords / nz_scale.unsqueeze(-1)).square().sum(dim=-1)
+            # Check log(c) + 2*log(scale) + log(n_s_sq) >= 0 (exact across 1e-300..1e300 without overflow/underflow)
+            log_r2 = math.log(c) + 2.0 * torch.log(nz_scale) + torch.log(n_s_sq)
+            if (log_r2 >= 0.0).any():
+                raise ValueError("Coordinates lie outside the open Poincaré ball")
     elif g == "lorentz" and curvature is not None:
         _check_curvature(curvature)
 
@@ -113,7 +124,7 @@ def effective_rank(embeddings: torch.Tensor) -> tuple[float, float]:
     """Return Roy & Vetterli (2007) effective rank and normalized ratio (erank / dim) in [0, 1]."""
     if embeddings.ndim != 2 or embeddings.shape[0] < 2 or embeddings.shape[1] == 0:
         return 0.0, 0.0
-    x = embeddings.detach().to(dtype=torch.float64, device="cpu")
+    x = embeddings.detach().cpu().to(dtype=torch.float64)
     pre = float(x.abs().max().item())
     if not math.isfinite(pre) or pre == 0.0:
         return 0.0, 0.0
@@ -166,7 +177,19 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
             if neg_d >= 20:
                 arr = np.zeros_like(raw)
             else:
-                arr = np.round(raw.astype(np.float64) / (10.0 ** neg_d))
+                # Exact integer round-to-even without float64 precision loss above 2^53
+                step = 10 ** neg_d
+                half = step // 2
+                raw_obj = raw.astype(object)
+                arr = np.empty_like(raw)
+                for idx in np.ndindex(raw.shape):
+                    val = int(raw_obj[idx])
+                    q, rem = divmod(abs(val), step)
+                    if rem > half or (rem == half and (q & 1)):
+                        q += 1
+                    arr[idx] = -q if val < 0 else q
+    if np.issubdtype(arr.dtype, np.floating):
+        arr[np.isnan(arr)] = np.nan
     arr[arr == 0] = 0.0
     view = np.ascontiguousarray(arr).view(np.dtype((np.void, arr.dtype.itemsize * arr.shape[1]))).ravel()
     _, counts = np.unique(view, return_counts=True)
@@ -174,6 +197,8 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
 
 
 def fast_average_precision(y_true, y_score):
+    if torch.isnan(y_score).any():
+        raise ValueError("y_score must not contain NaN values")
     scores, order = y_score.sort(descending=True)
     labels = y_true[order].bool()
     if not labels.any():

@@ -15,10 +15,14 @@ from context.methods import normalize_geometry, resolve_method_spec
 from context.train import _validate, graph_for_run, output_folder, train
 
 
+def _reject_json_constant(token: str):
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed in panel templates")
+
+
 def _read_template(template):
     source = files("context").joinpath("taxonomy-panel.json") if template is None else Path(template)
     raw = source.read_bytes()
-    spec = json.loads(raw)
+    spec = json.loads(raw, parse_constant=_reject_json_constant)
     if (not isinstance(spec, dict) or spec.get("schema") != "context-representation-panel/1"
             or not isinstance(spec.get("arms"), list) or not spec["arms"] or not isinstance(spec.get("shared"), dict)):
         raise ValueError("Expected a context-representation-panel/1 template with at least one arm")
@@ -177,7 +181,7 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
             identity["synonyms_file_sha256"] = file_sha(synonyms_file)
         if inputs is not None:
             identity["vocabulary_inputs" if vocabulary is not None else "table_inputs"] = inputs
-        signature = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        signature = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
         if key.exists() and key.read_text() != signature:
             raise ValueError("This directory belongs to a different panel, graph or package version")
         _write_text(key, signature)
@@ -210,7 +214,7 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
                 for control in spec.get("permutations", []):
                     if control["arm"] == name:
                         result["controls"].append(_permutation(source, output, graph, name, geometry, source_sha, control, opts.write_tsv))
-        _write_text(output / "panel.json", json.dumps(result, indent=2) + "\n")
+        _write_text(output / "panel.json", json.dumps(result, indent=2, allow_nan=False) + "\n")
         return result
 
 

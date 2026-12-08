@@ -9,6 +9,7 @@ import simple_parsing
 
 from context.args import Args
 from context.export import file_sha
+from context.methods import format_methods_table
 from context.recovery import completed_records, fit_identity
 from context.train import _args_with_defaults, graph_for_run, geometry_settings, output_folder, train
 
@@ -31,6 +32,9 @@ def cached_metrics(settings, graph_digest):
 
 def main():
     args = simple_parsing.parse(Args)
+    if args.list_methods:
+        print(format_methods_table())
+        return
     output = Path(args.output_directory)
     output.mkdir(parents=True, exist_ok=True)
     graph_path = Path(args.graph_file) if args.graph_file else output / "graph.pkl"

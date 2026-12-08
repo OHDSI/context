@@ -43,16 +43,36 @@ def _ancestor_rows(adjacency, seeds):
     return breadth_first_order(searchable, node_count, return_predecessors=False)[1:]
 
 
+def _unwrap_scalar(value):
+    if getattr(value, "ndim", 0) != 0:
+        raise ValueError(f"Expected scalar ID, got {value!r}")
+    dtype_name = str(getattr(value, "dtype", ""))
+    if "complex" in dtype_name:
+        raise ValueError(f"Complex ID is not supported: {value!r}")
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        value = value.item()
+    elif hasattr(value, "item") and dtype_name.startswith("torch."):
+        value = value.item()
+    if isinstance(value, (complex, np.complexfloating)):
+        raise ValueError(f"Complex ID is not supported: {value!r}")
+    return value
+
+
 def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
     if scope not in ("all", "subtree", "seeds") or (concept_ids is not None) != (scope == "seeds"):
         raise ValueError("The seeds scope requires a seed table. Subtree and all take no seeds.")
     if scope == "subtree" and root is None:
         raise ValueError("A root is required to extract a subtree")
     valid_ids = np.asarray(valid_ids)
-    if not len(valid_ids):
-        raise ValueError("The taxonomy contains no eligible nodes")
-    if len(valid_ids) > 1 and np.any(valid_ids[:-1] >= valid_ids[1:]):
-        valid_ids = np.unique(valid_ids)
+    if valid_ids.ndim != 1 or not len(valid_ids):
+        raise ValueError("The taxonomy requires a non-empty 1-D array of eligible node IDs")
+    if valid_ids.dtype.kind == "f" and np.isnan(valid_ids).any():
+        raise ValueError("Taxonomy node IDs must not contain NaN")
+    try:
+        if len(valid_ids) > 1 and np.any(valid_ids[:-1] >= valid_ids[1:]):
+            valid_ids = np.unique(valid_ids)
+    except TypeError as error:
+        raise ValueError(f"Taxonomy node IDs must be mutually comparable: {error}") from error
     if root is not None:
         if valid_ids.dtype.kind in ("i", "u"):
             if valid_ids.dtype == np.uint64:
@@ -69,32 +89,62 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                 if root_row == len(valid_ids) or valid_ids[root_row] != root:
                     raise ValueError(f"Root {root!r} is absent from the taxonomy")
         elif valid_ids.dtype.kind in ("U", "S", "O"):
-            expected_cls = bytes if valid_ids.dtype.kind == "S" else (str if valid_ids.dtype.kind == "U" else type(valid_ids[0]))
-            if isinstance(root, (bool, np.bool_)) and expected_cls is not bool:
-                raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
-            if not isinstance(root, expected_cls):
-                raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+            root = _unwrap_scalar(root)
+            if valid_ids.dtype.kind == "S":
+                if not isinstance(root, (bytes, np.bytes_)):
+                    raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+                root = bytes(root)
+            elif valid_ids.dtype.kind == "U":
+                if not isinstance(root, (str, np.str_)):
+                    raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+                root = str(root)
+            else:
+                expected_cls = type(valid_ids[0])
+                if isinstance(root, (bool, np.bool_)) and expected_cls is not bool:
+                    raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+                if issubclass(expected_cls, (int, np.integer)) and expected_cls is not bool:
+                    if isinstance(root, (int, np.integer)) and not isinstance(root, (bool, np.bool_)):
+                        root = int(root)
+                    else:
+                        raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+                elif issubclass(expected_cls, str):
+                    if isinstance(root, (str, np.str_)):
+                        root = str(root)
+                    else:
+                        raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+                elif issubclass(expected_cls, bytes):
+                    if isinstance(root, (bytes, np.bytes_)):
+                        root = bytes(root)
+                    else:
+                        raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+                elif not isinstance(root, expected_cls):
+                    raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
             valid_cmp_r = valid_ids.astype(object) if valid_ids.dtype.kind != "O" else valid_ids
-            root_row = int(valid_cmp_r.searchsorted(root))
+            try:
+                root_row = int(valid_cmp_r.searchsorted(root))
+            except TypeError as error:
+                raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs") from error
             if root_row == len(valid_ids) or valid_cmp_r[root_row] != root:
                 raise ValueError(f"Root {root!r} is absent from the taxonomy")
         else:
             r_dtype = str(getattr(root, "dtype", ""))
-            if getattr(root, "ndim", 0) != 0 or "bool" in r_dtype or "complex" in r_dtype:
+            if "bool" in r_dtype:
                 raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
-            if isinstance(root, np.ndarray) and root.ndim == 0:
-                root = root.item()
-            elif hasattr(root, "item") and r_dtype.startswith("torch."):
-                root = root.item()
-            if isinstance(root, (bool, np.bool_, complex, np.complexfloating)):
+            root = _unwrap_scalar(root)
+            if isinstance(root, (bool, np.bool_)):
                 raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
-            root_row = int(valid_ids.searchsorted(root))
+            try:
+                root_row = int(valid_ids.searchsorted(root))
+            except TypeError as error:
+                raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs") from error
             if root_row == len(valid_ids) or valid_ids[root_row] != root:
                 raise ValueError(f"Root {root!r} is absent from the taxonomy")
     else:
         root_row = None
     parent_arr = np.asarray(parent_ids)
     child_arr = np.asarray(child_ids)
+    if parent_arr.ndim != 1 or child_arr.ndim != 1 or len(parent_arr) != len(child_arr):
+        raise ValueError("parent_ids and child_ids must be 1-D arrays of equal length")
     # Prevent NumPy mixed uint64/int64 searchsorted silent float64 promotion (loses >2^53 precision)
     if (
         valid_ids.dtype.kind in ("i", "u")
@@ -141,9 +191,24 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             expected_cls = bytes if valid_ids.dtype.kind == "S" else (str if valid_ids.dtype.kind == "U" else None)
             seen_typed = set()
             dedup_raw = []
-            for x in concept_ids:
+            for raw_x in concept_ids:
+                if isinstance(raw_x, np.ndarray) and raw_x.ndim == 0:
+                    x = raw_x.item()
+                elif hasattr(raw_x, "item") and str(getattr(raw_x, "dtype", "")).startswith("torch.") and getattr(raw_x, "ndim", 1) == 0:
+                    x = raw_x.item()
+                else:
+                    x = raw_x
+                # Canonicalize numpy scalar subclasses to native Python types for exact dedup & requested counting
+                if isinstance(x, np.bool_):
+                    x = bool(x)
+                elif isinstance(x, np.integer):
+                    x = int(x)
+                elif isinstance(x, np.str_):
+                    x = str(x)
+                elif isinstance(x, np.bytes_):
+                    x = bytes(x)
                 try:
-                    tkey = (type(x), x)
+                    tkey = (type(x) is bool, type(x), x)
                     if tkey in seen_typed:
                         continue
                     seen_typed.add(tkey)
@@ -157,10 +222,13 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             else:
                 # Object array (e.g. from Polars): filter to elements matching valid_ids element type
                 elem_cls = type(valid_ids[0])
-                same_type = [
-                    x for x in dedup_raw
-                    if isinstance(x, elem_cls) and not (elem_cls is not bool and isinstance(x, (bool, np.bool_)))
-                ]
+                if issubclass(elem_cls, (int, np.integer)) and elem_cls is not bool:
+                    same_type = [x for x in dedup_raw if isinstance(x, int) and not isinstance(x, bool)]
+                else:
+                    same_type = [
+                        x for x in dedup_raw
+                        if isinstance(x, elem_cls) and not (elem_cls is not bool and isinstance(x, bool))
+                    ]
                 requested_arr = np.unique(np.asarray(same_type, dtype=object))
             valid_cmp = valid_ids.astype(object) if valid_ids.dtype.kind != "O" else valid_ids
             eligible_ids = np.intersect1d(valid_cmp, requested_arr, assume_unique=True)

@@ -29,9 +29,9 @@ from context.export import concept_labels, export_embedding, file_sha, load_mode
 from context.graph import Graph
 from context.hierarchy import integer_id
 from context.loss import candidate_loss
-from context.model import create_embedding, safe_clamp_max, safe_clamp_min
+from context.model import create_embedding, poincare_project, safe_clamp_max, safe_clamp_min
 from context.stopper import EarlyStopper
-from context.optim import make_optimizer
+from context.optim import lorentz_adam_post_step_, make_optimizer, poincare_adam_post_step_
 from context.recovery import completed_records, fit_identity, matching_stage, new_stage, publish_file, recover, save_progress
 from context.selection import split_edges
 
@@ -100,14 +100,16 @@ def _validate(args):
     ):
         raise ValueError("experiment_id must be a safe directory name")
     if isinstance(args.device, torch.device):
-        pass
+        dev_obj = args.device
     elif isinstance(args.device, str) and args.device:
         try:
-            torch.device(args.device)
+            dev_obj = torch.device(args.device)
         except (RuntimeError, TypeError, ValueError) as error:
             raise ValueError(f"Invalid device {args.device!r}: {error}") from error
     else:
         raise ValueError(f"device must be a non-empty torch device string, got {args.device!r}")
+    if dev_obj.type == "meta":
+        raise ValueError("device='meta' is not supported for embedding training")
     for num_field in (
         "epochs", "save_top", "batch_size", "embedding_dim", "negative_samples",
         "eval_interval", "eval_queries", "checkpoint_interval", "threads",
@@ -128,8 +130,27 @@ def _validate(args):
         if not isinstance(val, (int, np.integer)):
             raise ValueError(f"{int_field} must be an integer, got {val!r}")
     for seed_field in ("seed", "query_seed", "split_seed"):
-        if int(getattr(args, seed_field)) < 0:
-            raise ValueError(f"{seed_field} must be non-negative")
+        sval = int(getattr(args, seed_field))
+        if not (0 <= sval < (1 << 63)):
+            raise ValueError(f"{seed_field} must lie in [0, 2^63 - 1]")
+    if not isinstance(args.graph_id, str) or not args.graph_id or "\x00" in args.graph_id:
+        raise ValueError(f"graph_id must be a non-empty string, got {args.graph_id!r}")
+    if args.id_type not in ("string", "integer"):
+        raise ValueError(f"id_type must be 'string' or 'integer', got {args.id_type!r}")
+    if args.concept_policy not in (None, "active", "standard"):
+        raise ValueError(f"concept_policy must be None, 'active', or 'standard', got {args.concept_policy!r}")
+    if args.relationship_direction not in ("child_to_parent", "parent_to_child"):
+        raise ValueError(f"relationship_direction must be 'child_to_parent' or 'parent_to_child', got {args.relationship_direction!r}")
+    if args.vocabulary_id is not None and (not isinstance(args.vocabulary_id, str) or "\x00" in args.vocabulary_id):
+        raise ValueError(f"vocabulary_id must be a string or None, got {args.vocabulary_id!r}")
+    if not isinstance(args.relationship_id, str) or not args.relationship_id or "\x00" in args.relationship_id:
+        raise ValueError(f"relationship_id must be a non-empty string, got {args.relationship_id!r}")
+    rnl = getattr(args, "root_node_label", None)
+    if rnl is not None:
+        if isinstance(rnl, (bool, np.bool_)) or str(getattr(rnl, "dtype", "")) in ("bool", "torch.bool") or not isinstance(rnl, (str, int, np.integer)):
+            raise ValueError(f"root_node_label must be None, str, or int, got {rnl!r}")
+        if isinstance(rnl, str) and "\x00" in rnl:
+            raise ValueError("root_node_label must not contain NUL bytes")
     if args.threads is not None and not isinstance(args.threads, (int, np.integer)):
         raise ValueError(f"threads must be a positive integer, got {args.threads!r}")
     for float_field in ("validation_fraction", "learning_rate", "burn_in_lr_divisor", "lr_reduce_factor"):
@@ -258,6 +279,8 @@ def _validate(args):
     elif spec.name in ("contrastive", "dual_context", "cones", "disks", "boxes"):
         validate_sota_settings(args)
     else:
+        if spec.name == "walks" and int(args.seed) >= (1 << 32):
+            raise ValueError("Walk methods require seed < 2^32 (Word2Vec 32-bit seed bound)")
         validate_settings(args)
     if args.eval_interval < 0:
         raise ValueError("Invalid evaluation interval")
@@ -299,14 +322,14 @@ def _validate_sampled(args):
     if min(args.epochs, args.save_top, args.batch_size, args.embedding_dim, args.negative_samples) < 1:
         raise ValueError("epochs, save_top, batch_size, embedding_dim and negative_samples must be positive")
     if (
-        not isinstance(args.learning_rate, (int, float, np.number))
+        not isinstance(args.learning_rate, (int, float, np.integer, np.floating))
         or isinstance(args.learning_rate, (bool, np.bool_))
         or not math.isfinite(args.learning_rate) or args.learning_rate <= 0
     ):
         raise ValueError("learning_rate must be finite and positive")
     if args.burn_in and (
         args.burn_in_epochs < 0
-        or not isinstance(args.burn_in_lr_divisor, (int, float, np.number))
+        or not isinstance(args.burn_in_lr_divisor, (int, float, np.integer, np.floating))
         or isinstance(args.burn_in_lr_divisor, (bool, np.bool_))
         or not math.isfinite(args.burn_in_lr_divisor)
         or args.burn_in_lr_divisor <= 0
@@ -315,7 +338,7 @@ def _validate_sampled(args):
     if args.lr_reduce_patience < 0 or args.early_stop_patience < 1:
         raise ValueError("Invalid evaluation interval or patience")
     if (
-        not isinstance(args.lr_reduce_factor, (int, float, np.number))
+        not isinstance(args.lr_reduce_factor, (int, float, np.integer, np.floating))
         or isinstance(args.lr_reduce_factor, (bool, np.bool_))
         or not math.isfinite(args.lr_reduce_factor)
         or not 0 < args.lr_reduce_factor < 1
@@ -411,12 +434,17 @@ def graph_for_run(args, path):
 
 def train(args):
     args = _args_with_defaults(args)
+    if not isinstance(args.list_methods, (bool, np.bool_)):
+        raise ValueError(f"list_methods must be a bool, got {args.list_methods!r}")
     if args.list_methods:
         print(format_methods_table())
         return []
-    if args.refit_from:
-        from context.refit import refit_selected
-        return refit_selected(args.refit_from, args)["evaluation_records"]
+    if args.refit_from is not None:
+        if not isinstance(args.refit_from, (str, Path)) or "\x00" in str(args.refit_from):
+            raise ValueError(f"refit_from must be a path string or None, got {args.refit_from!r}")
+        if str(args.refit_from):
+            from context.refit import refit_selected
+            return refit_selected(args.refit_from, args)["evaluation_records"]
     return _train(args)
 
 
@@ -645,33 +673,44 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
             optimizer.zero_grad(set_to_none=True)
             loss = candidate_loss(forward(sources.to(args.device), targets.to(args.device)), temperature=cfg.temperature)
             loss.backward()
-            if model.geometry == "product" and cfg.riemannian_grad and model.coordinates().grad is not None:
+            w_prev = None
+            if args.optimizer == "adam" and model.geometry in ("lorentz", "product"):
+                w_prev = model.coordinates().detach().clone()
+            elif model.geometry == "product" and args.optimizer == "sgd" and cfg.riemannian_grad and model.coordinates().grad is not None:
                 with torch.no_grad():
                     w = model.coordinates()
                     g = w.grad
                     for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
                         if bg == "hyperbolic":
                             blk = w.data[:, s:e]
-                            sq = safe_clamp_max((blk * blk).sum(dim=-1, keepdim=True), (1.0 - 1e-4) / bc)
-                            g[:, s:e].mul_(((1.0 - bc * sq) ** 2) * 0.25)
+                            u2 = safe_clamp_max((math.sqrt(bc) * blk).square().sum(dim=-1, keepdim=True), 1.0 - 1e-4)
+                            g[:, s:e].mul_(((1.0 - u2) ** 2) * 0.25)
             optimizer.step()
             if model.geometry == "lorentz":
                 with torch.no_grad():
                     w = model.coordinates()
-                    nrm = safe_clamp_min(torch.linalg.vector_norm(w, dim=-1, keepdim=True), 1e-12)
-                    w.mul_(safe_clamp_max(40.0 / nrm, 1.0))
+                    c_l = float(model.curvature.item())
+                    if w_prev is not None:
+                        lorentz_adam_post_step_(w, w_prev, c_l, max_scaled_norm=40.0, root_idx=model.root_concept_index)
+                    else:
+                        w.copy_(poincare_project(w, c_l, max_scaled=40.0))
+                        if model.root_concept_index is not None:
+                            w[model.root_concept_index].zero_()
             elif model.geometry == "product":
                 with torch.no_grad():
                     w = model.coordinates()
                     for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
                         blk = w[:, s:e]
                         if bg == "hyperbolic":
-                            max_n = 0.985 / math.sqrt(bc)
-                            nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
-                            blk.mul_(safe_clamp_max(max_n / nrm, 1.0))
+                            if w_prev is not None and cfg.riemannian_grad:
+                                poincare_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled=0.985)
+                            else:
+                                blk.copy_(poincare_project(blk, bc, max_scaled=0.985))
                         elif bg == "lorentz":
-                            nrm = safe_clamp_min(torch.linalg.vector_norm(blk, dim=-1, keepdim=True), 1e-12)
-                            blk.mul_(safe_clamp_max(40.0 / nrm, 1.0))
+                            if w_prev is not None:
+                                lorentz_adam_post_step_(blk, w_prev[:, s:e], bc, max_scaled_norm=40.0)
+                            else:
+                                blk.copy_(poincare_project(blk, bc, max_scaled=40.0))
                     if model.root_concept_index is not None:
                         w[model.root_concept_index].zero_()
             total += loss.detach() * len(indices)
@@ -754,14 +793,27 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
             checkpoint()
 
     prune_checkpoints()
-    best_epoch = state["best_epoch"] if partition else (len(losses) if fixed_rates else kept[0][1])
     if partition:
+        best_epoch = state["best_epoch"]
+        if best_epoch is None or not (1 <= best_epoch <= len(losses)):
+            raise ValueError("Corrupt recovery checkpoint: missing or out-of-range best_epoch for validation selection")
         best_path = _checkpoint_path(stage / "eval_models", args, best_epoch, losses[best_epoch - 1])
-    elif fixed_rates and best_epoch not in [entry[1] for entry in kept]:
-        best_path = _checkpoint_path(stage / "models", args, best_epoch, losses[-1])
-        save_checkpoint(best_path, model, args, best_epoch, losses)
+    elif fixed_rates:
+        best_epoch = len(losses)
+        if best_epoch < 1:
+            raise ValueError("Corrupt recovery checkpoint: no completed epochs for refit")
+        if best_epoch not in [entry[1] for entry in kept]:
+            best_path = _checkpoint_path(stage / "models", args, best_epoch, losses[-1])
+            save_checkpoint(best_path, model, args, best_epoch, losses)
+        else:
+            best_path = next(path for _, epoch, path in kept if epoch == best_epoch)
     else:
+        if not kept:
+            raise ValueError("Corrupt recovery checkpoint: no saved model checkpoints in kept")
+        best_epoch = kept[0][1]
         best_path = next(path for _, epoch, path in kept if epoch == best_epoch)
+    if not best_path.is_file():
+        raise ValueError(f"Corrupt recovery checkpoint: missing model file {best_path}")
     selected = load_model(best_path)
     mode = "held_out_edge_selection" if partition else ("full_graph_refit" if fixed_rates else "full_graph_reconstruction")
     refs = method_references(args.training_method, args.geometry, config=cfg)
@@ -815,11 +867,15 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
         raise ValueError("save_top must be positive")
     if kept is None:
         kept = []
+        tail = "-" + args.model_file
         for path in folder.glob("epoch_*-loss_*-*"):
-            prefix, _, suffix = path.name.partition("-loss_")
-            loss, _, name = suffix.partition("-")
-            if name == args.model_file:
-                kept.append((float(loss), int(prefix.removeprefix("epoch_")), path))
+            if not path.name.endswith(tail):
+                continue
+            prefix, sep, suffix = path.name.partition("-loss_")
+            if not sep or not suffix.endswith(tail):
+                continue
+            loss_str = suffix.removesuffix(tail)
+            kept.append((float(loss_str), int(prefix.removeprefix("epoch_")), path))
         kept.sort()
     path = _checkpoint_path(folder, args, epoch, average_loss)
     kept[:] = [entry for entry in kept if entry[2] != path]

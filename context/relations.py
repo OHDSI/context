@@ -146,7 +146,8 @@ def build_sibling_table(
             ch = adj_dir.indices[adj_dir.indptr[p]:adj_dir.indptr[p + 1]]
             if len(ch) <= 1:
                 continue
-            cand_iter = ch if len(ch) <= 32 else rng.choice(ch, size=min(16, len(ch)), replace=False)
+            hub_thresh = max(32, max_sibs * 2)
+            cand_iter = ch if len(ch) <= hub_thresh else rng.choice(ch, size=min(max(16, max_sibs + 1), len(ch)), replace=False)
             for c in cand_iter:
                 ci = int(c)
                 if ci in direct_nbrs or ci in seen_sibs:
@@ -197,7 +198,7 @@ def load_extra_relationships(
     df = _read_delimited(path)
     cols = set(df.columns)
     if "invalid_reason" in cols:
-        df = df.filter(pl.col("invalid_reason").fill_null("") == "")
+        df = df.filter(pl.col("invalid_reason").fill_null("").str.strip_chars() == "")
     if {"source", "relation", "target"} <= cols:
         c_src, c_rel, c_dst = "source", "relation", "target"
     elif {"concept_id_1", "relationship_id", "concept_id_2"} <= cols:

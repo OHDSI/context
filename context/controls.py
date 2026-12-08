@@ -14,19 +14,34 @@ from context.graph import Graph
 from context.model import create_embedding
 
 
+def _companion_file(source: Path, filename: str) -> Path:
+    direct = source.parent / filename
+    if direct.is_file():
+        return direct
+    try:
+        resolved = source.resolve().parent / filename
+    except (OSError, RuntimeError):
+        return direct
+    return resolved if resolved.is_file() else direct
+
+
 def _degree_groups(source, graph_file, ids, metadata):
     if graph_file is None or file_sha(graph_file) != metadata.get("graph_sha256"):
         raise ValueError("Degree matching requires the same graph file that generated the source embedding")
-    summary = json.loads((source.parent / "training.json").read_text())
+    summary_path = _companion_file(source, "training.json")
+    try:
+        summary = json.loads(summary_path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Degree matching requires a readable training.json alongside {source}: {error}") from error
     graph = Graph.load(graph_file)
     name = summary["settings"]["graph_id"]
     dataset = GraphEdges(graph.select(name), directed=True)
     if dataset.concept_ids != ids:
         raise ValueError("Graph and source embedding have different concept rows")
     edges = dataset.edges_list.numpy()
-    if metadata["training_scope"] == "held_out_edge_selection":
-        path = source.parent / "partitions.npz"
-        if file_sha(path) != metadata["split_sha256"]:
+    if metadata.get("training_scope") == "held_out_edge_selection":
+        path = _companion_file(source, "partitions.npz")
+        if file_sha(path) != metadata.get("split_sha256"):
             raise ValueError("Source edge partition checksum mismatch")
         with np.load(path, allow_pickle=False) as saved:
             edges = saved["train"]
@@ -57,10 +72,11 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
         raw_vals = [strata.get(cid, None) for cid in ids]
         codes, lookup = [], {}
         for val in raw_vals:
-            code = lookup.get(val)
+            skey = (isinstance(val, (bool, np.bool_)), val)
+            code = lookup.get(skey)
             if code is None:
                 code = len(lookup)
-                lookup[val] = code
+                lookup[skey] = code
             codes.append(code)
         ext = np.asarray(codes, dtype=np.int64)
         if len(groups):
@@ -93,8 +109,8 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
         model = create_embedding(
             len(ids), points.shape[1], meta["geometry"], meta["effective_curvature_magnitude"],
             meta.get("root_index"), meta.get("distance_scale", 1.),
-            has_radius_column=has_radius, **prod_kwargs,
-        ).to(dtype=points.dtype)
+            has_radius_column=has_radius, dtype=points.dtype, **prod_kwargs,
+        )
     different = 0
     with torch.no_grad():
         for start in range(0, len(ids), 32768):
@@ -103,12 +119,13 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
             different += int(torch.any(points[block] != shuffled, dim=1).sum())
             model.coordinates()[block].copy_(shuffled)
     labels = ids
-    if write_tsv and (source.parent / "labels.tsv").is_file():
-        raw_labels = (source.parent / "labels.tsv").read_text(encoding="utf-8")
+    labels_path = _companion_file(source, "labels.tsv")
+    if write_tsv and labels_path.is_file():
+        raw_labels = labels_path.read_text(encoding="utf-8")
         labels = raw_labels.removesuffix("\n").split("\n") if raw_labels else []
     destination.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(destination.parent / ("." + destination.name + ".lock")):
-        if destination.exists():
+        if destination.exists() or destination.is_symlink():
             raise FileExistsError(f"Choose a new destination for the permutation: {destination}")
         stage = Path(tempfile.mkdtemp(prefix=".context-permutation-", dir=destination.parent))
         try:

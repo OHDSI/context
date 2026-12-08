@@ -65,10 +65,23 @@ def split_edges(dataset, args):
     count = max(1, int(len(groups) * vf))
     if len(groups) <= 2 * count:
         raise ValueError("Insufficient independent edges for training, validation and test")
+    if args.split_policy not in ("preserve_degrees", "random"):
+        raise ValueError(f"Unknown edge split policy: {args.split_policy!r}")
+    if args.retrieval_direction not in ("children", "parents", "observed"):
+        raise ValueError(f"Unknown retrieval direction: {args.retrieval_direction!r}")
+    split_seed = args.split_seed
+    if (
+        isinstance(split_seed, (bool, np.bool_))
+        or str(getattr(split_seed, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(split_seed, (int, np.integer))
+        or int(split_seed) < 0
+    ):
+        raise ValueError("split_seed must be a non-negative integer")
+    split_seed = int(split_seed)
     assignments = np.zeros(len(groups), dtype=np.uint8)
-    order = np.random.default_rng(args.split_seed).permutation(len(groups))
+    order = np.random.default_rng(split_seed).permutation(len(groups))
     if args.split_policy == "preserve_degrees":
-        shuffled_edges = np.random.default_rng(args.split_seed).permutation(len(edges))
+        shuffled_edges = np.random.default_rng(split_seed).permutation(len(edges))
         protected = np.zeros(len(groups), dtype=bool)
         for endpoints in (source, target):
             _, first = np.unique(endpoints[shuffled_edges], return_index=True)

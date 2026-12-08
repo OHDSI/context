@@ -303,16 +303,27 @@ class Graph:
 
     @classmethod
     def load(cls, file_path):
-        with open(file_path, "rb") as stream:
-            data = pickle.load(stream)
-        if data.get("format_version", 1) not in (1, 2):
+        try:
+            with open(file_path, "rb") as stream:
+                data = pickle.load(stream)
+        except (pickle.UnpicklingError, EOFError, AttributeError, ValueError, TypeError) as error:
+            raise ValueError(f"Corrupt or invalid graph file {file_path}: {error}") from error
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid graph file {file_path}: expected dict payload")
+        version = data.get("format_version", 1)
+        if type(version) is not int or version not in (1, 2):
             raise ValueError("Unsupported graph file version")
+        if "full_graph" not in data or "subgraphs" not in data or not isinstance(data["subgraphs"], dict):
+            raise ValueError(f"Malformed graph file {file_path}: missing required graph payload")
         instance = cls.__new__(cls)
         if data.get("extraction") is not None:
             instance.extraction = data["extraction"]
         instance.source_inputs = data.get("source_inputs")
         instance.display_labels = data.get("display_labels", {})
-        instance.full_graph = cls._unpack_graph(data["full_graph"])
-        instance.subgraph = {name: instance.full_graph.copy() if graph is None else cls._unpack_graph(graph)
-                             for name, graph in data["subgraphs"].items()}
+        try:
+            instance.full_graph = cls._unpack_graph(data["full_graph"])
+            instance.subgraph = {name: instance.full_graph.copy() if graph is None else cls._unpack_graph(graph)
+                                 for name, graph in data["subgraphs"].items()}
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise ValueError(f"Malformed graph structure in {file_path}: {error}") from error
         return instance

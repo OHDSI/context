@@ -10,7 +10,7 @@ from torch.utils.data import Dataset, get_worker_info
 
 class GraphEdges(Dataset):
     def __init__(self, graph: rx.PyDiGraph, device=torch.device("cpu"), directed=False):
-        self.device = device
+        self.device = torch.device(device)
         self.directed = directed
         indices = np.asarray(graph.node_indices(), dtype=np.int64)
         pairs = np.asarray(graph.edge_list(), dtype=np.int64).reshape(-1, 2)

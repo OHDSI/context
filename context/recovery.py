@@ -55,7 +55,11 @@ def fit_identity(args, graph_digest, fixed_rates, selection_identity):
             payload["gensim"] = version("gensim")
         except PackageNotFoundError as error:
             raise ImportError("Install the walks extra with uv sync --extra walks") from error
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    try:
+        serialized = json.dumps(payload, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Non-serializable or non-finite fit identity settings: {error}") from error
+    return hashlib.sha256(serialized.encode()).hexdigest()
 
 
 def matching_stage(destination, identity):
@@ -99,24 +103,56 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
     required = ("identity", "model", "optimizer", "scheduler", "stopper", "order", "negatives", "state")
     if not isinstance(saved, dict) or any(k not in saved for k in required):
         raise ValueError("Corrupt recovery checkpoint payload")
-    if saved["identity"] != (stage / "identity").read_text():
+    try:
+        expected_identity = (stage / "identity").read_text()
+    except (OSError, UnicodeDecodeError) as error:
+        raise ValueError(f"Missing or unreadable recovery identity in {stage}: {error}") from error
+    if saved["identity"] != expected_identity:
         raise ValueError("Recovery checkpoint belongs to another run")
     try:
         model.load_state_dict(saved["model"])
+        if not all(torch.isfinite(getattr(p, "tensor", p)).all() for p in model.parameters()):
+            raise ValueError("Non-finite model parameters in recovery checkpoint")
         optimizer.load_state_dict(saved["optimizer"])
+        for grp in optimizer.param_groups:
+            lr_g = grp.get("lr")
+            if (
+                isinstance(lr_g, bool)
+                or not isinstance(lr_g, (int, float))
+                or not math.isfinite(float(lr_g))
+                or float(lr_g) <= 0.0
+            ):
+                raise ValueError(f"Invalid optimizer learning rate {lr_g!r} in recovery checkpoint")
         sched_state = saved["scheduler"]
         if not isinstance(sched_state, dict):
             raise TypeError("scheduler state must be a dict")
+        allowed_sched = {
+            "factor", "patience", "threshold", "threshold_mode", "cooldown",
+            "cooldown_counter", "min_lrs", "eps", "mode", "mode_worse",
+            "best", "num_bad_epochs", "last_epoch", "_last_lr", "verbose",
+        }
+        unknown_sched = set(sched_state.keys()) - allowed_sched
+        if unknown_sched:
+            raise TypeError(f"Unexpected scheduler state keys: {sorted(unknown_sched)!r}")
+        if "verbose" in sched_state and not isinstance(sched_state["verbose"], bool):
+            raise TypeError("scheduler state 'verbose' must be a bool")
         for k in ("patience", "num_bad_epochs", "cooldown_counter"):
             if k not in sched_state or type(sched_state[k]) is not int or sched_state[k] < 0:
                 raise TypeError(f"scheduler state missing non-negative integer {k!r}")
-        if "cooldown" in sched_state and (type(sched_state["cooldown"]) is not int or sched_state["cooldown"] < 0):
-            raise TypeError("scheduler state 'cooldown' must be a non-negative integer")
+        for k in ("cooldown", "last_epoch"):
+            if k in sched_state and (type(sched_state[k]) is not int or sched_state[k] < 0):
+                raise TypeError(f"scheduler state {k!r} must be a non-negative integer")
         if (
             "best" not in sched_state or isinstance(sched_state["best"], bool)
             or not isinstance(sched_state["best"], (int, float)) or math.isnan(float(sched_state["best"]))
         ):
             raise TypeError("scheduler state missing valid numeric 'best'")
+        if "mode_worse" in sched_state and (
+            isinstance(sched_state["mode_worse"], bool)
+            or not isinstance(sched_state["mode_worse"], (int, float))
+            or math.isnan(float(sched_state["mode_worse"]))
+        ):
+            raise TypeError("scheduler state 'mode_worse' must be non-NaN numeric")
         if (
             "factor" not in sched_state or isinstance(sched_state["factor"], bool)
             or not isinstance(sched_state["factor"], (int, float))
@@ -131,16 +167,27 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
                 raise TypeError(f"scheduler state {k!r} must be finite and non-negative")
         if "min_lrs" in sched_state:
             ml = sched_state["min_lrs"]
-            if not isinstance(ml, list) or not all(
-                not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) >= 0.0
-                for v in ml
+            if (
+                not isinstance(ml, list)
+                or len(ml) != len(optimizer.param_groups)
+                or not all(
+                    not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) >= 0.0
+                    for v in ml
+                )
             ):
-                raise TypeError("scheduler state 'min_lrs' must be a list of finite non-negative numbers")
+                raise TypeError("scheduler state 'min_lrs' must match optimizer param_groups with finite non-negative numbers")
+        if "_last_lr" in sched_state:
+            ll = sched_state["_last_lr"]
+            if not isinstance(ll, list) or not all(
+                not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0.0
+                for v in ll
+            ):
+                raise TypeError("scheduler state '_last_lr' must be a list of finite positive numbers")
         if "mode" in sched_state and sched_state["mode"] not in ("min", "max"):
             raise TypeError("scheduler state 'mode' must be 'min' or 'max'")
         if "threshold_mode" in sched_state and sched_state["threshold_mode"] not in ("rel", "abs"):
             raise TypeError("scheduler state 'threshold_mode' must be 'rel' or 'abs'")
-        scheduler.load_state_dict(sched_state)
+        scheduler.load_state_dict({k: sched_state[k] for k in sched_state if k in allowed_sched})
         stopper_state = saved["stopper"]
         if not isinstance(stopper_state, dict):
             raise TypeError("stopper state must be a dict")
@@ -182,7 +229,8 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         ):
             return False
         try:
-            return (models_root / item[2]).resolve().is_relative_to(models_root)
+            resolved = (models_root / item[2]).resolve()
+            return resolved.is_relative_to(models_root) and resolved.is_file()
         except (OSError, RuntimeError):
             return False
 
@@ -192,24 +240,24 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         or not isinstance(st["losses"], list)
         or not all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x)) for x in st["losses"])
         or not isinstance(st["rates"], list)
+        or len(st["rates"]) != len(st["losses"])
         or not all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x)) and float(x) > 0 for x in st["rates"])
         or not isinstance(st["records"], list)
         or not all(
-            isinstance(r, dict) and "epoch" in r and (r["epoch"] is None or (type(r["epoch"]) is int and r["epoch"] >= 1))
+            isinstance(r, dict)
+            and "epoch" in r and (r["epoch"] is None or (type(r["epoch"]) is int and 1 <= r["epoch"] <= max(1, len(st["losses"]))))
+            and "loss" in r and not isinstance(r["loss"], bool) and isinstance(r["loss"], (int, float)) and math.isfinite(float(r["loss"]))
             for r in st["records"]
         )
         or not isinstance(st["kept"], list)
         or not all(_safe_kept_entry(item) for item in st["kept"])
         or (
-            st["best_validation"] is not None
-            and (
-                isinstance(st["best_validation"], bool)
-                or not isinstance(st["best_validation"], (int, float))
-                or not math.isfinite(float(st["best_validation"]))
-            )
+            isinstance(st["best_validation"], bool)
+            or not isinstance(st["best_validation"], (int, float))
+            or not math.isfinite(float(st["best_validation"]))
         )
-        or (st["best_epoch"] is not None and (type(st["best_epoch"]) is not int or st["best_epoch"] < 1))
-        or (st["done"] and not st["losses"])
+        or (st["best_epoch"] is not None and (type(st["best_epoch"]) is not int or not (1 <= st["best_epoch"] <= len(st["losses"]))))
+        or (st["done"] and (not st["losses"] or (not st["kept"] and st["best_epoch"] is None)))
     ):
         raise ValueError("Corrupt recovery checkpoint state")
     return st
