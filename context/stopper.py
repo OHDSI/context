@@ -12,11 +12,13 @@ class EarlyStopper:
         self.tolerance = 1e-5
 
     def update(self, loss: float) -> bool:
-        if isinstance(loss, bool) or not isinstance(loss, (int, float)):
+        if isinstance(loss, (bool, complex, str, bytes, bytearray)):
+            raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
+        if not isinstance(loss, (int, float)):
+            dt_str = str(getattr(loss, "dtype", "")).lower()
+            if "bool" in dt_str or "complex" in dt_str or getattr(loss, "ndim", 0) != 0:
+                raise ValueError(f"EarlyStopper loss must be a real numeric scalar, got {loss!r}")
             try:
-                # Accept numpy/torch scalar numbers while rejecting bool/complex/non-numeric
-                if str(getattr(loss, "dtype", "")) in ("bool", "torch.bool") or isinstance(loss, complex):
-                    raise ValueError(f"EarlyStopper loss must be numeric, got {loss!r}")
                 loss_f = float(loss)
             except (TypeError, ValueError, OverflowError) as error:
                 raise ValueError(f"EarlyStopper loss must be a valid float, got {loss!r}") from error

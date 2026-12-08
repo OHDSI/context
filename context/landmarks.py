@@ -12,7 +12,7 @@ from scipy.sparse.csgraph import connected_components, dijkstra
 
 from context.loss import safe_infonce_loss
 from context.methods import normalize_geometry, resolve_method_config, resolve_product_geometry
-from context.model import _is_bool, _safe_l2, _weighted_hypot, create_embedding, lorentz_distance, poincare_project, safe_clamp_max, safe_clamp_min, scoped_torch_seed
+from context.model import _div_by_pos_float_safe, _is_bool, _safe_l2, _weighted_hypot, create_embedding, lorentz_distance, poincare_project, safe_clamp_max, safe_clamp_min, scoped_torch_seed
 from context.optim import ManifoldAdam
 
 
@@ -150,8 +150,31 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
         if geom == "product"
         else None
     )
+    if _is_bool(args.seed) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
+        raise ValueError("seed must be a non-negative 64-bit integer")
+    seed_i = int(args.seed)
     alpha_m = _product_global_scale(prod_spec) if prod_spec is not None else 1.0
-    rng = np.random.default_rng(args.seed)
+    max_hops_ref = int(basis.hops.max())
+    flat_curved_single = (
+        geom in ("hyperbolic", "lorentz")
+        and cfg.edge_length is not None
+        and (max_hops_ref * math.sqrt(c) * cfg.edge_length < 1e-3)
+    )
+    curved_bws_p = (
+        [float(bw) for bg, bw in zip(model.block_geoms, model.block_weights) if bg in ("hyperbolic", "lorentz")]
+        if geom == "product"
+        else []
+    )
+    ref_sw_p = math.sqrt(max(curved_bws_p)) if curved_bws_p else 1.0
+    flat_curved_prod = (
+        geom == "product"
+        and cfg.edge_length is not None
+        and any(
+            bg in ("hyperbolic", "lorentz") and (max_hops_ref * math.sqrt(float(bc)) * cfg.edge_length < 1e-3)
+            for bg, bc in zip(model.block_geoms, model.block_curvatures)
+        )
+    )
+    rng = np.random.default_rng(seed_i)
     w_init = model.coordinates().detach().cpu().clone()
     if cfg.jitter > 0:
         lo_f32 = float(torch.finfo(torch.float32).tiny) * 16.0
@@ -166,8 +189,14 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
                         j_blk = nat_j
                     j_blk = max(lo_f32, min(1e35, j_blk))
                 else:
-                    euc_sc_b = max(1e-30, min(1e30, alpha_m * math.sqrt(float(bw))))
-                    j_blk = max(lo_f32, min(1e35, cfg.jitter / euc_sc_b))
+                    if flat_curved_prod:
+                        euc_sc_b = max(1e-30, min(1e30, math.sqrt(float(bw)) / ref_sw_p))
+                        rms_b = float(w_init[:, s:e].double().square().mean().sqrt().item()) if w_init[:, s:e].numel() else 0.0
+                        j_blk = min(cfg.jitter / euc_sc_b, cfg.jitter * rms_b) if rms_b > 0.0 else (cfg.jitter / euc_sc_b)
+                    else:
+                        euc_sc_b = max(1e-30, min(1e30, alpha_m * math.sqrt(float(bw))))
+                        j_blk = cfg.jitter / euc_sc_b
+                    j_blk = max(lo_f32, min(1e35, j_blk))
                 w_init[:, s:e] = w_init[:, s:e] + torch.from_numpy(rng.normal(0.0, j_blk, size=(n, e - s)).astype(np.float32))
         elif geom in ("hyperbolic", "lorentz"):
             nat_j = (0.5 * cfg.jitter) / (math.sqrt(c) * math.sqrt(max(1, w_init.shape[1])))
@@ -199,7 +228,7 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     sib_table_t = sib_len_t = None
     if cfg.hard_negative_fraction > 0:
         from context.relations import build_sibling_table
-        st_np, sl_np = build_sibling_table(dataset, seed=args.seed)
+        st_np, sl_np = build_sibling_table(dataset, seed=seed_i)
         sib_table_t = torch.from_numpy(st_np).to(device)
         sib_len_t = torch.from_numpy(sl_np).to(device)
 
@@ -207,13 +236,9 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     dist_scale = nn.Parameter(torch.tensor(0.35, device=device))
     anchor = model.root_concept_index
     dist_mult = float(getattr(model, "distance_scale", 1.0))
-    max_hops_ref = int(basis.hops.max())
-    flat_curved = (
-        geom in ("hyperbolic", "lorentz")
-        and cfg.edge_length is not None
-        and (max_hops_ref * math.sqrt(c) * cfg.edge_length < 1e-3)
-    )
-    if flat_curved:
+    prod_spec_dist = prod_spec
+    if flat_curved_single:
+        el_f = float(cfg.edge_length)
         opt = ManifoldAdam(
             emb,
             [dist_scale],
@@ -224,7 +249,39 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
             riemannian_grad=False,
             root_idx=anchor,
             clip_grad_norm=2.0,
-            euc_block_scale=2.0 if geom == "hyperbolic" else 1.0,
+            euc_block_scale=(2.0 if geom == "hyperbolic" else 1.0) / el_f,
+        )
+    elif flat_curved_prod:
+        el_f = float(cfg.edge_length)
+        max_cbw = max(curved_bws_p) if curved_bws_p else 1.0
+        norm_bws = [float(bw) / max_cbw for bw in model.block_weights]
+        prod_spec_dist = (model.block_slices, model.block_geoms, model.block_curvatures, norm_bws)
+        opt_geoms = []
+        opt_curvs = []
+        opt_bws = []
+        for bg, bc, bw_n in zip(model.block_geoms, model.block_curvatures, norm_bws):
+            if bg in ("hyperbolic", "lorentz") and (max_hops_ref * math.sqrt(float(bc)) * el_f < 1e-3):
+                opt_geoms.append("euclidean")
+                opt_curvs.append(0.0)
+                opt_bws.append((4.0 if bg == "hyperbolic" else 1.0) * bw_n)
+            else:
+                opt_geoms.append(bg)
+                opt_curvs.append(bc)
+                opt_bws.append(bw_n)
+        opt_prod_spec = (model.block_slices, opt_geoms, opt_curvs, opt_bws)
+        opt = ManifoldAdam(
+            emb,
+            [dist_scale],
+            lr=cfg.refine_lr,
+            geometry="product",
+            curvature=None,
+            prod_spec=opt_prod_spec,
+            riemannian_grad=True,
+            max_poincare_scaled=0.985,
+            max_lorentz_scaled=40.0,
+            root_idx=anchor,
+            clip_grad_norm=2.0,
+            euc_block_scale=1.0 / el_f,
         )
     else:
         euc_opt_scale = dist_mult if geom == "euclidean" else alpha_m
@@ -251,9 +308,15 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     bs = min(args.batch_size, len(src_np))
 
     def _pair_dist(u_v, v_v):
-        return _geom_distance(u_v, v_v, geom, c or 0.05, dist_mult, prod_spec=prod_spec, unit_scale=not flat_curved)
+        if flat_curved_single:
+            d = _geom_distance(u_v, v_v, geom, c or 0.05, dist_mult, prod_spec=None, unit_scale=False)
+            return _div_by_pos_float_safe(d, float(cfg.edge_length))
+        if flat_curved_prod:
+            d = _geom_distance(u_v, v_v, "product", 0.05, dist_mult, prod_spec=prod_spec_dist, unit_scale=False)
+            return _div_by_pos_float_safe(d, float(cfg.edge_length))
+        return _geom_distance(u_v, v_v, geom, c or 0.05, dist_mult, prod_spec=prod_spec, unit_scale=True)
 
-    with scoped_torch_seed(args.seed, device):
+    with scoped_torch_seed(seed_i, device):
         for _ in range(cfg.refine_epochs):
             perm = torch.randperm(len(src_t), device=device)
             for start in range(0, len(src_t), bs):
@@ -287,9 +350,18 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 opt.step()
-                if flat_curved:
+                if flat_curved_single:
                     with torch.no_grad():
                         emb.data.copy_(poincare_project(emb.data, c, max_scaled=0.985 if geom == "hyperbolic" else 40.0))
+                        if anchor is not None:
+                            emb.data[anchor].zero_()
+                elif flat_curved_prod:
+                    with torch.no_grad():
+                        for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                            if bg == "hyperbolic":
+                                emb.data[:, s:e].copy_(poincare_project(emb.data[:, s:e], float(bc), max_scaled=0.985))
+                            elif bg == "lorentz":
+                                emb.data[:, s:e].copy_(poincare_project(emb.data[:, s:e], float(bc), max_scaled=40.0))
                         if anchor is not None:
                             emb.data[anchor].zero_()
             sched.step()
@@ -320,8 +392,8 @@ def _fit_single_block_landmark(basis, dim, geom, curvature, anchor, length, dist
         if anchor is not None:
             root_coordinates = _spatial_coordinates(basis.hops[:, anchor], fit_unit_len, center, projection, spec_curv)
         unique_coordinates = np.empty((len(representatives), projection.shape[1]), dtype=np.float32)
-        had_euc_nonzero = False
-        has_euc_scaled_nonzero = False
+        had_nonzero = False
+        has_scaled_nonzero = False
         for start in range(0, len(representatives), 8192):
             block = slice(start, start + 8192)
             points = _spatial_coordinates(basis.hops[:, representatives[block]].T, fit_unit_len, center, projection, spec_curv)
@@ -329,35 +401,43 @@ def _fit_single_block_landmark(basis, dim, geom, curvature, anchor, length, dist
                 # Exact flat-limit Euclidean LMDS avoiding cosh(d) - 1 = O(1e-16) spectral cancellation
                 if root_coordinates is not None:
                     points = points - root_coordinates
+                if np.any(points != 0.0):
+                    had_nonzero = True
                 points = points * blk_len
                 if geom == "hyperbolic":
                     points = 0.5 * points
             elif geom == "hyperbolic":
                 points = _poincare_coordinates(points, root_coordinates, curv)
+                if np.any(points != 0.0):
+                    had_nonzero = True
             elif geom == "lorentz":
                 points = _lorentz_coordinates(points, root_coordinates, curv)
+                if np.any(points != 0.0):
+                    had_nonzero = True
             else:
                 if root_coordinates is not None:
                     points -= root_coordinates
                 if np.any(points != 0.0):
-                    had_euc_nonzero = True
+                    had_nonzero = True
                 points /= distance_scale
             coordinates = points.astype(np.float32)
             if not np.isfinite(coordinates).all() or (geom == "hyperbolic" and
                     np.any(curv * np.square(coordinates.astype(float)).sum(axis=1) >= 1)):
                 raise ValueError("Coordinates exceed export precision. Reduce landmark_edge_length.")
             coordinates[coordinates == 0] = 0.0
-            if geom == "euclidean" and np.any(coordinates != 0.0):
-                has_euc_scaled_nonzero = True
+            if np.any(coordinates != 0.0):
+                has_scaled_nonzero = True
             unique_coordinates[block] = coordinates
-        if geom == "euclidean" and had_euc_nonzero and not has_euc_scaled_nonzero:
-            raise ValueError("Coordinates underflowed to zero after applying euclidean_distance_scale")
+        if had_nonzero and not has_scaled_nonzero:
+            raise ValueError("Coordinates underflowed to zero in float32 precision. Increase landmark_edge_length or adjust euclidean_distance_scale.")
         if anchor is not None:
             unique_coordinates[group[anchor]] = 0.
     return unique_coordinates, projection.shape[1], blk_len, representatives, group, counts
 
 
 def fit_coordinates(basis, args, root, dataset=None):
+    if _is_bool(args.seed) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
+        raise ValueError("seed must be a non-negative 64-bit integer")
     cfg = resolve_method_config(args, method="landmark")
     geom = normalize_geometry(args.geometry)
     n = basis.hops.shape[1]
@@ -380,11 +460,21 @@ def fit_coordinates(basis, args, root, dataset=None):
                 block_lengths = []
                 prod_spec_fit = (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
                 alpha_fit = _product_global_scale(prod_spec_fit)
+                curved_bws = [float(bw) for bg, bw in zip(model.block_geoms, model.block_weights) if bg in ("hyperbolic", "lorentz")]
+                ref_sw = math.sqrt(max(curved_bws)) if curved_bws else 1.0
+                has_flat_curved = (
+                    cfg.edge_length is not None
+                    and any(
+                        bg in ("hyperbolic", "lorentz") and (max_hops * math.sqrt(float(bc)) * cfg.edge_length < 1e-3)
+                        for bg, bc in zip(model.block_geoms, model.block_curvatures)
+                    )
+                )
+                use_ref_sw = (cfg.edge_length is not None) and (cfg.refine_epochs == 0 or has_flat_curved)
                 for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
                     euc_ds_b = (
-                        max(1e-30, min(1e30, alpha_fit * math.sqrt(float(bw))))
-                        if (cfg.edge_length is None or cfg.refine_epochs > 0)
-                        else max(1e-34, min(1e34, math.sqrt(float(bw))))
+                        max(1e-34, min(1e34, math.sqrt(float(bw)) / ref_sw))
+                        if use_ref_sw
+                        else max(1e-30, min(1e30, alpha_fit * math.sqrt(float(bw))))
                     )
                     u_blk, r_blk, blk_len, _, _, _ = _fit_single_block_landmark(
                         basis, e - s, bg, bc, anchor, cfg.edge_length, euc_ds_b if bg == "euclidean" else 1.0

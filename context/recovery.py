@@ -4,7 +4,7 @@ import math
 import os
 import shutil
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import mkdtemp, mkstemp
 
 import torch
 
@@ -65,8 +65,10 @@ def fit_identity(args, graph_digest, fixed_rates, selection_identity):
 def matching_stage(destination, identity):
     candidates = []
     for stage in destination.glob(".context-fit-*"):
+        if stage.is_symlink() or not stage.is_dir():
+            continue
         ident_path = stage / "identity"
-        if not ident_path.is_file():
+        if ident_path.is_symlink() or not ident_path.is_file():
             continue
         try:
             saved_ident = ident_path.read_text()
@@ -75,7 +77,7 @@ def matching_stage(destination, identity):
         if saved_ident == identity:
             for name in ("training.json", "progress.pt", "walk.model"):
                 record = stage / name
-                if record.is_file():
+                if not record.is_symlink() and record.is_file():
                     candidates.append((record.stat().st_mtime_ns, stage))
                     break
     return max(candidates)[1] if candidates else None
@@ -89,7 +91,7 @@ def new_stage(destination, identity):
 
 def save_progress(stage, model, optimizer, order, negatives, scheduler, stopper, state):
     id_path = stage / "identity"
-    if not id_path.is_file():
+    if id_path.is_symlink() or not id_path.is_file():
         raise ValueError(f"Recovery identity is not a regular file: {id_path}")
     payload = {"identity": id_path.read_text(), "model": {
         key: getattr(value, "tensor", value).detach() for key, value in model.state_dict().items()},
@@ -250,11 +252,13 @@ def _validate_loaded_optimizer(optimizer, *, has_rad: bool = False, label: str =
 
 
 def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
+    if Path(stage).is_symlink() or not Path(stage).is_dir():
+        raise ValueError(f"Recovery stage is not a regular directory: {stage}")
     prog_path = stage / "progress.pt"
-    if not prog_path.is_file():
+    if prog_path.is_symlink() or not prog_path.is_file():
         raise ValueError(f"Recovery checkpoint is not a regular file: {prog_path}")
     id_path = stage / "identity"
-    if not id_path.is_file():
+    if id_path.is_symlink() or not id_path.is_file():
         raise ValueError(f"Recovery identity is not a regular file: {id_path}")
     try:
         saved = torch.load(prog_path, map_location="cpu", weights_only=True)
@@ -451,7 +455,10 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
         ):
             return False
         try:
-            resolved = (models_root / item[2]).resolve()
+            entry_path = stage / "models" / item[2]
+            if (stage / "models").is_symlink() or entry_path.is_symlink():
+                return False
+            resolved = entry_path.resolve()
             return resolved.is_relative_to(models_root) and resolved.is_file()
         except (OSError, RuntimeError):
             return False
@@ -482,24 +489,29 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
 
 def publish_file(source, destination):
     src = Path(source)
-    if not src.is_file():
-        raise ValueError(f"Cannot publish non-regular file: {source}")
+    if src.is_symlink() or not src.is_file():
+        raise ValueError(f"Cannot publish non-regular file or symlink: {source}")
     destination = Path(destination)
-    temporary = destination.with_name("." + destination.name + ".pending")
-    temporary.unlink(missing_ok=True)
+    if destination.is_symlink() or destination.is_dir():
+        raise ValueError(f"Cannot publish to symlink or directory destination: {destination}")
+    fd, tmp_name = mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
+    temporary = Path(tmp_name)
     try:
-        try:
-            os.link(src, temporary)
-        except OSError:
-            shutil.copyfile(src, temporary)
+        with src.open("rb") as inp, os.fdopen(fd, "wb") as out:
+            fd = -1
+            shutil.copyfileobj(inp, out, length=1024 * 1024)
         temporary.replace(destination)
     except BaseException:
+        if fd >= 0:
+            os.close(fd)
         temporary.unlink(missing_ok=True)
         raise
 
 
 def completed_records(destination, identity):
     summary = destination / "training.json"
+    if summary.is_symlink() or (summary.exists() and not summary.is_file()):
+        raise ValueError(f"Training summary is not a regular file: {summary}")
     if not summary.is_file():
         return None
     try:
@@ -521,7 +533,10 @@ def completed_records(destination, identity):
             raise ValueError(f"Malformed output_sha256 entry in {summary}: {name!r}")
         if Path(name).is_absolute():
             raise ValueError(f"Invalid artifact path outside output directory: {name!r}")
-        target = (destination / name).resolve()
+        raw_target = destination / name
+        if raw_target.is_symlink():
+            raise ValueError(f"Invalid symlinked artifact in output directory: {name!r}")
+        target = raw_target.resolve()
         if target == dest_root or not target.is_relative_to(dest_root):
             raise ValueError(f"Invalid artifact path outside output directory: {name!r}")
         if not target.is_file() or file_sha(target) != expected:

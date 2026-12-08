@@ -5177,6 +5177,356 @@ def test_audit6_wave11_direct_product_forward_norm_dual_context_and_cones_c16(tm
     assert abs(u_norms["c16"] - u_norms["c1"]) < 1e-4
 
 
+def test_audit6_wave12_math_geometry_optim_retrieval_and_mps():
+    import numpy as np
+    from context.args import Args
+    from context import eval as ceval, loss as closs, model as cm, optim as co, retrieval, sota
+
+    devs = ["cpu", "mps"] if torch.backends.mps.is_available() else ["cpu"]
+    for dev in devs:
+        # 1. Unselected finite huge/out-of-ball rows never poison clean shared/broadcast grads
+        m = cm.create_embedding(4, 2, geometry="hyperbolic", curvature=1.0).to(dev)
+        with torch.no_grad():
+            m.coordinates().copy_(torch.tensor([[0.2, 0.1], [0.1, -0.1], [2e38, 0.0], [-0.1, 0.2]], device=dev))
+        d = m(torch.tensor([[0, 1], [0, 2], [0, 3]], device=dev))
+        (d[0] + d[2]).backward()
+        assert torch.isfinite(m.coordinates().grad[0]).all() and (m.coordinates().grad[2] == 0).all()
+
+        for fn_name, fn in [
+            ("mobius_add", lambda a, b: cm.poincare_mobius_add(a, b, 1e38)),
+            ("expmap", lambda a, b: cm.poincare_expmap(a, b, 1e38)),
+            ("euc_to_tangent", lambda a, b: cm.poincare_euc_to_tangent(a, b, 1e38)),
+            ("poincare_dist", lambda a, b: sota._poincare_distance(a, b, 1e38)),
+            ("pairwise_hyp", lambda a, b: cm.pairwise_distance(a, b, curvature=1e38, geometry="hyperbolic")),
+        ]:
+            a = torch.tensor([[1e-20, 0.5e-20]], device=dev, requires_grad=True)
+            b = torch.tensor([[0.5e-20, -0.5e-20], [1e30, 0.0], [-0.5e-20, 0.5e-20]], device=dev, requires_grad=True)
+            out = fn(a, b)
+            if fn_name in ("mobius_add", "expmap", "euc_to_tangent"):
+                assert torch.isfinite(out).all()
+                (out[0].sum() + out[2].sum()).backward()
+            elif fn_name == "pairwise_hyp":
+                (out[0, 0] + out[0, 2]).backward()
+            else:
+                (out[0] + out[2]).backward()
+            assert torch.isfinite(a.grad).all() and (b.grad[1] == 0).all()
+
+        for fn in (cm.poincare_to_lorentz, cm.poincare_logmap0):
+            x = torch.tensor([[0.2, 0.1], [2e38, 0.0], [-0.1, 0.2]], device=dev, requires_grad=True)
+            out = fn(x, 1.0)
+            (out[0].sum() + out[2].sum()).backward()
+            assert torch.isfinite(x.grad[0]).all() and (x.grad[1] == 0).all()
+
+        # 2. Width-0 MPS uninitialized-memory safety & (0, D) autograd
+        if dev == "mps":
+            junk = [torch.ones(4, dtype=torch.bool, device="mps") for _ in range(32)]
+            del junk
+            torch.mps.synchronize()
+        dl = cm.lorentz_pairwise_distance(torch.zeros((4, 0), device=dev), torch.zeros((4, 0), device=dev), 1.0)
+        assert torch.isfinite(dl).all() and (dl == 0).all()
+        lp = sota.box_log_probability(
+            torch.zeros((4, 0), device=dev), torch.ones((4, 0), device=dev),
+            torch.zeros((4, 0), device=dev), torch.ones((4, 0), device=dev),
+        )
+        assert torch.isfinite(lp).all() and torch.allclose(lp, torch.full((4,), -1e-7, device=dev))
+        l1 = closs.safe_infonce_loss(torch.zeros((4, 1), device=dev, requires_grad=True), 1.0)
+        assert torch.isfinite(l1) and abs(float(l1.item())) < 1e-6
+        u0 = torch.zeros((0, 4), device=dev, requires_grad=True)
+        v3 = torch.zeros((3, 4), device=dev, requires_grad=True)
+        cm.lorentz_pairwise_distance(u0, v3, 1.0).sum().backward()
+        assert u0.grad is not None and (v3.grad == 0).all()
+
+        # 3. _scaled_euc_dist D>=5 hi_lim sqrt(D), poincare_expmap small-branch & step_scale=0 broadcast
+        fmax = torch.finfo(torch.float32).max
+        d16 = cm._scaled_euc_dist(torch.full((1, 16), 0.24 * fmax, device=dev), torch.full((1, 16), -0.24 * fmax, device=dev), 0.01)
+        assert torch.isfinite(d16).all() and abs(float(d16.item()) - 6.5334e36) / 6.5334e36 < 1e-3
+
+        x_e = torch.tensor([[0.99999, 0.0]], device=dev, requires_grad=True)
+        v_e = torch.tensor([[1e35, 0.0]], device=dev, requires_grad=True)
+        o_e = cm.poincare_expmap(x_e, v_e, 1.0, step_scale=1e-55)
+        assert torch.isfinite(o_e).all()
+        o_e.sum().backward()
+        assert torch.isfinite(x_e.grad).all() and torch.isfinite(v_e.grad).all()
+        assert cm.poincare_expmap(torch.zeros((1, 2), device=dev), torch.zeros((4, 2), device=dev), 1.0, step_scale=0.0).shape == (4, 2)
+
+        # 4. make_optimizer float16/bfloat16, ManifoldAdam near-fmax, _PoincareProjectedAdam (N, 0)
+        for dtype in (torch.float16, torch.bfloat16):
+            for geom in ("hyperbolic", "euclidean"):
+                for opt_name in ("sgd", "adam"):
+                    ml = cm.create_embedding(6, 4, geometry=geom, curvature=1.0 if geom == "hyperbolic" else None, root_concept_index=0, dtype=dtype).to(dev)
+                    optl = co.make_optimizer(ml, Args(optimizer=opt_name, sgd_updates="dense", batch_size=4, negative_samples=2), 0.05)
+                    ml(torch.tensor([[0, 1], [1, 2]], device=dev)).sum().backward()
+                    optl.step()
+                    assert torch.isfinite(ml.coordinates()).all()
+                    if geom == "hyperbolic":
+                        ceval._check_points(ml.coordinates(), 1.0, geometry="hyperbolic")
+
+        p_hi = torch.nn.Parameter(torch.full((2, 4), 3.35e38, dtype=torch.float32, device=dev))
+        opt_hi = co.ManifoldAdam(p_hi, lr=1e30, geometry="lorentz", curvature=1e-30, max_lorentz_scaled=None)
+        p_hi.grad = torch.full_like(p_hi, -1.0)
+        opt_hi.step()
+        assert torch.isfinite(p_hi.data).all()
+
+        class _EmptyHyp(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros((4, 0), device=dev))
+                self.register_buffer("curvature", torch.tensor(1.0, device=dev))
+                self.root_concept_index = None
+            def coordinates(self):
+                return self.weight
+
+        m0 = _EmptyHyp()
+        opt0 = co._PoincareProjectedAdam(m0, lr=0.05)
+        m0.weight.grad = torch.zeros((4, 0), device=dev)
+        opt0.step()
+
+    if torch.backends.mps.is_available():
+        # 5. MPS FTZ fixes in pairwise_distance (product), _scaled_euc_norm, and _geom_distance(unit_scale=True)
+        d_p1 = cm.pairwise_distance(torch.tensor([[1e-32, 0.0]], device="mps"), torch.tensor([[1.000001e-32, 0.0]], device="mps"),
+                                    geometry="product", block_spec=([(0, 2)], ["euclidean"], [0.0], [1e40])).item()
+        assert d_p1 > 5e-19
+        d_p2 = cm.pairwise_distance(torch.tensor([[1e-28, 0.0]], device="mps"), torch.tensor([[3e-28, 0.0]], device="mps"),
+                                    geometry="product", block_spec=([(0, 2)], ["euclidean"], [0.0], [1e-20])).item()
+        assert abs(d_p2 - 2e-38) / 2e-38 < 1e-3
+        n_m = sota._scaled_euc_norm(torch.tensor([[1e-28, 1e-28]], device="mps"), 1e-10).item()
+        assert abs(n_m - math.sqrt(2) * 1e-38) / (math.sqrt(2) * 1e-38) < 1e-3
+        for gu in ("hyperbolic", "lorentz"):
+            uu = torch.tensor([[1e-35, 0.0]], device="mps", requires_grad=True)
+            vv = torch.tensor([[1.0001e-35, 0.0]], device="mps", requires_grad=True)
+            dg = sota._geom_distance(uu, vv, gu, curvature=1e38, unit_scale=True)
+            dg.sum().backward()
+            exp_d = 2e-20 if gu == "hyperbolic" else 1e-20
+            assert abs(float(dg.item()) - exp_d) / exp_d < 0.05 and abs(float(uu.grad[0, 0].item())) > 1e18
+
+    # 6. Retrieval product common-weight invariance, _EdgeDistances extreme weight_scale, collision_rate decimals>300, validate_sota_settings f32
+    rng_r = np.random.default_rng(7)
+    pts_s = rng_r.uniform(-1e-200, 1e-200, size=(10, 4))
+    adj_r = retrieval.edge_index(np.array([[i, (i + 1) % 10] for i in range(10)]), 10)
+    q_r = np.arange(10)
+    m_1 = retrieval.rank_neighbors(pts_s, adj_r, q_r, geometry="product", block_spec=([(0, 2), (2, 4)], ["euclidean", "euclidean"], [0.0, 0.0], [1.0, 1.0]))
+    m_2 = retrieval.rank_neighbors(pts_s, adj_r, q_r, geometry="product", block_spec=([(0, 2), (2, 4)], ["euclidean", "euclidean"], [0.0, 0.0], [1e-250, 1e-250]))
+    assert math.isclose(m_1["macro_average_precision"], m_2["macro_average_precision"], rel_tol=1e-12)
+    pts_h = rng_r.uniform(-0.2, 0.2, size=(10, 4))
+    mh1 = retrieval.rank_neighbors(pts_h, adj_r, q_r, geometry="product", block_spec=([(0, 2), (2, 4)], ["hyperbolic", "hyperbolic"], [1e-308, 1e-308], [1.0, 1.0]))
+    mh2 = retrieval.rank_neighbors(pts_h, adj_r, q_r, geometry="product", block_spec=([(0, 2), (2, 4)], ["hyperbolic", "hyperbolic"], [1e-308, 1e-308], [1e308, 1e308]))
+    assert math.isclose(mh1["mean_rank"], mh2["mean_rank"], rel_tol=1e-12)
+
+    pm64 = cm.create_embedding(4, 4, geometry="product", block_slices=[(0, 2), (2, 4)], block_geoms=["euclidean", "euclidean"], block_curvatures=[0.0, 0.0], block_weights=[1e-250, 1e-250], dtype=torch.float64)
+    with torch.no_grad():
+        pm64.coordinates().zero_()
+        pm64.coordinates()[1, 0] = 1e300
+    d_ext = pm64(torch.tensor([[0, 1]]), weight_scale=1e-200)
+    assert abs(float(d_ext.item()) - 1e-25) / 1e-25 < 1e-6
+    assert ceval.collision_rate(torch.tensor([[1e-302], [2e-302]], dtype=torch.float64), decimals=301) == 1.0
+    with pytest.raises(ValueError):
+        sota.validate_sota_settings(Args(training_method="cones", geometry="hyperbolic", curvature=1e-50, embedding_dim=4))
+
+
+def test_audit6_wave12_temporal_plp_sql_export_and_relations(tmp_path):
+    from decimal import Decimal
+    from fractions import Fraction
+    import sqlite3
+    import numpy as np
+    from context.args import Args
+    from context import export as cexport, hierarchy, model as cm, plp, relations, taxonomy
+
+    # 1. Temporal datetime64[ns], year>9999, int64 wraparound immunity, mixed-unit dedup, object edges
+    v_ns = np.array(["2020-01-01", "2020-01-02", "2020-01-03"], dtype="datetime64[ns]")
+    _, _, s_ns = hierarchy.select_taxonomy(v_ns, v_ns[:2], v_ns[1:], None, v_ns[0], "subtree")
+    assert s_ns["nodes"] == 3 and s_ns["edges"] == 2
+    _, _, s_ns2 = hierarchy.select_taxonomy(v_ns, v_ns[:2], v_ns[1:], [v_ns[2]], None, "seeds")
+    assert s_ns2["covered"] == 1
+    v_yr = np.array(["2020-01-01", "10000-01-01"], dtype="datetime64[us]")
+    _, _, s_yr = hierarchy.select_taxonomy(v_yr, v_yr[:1], v_yr[1:], None, v_yr[1], "subtree")
+    assert s_yr["nodes"] == 1
+    v_w1 = np.array(["1900-01-01", "2500-01-01"], dtype="datetime64[D]")
+    _, _, s_w1 = hierarchy.select_taxonomy(v_w1, np.array(["1900-01-01T00:00:00"], dtype="datetime64[ns]"), np.array(["1915-06-14T00:25:26.290448384"], dtype="datetime64[ns]"), None, None, "all")
+    assert s_w1["edges"] == 0
+    v_w2 = np.array(["1600-01-01", "2000-01-01", "2001-01-01", "2500-01-01"], dtype="datetime64[D]")
+    _, _, s_w2 = hierarchy.select_taxonomy(v_w2, np.array(["2000-01-01"], dtype="datetime64[ns]"), np.array(["2001-01-01"], dtype="datetime64[ns]"), None, np.datetime64("2000-01-01", "D"), "subtree")
+    assert s_w2["edges"] == 1 and s_w2["nodes"] == 2
+    v_d = np.array(["2020-01-01", "2020-01-02"], dtype="datetime64[D]")
+    _, _, s_dup = hierarchy.select_taxonomy(v_d, v_d[:1], v_d[1:], [np.datetime64("2020-01-01", "D"), np.datetime64("2020-01-01T00:00:00", "s")], None, "seeds")
+    assert s_dup["requested"] == 1 and s_dup["covered"] == 1 and s_dup["excluded_unknown_ids"] == 0
+    _, _, s_obj = hierarchy.select_taxonomy(v_d, np.array([v_d[0]], dtype=object), np.array([v_d[1]], dtype=object), None, None, "all")
+    assert s_obj["edges"] == 1
+
+    # 2. PLP nested/scalar/generator Decimal & 2D object ndarray & huge-int _integer_id
+    for bad_plp in [
+        {"conceptId": Decimal("NaN"), "analysisId": 1},
+        {"conceptId": Decimal("sNaN"), "analysisId": 1},
+        {"conceptId": [1], "extra": [{"a": Decimal("NaN")}]},
+        {"conceptId": (x for x in [Decimal("NaN")])},
+        {"conceptId": [1], "extra": np.array([[1]], dtype=object)},
+    ]:
+        with pytest.raises(ValueError):
+            plp.extract_plp_concepts(bad_plp)
+    assert plp.extract_plp_concepts([{"conceptId": Decimal("NaN")}, {"conceptId": [42]}], allow_partial=True) == [42]
+    for huge_kw in (dict(analysis_ids=10**400), dict(root_concept_id=10**400), dict(root_concept_id=Fraction(10**400, 1))):
+        with pytest.raises(ValueError):
+            plp.extract_plp_concepts({"conceptId": [1], "analysisId": [1]}, **huge_kw)
+
+    # 3. Wrapped sqlite3 connection with row_factory & mixed float/int concept_id
+    class _ProxyConn:
+        def __init__(self, inner):
+            self._inner = inner
+        def cursor(self):
+            return self._inner.cursor()
+
+    raw_sq = sqlite3.connect(":memory:")
+    raw_sq.execute("CREATE TABLE concept (concept_id, vocabulary_id, standard_concept, invalid_reason)")
+    raw_sq.execute("CREATE TABLE concept_relationship (concept_id_1, concept_id_2, relationship_id, invalid_reason)")
+    raw_sq.executemany("INSERT INTO concept VALUES (?, ?, ?, ?)", [(100, "OTHER", "S", None), (200.0, "SNOMED", "S", None), (201, "SNOMED", "S", None)])
+    raw_sq.execute("INSERT INTO concept_relationship VALUES (201, 200, 'Is a', NULL)")
+    raw_sq.row_factory = sqlite3.Row
+    _, _, s_sq = taxonomy.sql_omop_taxonomy(_ProxyConn(raw_sq), root=200)
+    raw_sq.close()
+    assert s_sq["vocabulary_id"] == "SNOMED" and s_sq["edges"] == 1
+
+    # 4. export.py effective_rank float64 upcast, load_embedding curvature OverflowError, save_checkpoint f32 loss check, load_lexical_tokens bounds
+    m_euc = cm.create_embedding(4, 2, geometry="euclidean", euclidean_distance_scale=1e40)
+    with torch.no_grad():
+        m_euc.coordinates().copy_(torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.5], [0.5, -1.0]]))
+    cexport.export_embedding(tmp_path, m_euc, [0, 1, 2, 3], ["a", "b", "c", "d"], 1, write_tsv=False)
+    assert json.loads((tmp_path / "embedding.json").read_text())["effective_rank"] > 1.8
+    with pytest.raises(ValueError):
+        cexport.load_embedding(tmp_path / "embedding.pt", curvature=10**400)
+    cexport.save_checkpoint(tmp_path / "c.pt", m_euc, Args(), 1, [1e100])
+    ckpt_hi = torch.load(tmp_path / "c.pt", map_location="cpu", weights_only=True)
+    assert torch.isfinite(ckpt_hi["losses"]).all() and math.isclose(float(ckpt_hi["losses"][0].item()), 1e100, rel_tol=1e-12)
+    syn_p = tmp_path / "syn.tsv"
+    syn_p.write_text("concept_id\ttext\n1\thello world\n")
+    for kw in (dict(max_vocab=2.5), dict(min_count="2"), dict(min_count=True)):
+        with pytest.raises(ValueError):
+            relations.load_lexical_tokens(syn_p, [1, 2], **kw)
+
+
+def test_audit6_wave12_landmarks_product_scale_and_sota(tmp_path):
+    from context.args import Args
+    from context import eval as ceval, export as cexport, landmarks, train as ctrain
+    from context.dataset import GraphEmbeddingDataset
+
+    edges = [(i, 2 * i + 1) for i in range(7)] + [(i, 2 * i + 2) for i in range(7)]
+    csv_p = tmp_path / "tree15.csv"
+    csv_p.write_text("parent,child\n" + "\n".join(f"{u},{v}" for u, v in edges) + "\n")
+    g15 = ctrain.build_graph(Args(edges=str(csv_p), id_type="integer"))
+    ds15 = GraphEmbeddingDataset(g15.select("ancestral"))
+    basis15 = landmarks.landmark_distances(ds15, 0, 15, 1)
+
+    # 1. flat_curved Hydra+ scale invariance (no boundary saturation) & float32 underflow guard
+    for gf, cf, ef in (("hyperbolic", 1e8, 1e-10), ("lorentz", 1e16, 1e-14)):
+        mdl_fc, _ = landmarks.fit_coordinates(basis15, Args(training_method="landmark", geometry=gf, embedding_dim=4, curvature=cf, landmark_edge_length=ef, param=["refine_epochs=4", "jitter=0.01"], device="cpu", seed=1), 0, dataset=ds15)
+        ceval._check_points(mdl_fc.coordinates(), cf, geometry=gf)
+        assert ceval.evaluate_model(mdl_fc, ds15)[1] >= 0.70
+    with pytest.raises(ValueError):
+        landmarks.fit_coordinates(basis15, Args(training_method="landmark", geometry="hyperbolic", curvature=1.0, embedding_dim=4, landmark_edge_length=1e-50, param=["refine_epochs=0"]), 0, dataset=ds15)
+
+    # 2. Product landmark & direct(init_mode=landmark) positive-scalar weight invariance
+    ratios, dir_losses = [], []
+    for k in (1e-58, 1.0, 1e20):
+        blk = f"poincare:2@1.0*{k},euclidean:2*{k}"
+        mdl_lm, _ = landmarks.fit_coordinates(basis15, Args(training_method="landmark", geometry="product", geometry_param=[f"blocks={blk}"], embedding_dim=4, landmark_edge_length=1.0, param=["refine_epochs=0"], seed=1), 0, dataset=ds15)
+        lin_lm = ceval.to_linear_features(mdl_lm.coordinates().double(), "product", None, cexport.metadata(mdl_lm))
+        ratios.append(float(lin_lm[:, :2].norm(dim=-1).mean().item()) / float(lin_lm[:, 2:4].norm(dim=-1).mean().item()))
+        a_dir = Args(edges=str(csv_p), id_type="integer", root_node_label=0, output_directory=str(tmp_path / f"d_{k}"), experiment_id="e",
+                     training_method="sampled", geometry="product", geometry_param=[f"blocks={blk}"], embedding_dim=4, optimizer="adam",
+                     learning_rate=0.05, epochs=2, burn_in=False, param=["init_mode=landmark"], eval_interval=1, write_tsv=False, seed=1)
+        dir_losses.append(ctrain.train(a_dir)[-1]["loss"])
+    assert max(ratios) / min(ratios) < 1.0001 and max(dir_losses) - min(dir_losses) < 1e-4
+
+    # 3. Product Hydra+ flat_limit stays bounded & reset_parameters invariance
+    mdl_pf, _ = landmarks.fit_coordinates(basis15, Args(training_method="landmark", geometry="product", geometry_param=["blocks=poincare:2@1e-16*1.0,euclidean:2*1.0"], embedding_dim=4, landmark_edge_length=1.0, param=["refine_epochs=2"], device="cpu", seed=1), 0, dataset=ds15)
+    assert float(mdl_pf.coordinates().abs().max().item()) < 20.0
+    l1 = ctrain.train(Args(edges=str(csv_p), id_type="integer", root_node_label=0, output_directory=str(tmp_path / "pe1"), experiment_id="e", training_method="sampled", geometry="product", geometry_param=["blocks=euclidean:2*1.0,euclidean:2*1.0"], embedding_dim=4, optimizer="sgd", learning_rate=0.2, epochs=3, burn_in=False, eval_interval=1, write_tsv=False, seed=1))[-1]["loss"]
+    l4 = ctrain.train(Args(edges=str(csv_p), id_type="integer", root_node_label=0, output_directory=str(tmp_path / "pe4"), experiment_id="e", training_method="sampled", geometry="product", geometry_param=["blocks=euclidean:2*4.0,euclidean:2*4.0"], embedding_dim=4, optimizer="sgd", learning_rate=0.2, epochs=3, burn_in=False, eval_interval=1, write_tsv=False, seed=1))[-1]["loss"]
+    assert abs(l1 - l4) < 1e-5
+
+    # 4. Product _validate exact boundary acceptance & Metal-FTZ rejection, plus dual_context Lorentz c=1e-37
+    for ok_blk in ("poincare:2@1.0*1e-60,euclidean:2*1.0", "poincare:2@1e16*1e-44,euclidean:2*1e-44", "euclidean:2*1e44,euclidean:2*1e-16"):
+        ctrain._validate(Args(geometry="product", geometry_param=[f"blocks={ok_blk}"], embedding_dim=4, training_method="sampled"))
+    with pytest.raises(ValueError):
+        ctrain._validate(Args(geometry="product", geometry_param=["blocks=poincare:2@1e-16*0.99e44,euclidean:2*1.01e-16"], embedding_dim=4, training_method="sampled"))
+    a_dc1 = Args(edges=str(csv_p), id_type="integer", root_node_label=0, output_directory=str(tmp_path / "dc1"), experiment_id="e", training_method="dual_context", geometry="lorentz", curvature=1.0, embedding_dim=4, epochs=2, learning_rate=0.03, eval_interval=0, write_tsv=False, seed=1)
+    a_dc37 = Args(edges=str(csv_p), id_type="integer", root_node_label=0, output_directory=str(tmp_path / "dc37"), experiment_id="e", training_method="dual_context", geometry="lorentz", curvature=1e-37, embedding_dim=4, epochs=2, learning_rate=0.03, eval_interval=0, write_tsv=False, seed=1)
+    ctrain.train(a_dc1)
+    ctrain.train(a_dc37)
+    assert abs(json.loads((ctrain.output_folder(a_dc1, "lorentz") / "training.json").read_text())["final_loss"] - json.loads((ctrain.output_folder(a_dc37, "lorentz") / "training.json").read_text())["final_loss"]) < 1e-3
+
+
+def test_audit6_wave12_walks_param_symlinks_stopper_and_panel(tmp_path):
+    from context.args import Args
+    from context import model as cm, panel, recovery, stopper, train as ctrain
+
+    # 1. EarlyStopper rejects bool/complex/str/bytes
+    es = stopper.EarlyStopper(2)
+    for bad_l in (True, False, torch.tensor(1 + 0j), "1.5", b"1.5"):
+        with pytest.raises(ValueError):
+            es.update(bad_l)
+
+    # 2. Walks negatives >= 2^31 deadlock, ARPACK int32, and --param int overflow rejected at _validate
+    for bad_a in (
+        Args(training_method="node2vec", geometry="euclidean", embedding_dim=4, walk_negatives=1 << 31),
+        Args(training_method="node2vec", geometry="euclidean", embedding_dim=4, param=["negatives=100000000000000000000000000000"]),
+        Args(training_method="laplacian", geometry="euclidean", embedding_dim=4, spectral_iterations=1 << 31),
+        Args(training_method="autoencoder", geometry="euclidean", embedding_dim=4, param=["hidden=100000000000000000000000000000", "epochs=1"]),
+    ):
+        with pytest.raises(ValueError):
+            ctrain._validate(bad_a)
+
+    # 3. Predictable temp-file symlink clobber, integer leading-zero root resume, stale taxonomy.pkl cleanup
+    csv_p = tmp_path / "e.csv"
+    csv_p.write_text("parent,child\n0,1\n0,2\n1,3\n")
+    tpl_p = tmp_path / "tpl.json"
+    tpl_p.write_text(json.dumps({
+        "schema": "context-representation-panel/1",
+        "shared": {"embedding_dim": 2, "epochs": 1, "eval_interval": 0, "write_tsv": False, "seed": 1},
+        "arms": [{"name": "a1", "settings": {"training_method": "random", "geometry": "euclidean"}}],
+        "permutations": [],
+    }))
+    victim = tmp_path / "victim.txt"
+    victim.write_text("SAFE")
+    out_p = tmp_path / "out_p"
+    out_p.mkdir()
+    (out_p / ".panel.identity.tmp").symlink_to(victim)
+    (out_p / ".panel.json.tmp").symlink_to(victim)
+    panel.prepare(template=tpl_p, edges=csv_p, id_type="integer", root="000", output=out_p)
+    assert victim.read_text() == "SAFE"
+    panel.prepare(template=tpl_p, edges=csv_p, id_type="integer", root=0, output=out_p)
+
+    csv_1 = tmp_path / "one.csv"
+    csv_1.write_text("parent,child\n0,1\n")
+    tpl_v = tmp_path / "tpl_v.json"
+    tpl_v.write_text(json.dumps({
+        "schema": "context-representation-panel/1",
+        "shared": {"embedding_dim": 2, "epochs": 1, "eval_interval": 0, "write_tsv": False, "validation_fraction": 0.2},
+        "arms": [{"name": "a1", "settings": {"training_method": "random", "geometry": "euclidean"}}],
+        "permutations": [],
+    }))
+    out_fail = tmp_path / "out_fail"
+    with pytest.raises(ValueError):
+        panel.prepare(template=tpl_v, edges=csv_1, id_type="integer", output=out_fail)
+    assert not (out_fail / "taxonomy.pkl").exists()
+
+    # 4. Symlink refusal in save_model & completed_records
+    exp_sym = tmp_path / "exp_sym"
+    exp_sym.mkdir()
+    ext_dir = tmp_path / "ext_dir"
+    ext_dir.mkdir()
+    (exp_sym / "models").symlink_to(ext_dir)
+    with pytest.raises(ValueError):
+        ctrain.save_model(cm.create_embedding(4, 2, geometry="euclidean"), Args(), exp_sym, 1, 0.5, [0.5])
+    assert not list(ext_dir.iterdir())
+    ext_tr = tmp_path / "ext_tr.json"
+    ext_tr.write_text(json.dumps({"fit_identity": "abc", "evaluation_records": [], "output_sha256": {"embedding.pt": "x", "embedding.json": "y"}}))
+    d_sym = tmp_path / "d_sym"
+    d_sym.mkdir()
+    (d_sym / "training.json").symlink_to(ext_tr)
+    with pytest.raises(ValueError):
+        recovery.completed_records(d_sym, "abc")
+
+
+
 
 
 

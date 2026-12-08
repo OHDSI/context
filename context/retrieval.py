@@ -35,7 +35,7 @@ def _finite_real_scalar(value) -> float:
         raise ValueError("Expected a finite real scalar")
     try:
         out = float(value)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, OverflowError) as error:
         raise ValueError("Expected a finite real scalar") from error
     if not np.isfinite(out):
         raise ValueError("Expected a finite real scalar")
@@ -311,7 +311,7 @@ def _euclidean_cdist(left, right):
     return out
 
 
-def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block_spec=None):
+def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block_spec=None, *, block_sw=None):
     if geometry == "euclidean":
         return _euclidean_cdist(left, right)
     if geometry == "hyperbolic":
@@ -322,20 +322,31 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
         return _lorentz_sinh_half_np(left, right, float(curvature), left_meta, right_meta)
     if geometry == "product":
         slices, geoms, curvs, weights = block_spec
+        if block_sw is None:
+            log_max_w = max(math.log(float(bw)) for bw in weights)
+            sw_list = [math.exp(0.5 * (math.log(float(bw)) - log_max_w)) for bw in weights]
+        else:
+            sw_list = block_sw
         terms = []
-        for (s, e), bg, bc, bw in zip(slices, geoms, curvs, weights):
+        for (s, e), bg, bc, sw in zip(slices, geoms, curvs, sw_list):
             bg_n = normalize_geometry(bg)
             lb, rb = left[:, s:e], right[:, s:e]
             if bg_n == "euclidean":
-                sw = math.sqrt(float(bw))
-                if sw < 1.0:
-                    if sw < 1e-150:
-                        s1 = math.sqrt(sw)
-                        terms.append(_euclidean_cdist((lb * s1) * s1, (rb * s1) * s1))
-                    else:
-                        terms.append(_euclidean_cdist(lb * sw, rb * sw))
+                if sw == 1.0:
+                    terms.append(_euclidean_cdist(lb, rb))
                 else:
-                    terms.append(sw * _euclidean_cdist(lb, rb))
+                    hi_e = max(
+                        float(np.abs(lb).max()) if lb.size else 0.0,
+                        float(np.abs(rb).max()) if rb.size else 0.0,
+                    )
+                    if hi_e > 1e140 and sw < 1.0:
+                        if sw < 1e-150:
+                            s1 = math.sqrt(sw)
+                            terms.append(_euclidean_cdist((lb * s1) * s1, (rb * s1) * s1))
+                        else:
+                            terms.append(_euclidean_cdist(lb * sw, rb * sw))
+                    else:
+                        terms.append(sw * _euclidean_cdist(lb, rb))
                 continue
             elif bg_n == "hyperbolic":
                 c = float(bc)
@@ -350,7 +361,7 @@ def _block_scores(left, right, geometry, curvature, left_meta, right_meta, block
                 sc = np.sqrt(c)
                 s_val = _lorentz_sinh_half_np(lb, rb, c)
                 dk = (2.0 / sc) * np.arcsinh(s_val)
-            terms.append(np.sqrt(float(bw)) * dk)
+            terms.append(sw * dk)
         if len(terms) == 1:
             return terms[0]
         any_nan = np.zeros_like(terms[0], dtype=bool)
@@ -493,8 +504,24 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
             if pe > cs:
                 raise ValueError(f"Product block_slices must not overlap: {norm_slices!r}")
         block_spec = (tuple(norm_slices), tuple(geoms), tuple(norm_curvs), tuple(norm_weights))
+        log_max_w = max(math.log(w) for w in norm_weights)
+        log_scale = -0.5 * log_max_w
+        max_log_euc = -math.inf
+        for (s, e), bg, bw in zip(norm_slices, geoms, norm_weights):
+            if normalize_geometry(bg) == "euclidean":
+                blk = points[:, s:e]
+                hi_b = float(np.abs(blk).max()) if blk.size else 0.0
+                if hi_b > 0.0:
+                    max_log_euc = max(max_log_euc, 0.5 * math.log(bw) + log_scale + math.log(hi_b) + 0.5 * math.log(max(1, e - s)))
+        if max_log_euc > math.log(1e300):
+            log_scale -= (max_log_euc - math.log(1e290))
+        product_sw = tuple(math.exp(max(-708.0, 0.5 * math.log(w) + log_scale)) for w in norm_weights)
     elif geometry != "euclidean":
         raise ValueError(f"Unsupported embedding geometry {geometry!r}")
+    else:
+        product_sw = None
+    if geometry != "product":
+        product_sw = None
     edge_rank_sum = macro_rank_sum = ap_sum = 0.0
     positives_count = 0
     for first in range(0, len(queries), batch_size):
@@ -508,7 +535,7 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
                 np.setdiff1d(_neighbors(known, source), relevant, assume_unique=True), [source])
             l_meta = aux[source:source + 1] if aux is not None else None
             r_meta = aux[relevant] if aux is not None else None
-            scores = _block_scores(points[source:source + 1], points[relevant], geometry, curvature, l_meta, r_meta, block_spec)[0]
+            scores = _block_scores(points[source:source + 1], points[relevant], geometry, curvature, l_meta, r_meta, block_spec, block_sw=product_sw)[0]
             if not np.isfinite(scores).all():
                 raise ValueError("Non-finite retrieval distances")
             thresholds, counts = np.unique(scores, return_counts=True)
@@ -517,7 +544,7 @@ def rank_neighbors(points, targets, queries, curvature=None, known=None, batch_s
             stop = min(start + candidate_block, len(points))
             l_meta = aux[sources] if aux is not None else None
             r_meta = aux[start:stop] if aux is not None else None
-            scores = _block_scores(points[sources], points[start:stop], geometry, curvature, l_meta, r_meta, block_spec)
+            scores = _block_scores(points[sources], points[start:stop], geometry, curvature, l_meta, r_meta, block_spec, block_sw=product_sw)
             if not np.isfinite(scores).all():
                 raise ValueError("Non-finite retrieval distances")
             for row, (thresholds, _, excluded, less, through) in zip(scores, groups):

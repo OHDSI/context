@@ -164,7 +164,7 @@ def autoencoder_coordinates(dataset, args, stage):
     checkpoint = stage / "progress.pt"
     ident_path = stage / "identity"
     if ident_path.exists() or ident_path.is_symlink():
-        if not ident_path.is_file():
+        if ident_path.is_symlink() or not ident_path.is_file():
             raise ValueError(f"Autoencoder recovery identity is not a regular file: {ident_path}")
         try:
             stage_identity = ident_path.read_text()
@@ -174,7 +174,7 @@ def autoencoder_coordinates(dataset, args, stage):
         stage_identity = None
     completed = 0
     if checkpoint.exists() or checkpoint.is_symlink():
-        if not checkpoint.is_file():
+        if checkpoint.is_symlink() or not checkpoint.is_file():
             raise ValueError(f"Autoencoder recovery checkpoint is not a regular file: {checkpoint}")
         try:
             saved = torch.load(checkpoint, weights_only=True, map_location="cpu")

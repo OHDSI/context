@@ -254,19 +254,41 @@ def _validate(args):
         )
     if geom == "product":
         _, p_geoms, p_curvs, p_weights = resolve_product_geometry(args)
+        tol = 1e-12
         for bg, bc, bw in zip(p_geoms, p_curvs, p_weights):
             if bg in ("hyperbolic", "lorentz"):
                 _check_curvature(bc, dtype=torch.float32)
-            if not (1e-60 <= float(bw) <= 1e60):
+            bw_f = float(bw)
+            if not (1e-60 * (1.0 - tol) <= bw_f <= 1e60 * (1.0 + tol)):
                 raise ValueError(f"Product block_weights must lie in [1e-60, 1e60] for float32 training, got {bw!r}")
             if bg in ("hyperbolic", "lorentz"):
-                eff_ratio = math.sqrt(float(bw)) / math.sqrt(float(bc))
-                if not (1e-30 <= eff_ratio <= 1e30):
+                eff_ratio = math.sqrt(bw_f) / math.sqrt(float(bc))
+                if not (1e-30 * (1.0 - tol) <= eff_ratio <= 1e30 * (1.0 + tol)):
                     raise ValueError(
                         f"Product curved block effective metric scale sqrt(bw/bc)={eff_ratio:.3e} must lie in [1e-30, 1e30] for float32 training"
                     )
-        if p_weights and (max(float(w) for w in p_weights) / min(float(w) for w in p_weights)) > 1e60:
+        if p_weights and (max(float(w) for w in p_weights) / min(float(w) for w in p_weights)) > 1e60 * (1.0 + tol):
             raise ValueError("Product block_weights ratio max(bw)/min(bw) must be <= 1e60 for float32 training")
+        curved_scales = [
+            math.sqrt(float(bc)) / math.sqrt(float(bw))
+            for bg, bc, bw in zip(p_geoms, p_curvs, p_weights)
+            if bg in ("hyperbolic", "lorentz")
+        ]
+        if curved_scales:
+            alpha_p = min(curved_scales)
+            for bg, bc, bw in zip(p_geoms, p_curvs, p_weights):
+                if bg == "euclidean":
+                    eff_euc = alpha_p * math.sqrt(float(bw))
+                    if not (1e-30 * (1.0 - tol) <= eff_euc <= 1e30 * (1.0 + tol)):
+                        raise ValueError(
+                            f"Product Euclidean block effective unit-scaled weight {eff_euc:.3e} must lie in [1e-30, 1e30] for float32 training"
+                        )
+                else:
+                    rel_c = alpha_p * (math.sqrt(float(bw)) / math.sqrt(float(bc)))
+                    if rel_c < 1e-30 * (1.0 - tol):
+                        raise ValueError(
+                            f"Product curved block relative metric scale {rel_c:.3e} must be >= 1e-30 for float32 training"
+                        )
     elif has_gparam:
         raise ValueError(f"--geometry_param is only supported with --geometry product (got --geometry {args.geometry!r})")
     if geom in ("hyperbolic", "lorentz", "both"):
@@ -446,8 +468,15 @@ def _source_hashes(args):
         if args.edges and not args.concept_id_file:
             raise ValueError("The seeds scope requires a seed table")
         files["seeds"] = args.concept_id_file or "concept_ids.csv"
+    if args.root_node_label is None:
+        root_key = None
+    elif (args.edges and args.id_type == "integer") or (not args.edges and not args.graph_file):
+        from context.hierarchy import integer_id
+        root_key = str(integer_id(args.root_node_label))
+    else:
+        root_key = str(args.root_node_label)
     return {"files": {key: file_sha(path) for key, path in files.items()},
-            "root": str(args.root_node_label) if args.root_node_label is not None else None,
+            "root": root_key,
             "graph_id": args.graph_id, "taxonomy_scope": scope, **options}
 
 
@@ -1029,6 +1058,8 @@ def _validate_checkpoint_inputs(args, epoch, average_loss):
 
 def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epoch, *, kept=None, prune=True):
     folder = Path(experiment_folder) / "models"
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+        raise ValueError(f"Checkpoint models directory is not a regular directory: {folder}")
     epoch, average_loss = _validate_checkpoint_inputs(args, epoch, average_loss)
     if (
         isinstance(args.save_top, (bool, np.bool_))
@@ -1040,7 +1071,7 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
     if kept is None:
         kept = []
         tail = "-" + args.model_file
-        if folder.is_dir() and not folder.is_symlink():
+        if folder.is_dir():
             for path in folder.glob("epoch_*-loss_*-*"):
                 if path.is_symlink() or not path.is_file() or not path.name.endswith(tail):
                     continue
@@ -1058,6 +1089,8 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
                 kept.append((ls_f, ep_i, path))
         kept.sort()
     path = _checkpoint_path(folder, args, epoch, average_loss)
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"Checkpoint path is not a regular file target: {path}")
     kept[:] = [entry for entry in kept if entry[2] != path]
     if len(kept) >= args.save_top and average_loss >= kept[-1][0]:
         return
@@ -1071,16 +1104,24 @@ def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epo
 
 
 def save_single_model(model, args, experiment_folder, epoch, average_loss, loss_per_epoch):
+    eval_folder = Path(experiment_folder) / "eval_models"
+    if eval_folder.is_symlink() or (eval_folder.exists() and not eval_folder.is_dir()):
+        raise ValueError(f"Checkpoint eval_models directory is not a regular directory: {eval_folder}")
     epoch, average_loss = _validate_checkpoint_inputs(args, epoch, average_loss)
-    path = _checkpoint_path(Path(experiment_folder) / "eval_models", args, epoch, average_loss)
-    identical = Path(experiment_folder) / "models" / path.name
-    if identical.is_file():
+    path = _checkpoint_path(eval_folder, args, epoch, average_loss)
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"Evaluation checkpoint path is not a regular file target: {path}")
+    models_dir = Path(experiment_folder) / "models"
+    identical = models_dir / path.name
+    if not models_dir.is_symlink() and not identical.is_symlink() and identical.is_file():
         publish_file(identical, path)
     else:
         save_checkpoint(path, model, args, epoch, loss_per_epoch)
 
 
 def _publish(stage, destination, model_file):
+    if Path(stage).is_symlink() or not Path(stage).is_dir():
+        raise ValueError(f"Stage directory is not a regular directory: {stage}")
     for name in ("models", "eval_models"):
         src_dir = stage / name
         if src_dir.is_symlink() or (src_dir.exists() and not src_dir.is_dir()):
@@ -1102,7 +1143,12 @@ def _publish(stage, destination, model_file):
                 old.unlink()
     for name in ("eval_metrics.csv", "partitions.npz", "labels.tsv", "vec.tsv", "embedding.pt", "embedding.json", "training.json"):
         path = stage / name
-        if path.exists():
-            publish_file(path, destination / name)
+        dst = destination / name
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Stage artifact is not a regular file: {path}")
+        if dst.is_symlink() or dst.is_dir():
+            raise ValueError(f"Destination artifact path is not a regular file: {dst}")
+        if path.is_file():
+            publish_file(path, dst)
         elif name in ("eval_metrics.csv", "partitions.npz", "vec.tsv", "labels.tsv"):
-            (destination / name).unlink(missing_ok=True)
+            dst.unlink(missing_ok=True)

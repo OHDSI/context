@@ -173,7 +173,7 @@ def _sql_execute(connection, sql_qmark, params=()):
         sql = sql_qmark
     if hasattr(connection, "cursor"):
         cur = connection.cursor()
-        if isinstance(connection, sqlite3.Connection):
+        if isinstance(connection, sqlite3.Connection) or isinstance(cur, sqlite3.Cursor):
             cur.row_factory = None
         try:
             if params:
@@ -273,6 +273,7 @@ def sql_omop_taxonomy(
                 f"SELECT concept_id FROM {c_tbl} WHERE {active_sql} AND concept_id IS NOT NULL LIMIT 1",
                 (),
             )
+            is_sqlite_cursor = isinstance(cur_probe, sqlite3.Cursor)
             try:
                 sample_rows = cur_probe.fetchall()
             finally:
@@ -289,6 +290,7 @@ def sql_omop_taxonomy(
                 # (avoids DuckDB/PostgreSQL INT4 & DECIMAL(p,s) ConversionException/NumericValueOutOfRange tx aborts).
                 is_sqlite_like = (
                     isinstance(connection, sqlite3.Connection)
+                    or is_sqlite_cursor
                     or "sqlite" in type(connection).__module__.lower()
                     or "sqlite" in str(getattr(getattr(connection, "dialect", None), "name", "")).lower()
                 )

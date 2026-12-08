@@ -752,10 +752,10 @@ class WalksConfig:
     def validate(self) -> None:
         if not 2 <= self.walk_length <= 10000 or not 1 <= self.window < self.walk_length:
             raise ValueError("walk_length must be 2-10000 and window must be positive and smaller than walk_length")
-        if min(self.walks_per_node, self.epochs) < 1:
-            raise ValueError("walks_per_node and epochs must be positive")
-        if self.negatives < 0:
-            raise ValueError("negatives must be nonnegative")
+        if min(self.walks_per_node, self.epochs) < 1 or max(self.walks_per_node, self.epochs) >= (1 << 31):
+            raise ValueError("walks_per_node and epochs must be positive 32-bit integers")
+        if not (0 <= self.negatives <= 10000):
+            raise ValueError("negatives must lie in [0, 10000]")
         if self.objective not in ("auto", "hs", "ns"):
             raise ValueError("walks 'objective' must be 'auto', 'hs', or 'ns'")
         uses_ns = self.objective == "ns" or (
@@ -770,8 +770,8 @@ class WalksConfig:
             raise ValueError("degree_penalty must lie in [0, 2]")
         if not math.isfinite(self.subsample) or not (0.0 <= self.subsample < 1.0):
             raise ValueError("subsample must lie in [0, 1)")
-        if self.hub_cap < 2:
-            raise ValueError("hub_cap must be >= 2")
+        if not (2 <= self.hub_cap < (1 << 31)):
+            raise ValueError("hub_cap must lie in [2, 2^31 - 1]")
 
 
 @dataclass
@@ -803,8 +803,8 @@ class SVDConfig:
             raise ValueError("hope 'mode' must be 'katz' or 'strap_ppr'")
         if self.matrix not in ("adjacency", "ic_tc", "katz", "ppr"):
             raise ValueError("svd 'matrix' must be 'adjacency', 'ic_tc', 'katz', or 'ppr'")
-        if self.svd_iterations < 0:
-            raise ValueError("svd 'svd_iterations' must be nonnegative")
+        if not (0 <= self.svd_iterations < (1 << 31)):
+            raise ValueError("svd 'svd_iterations' must be a nonnegative 32-bit integer")
         if not math.isfinite(self.two_hop_weight) or self.two_hop_weight < 0:
             raise ValueError("svd 'two_hop_weight' must be finite and nonnegative")
         if not math.isfinite(self.ic_gamma) or self.ic_gamma < 0:
@@ -813,8 +813,8 @@ class SVDConfig:
             raise ValueError("svd 'ic_norm_scale' must lie in [0, 1]")
         if not math.isfinite(self.katz_beta) or self.katz_beta <= 0:
             raise ValueError("svd 'katz_beta' must be finite and positive")
-        if not (0.0 < self.ppr_alpha < 1.0) or self.ppr_steps < 1:
-            raise ValueError("svd 'ppr_alpha' must lie in (0, 1) and 'ppr_steps' >= 1")
+        if not (0.0 < self.ppr_alpha < 1.0) or not (1 <= self.ppr_steps < (1 << 31)):
+            raise ValueError("svd 'ppr_alpha' must lie in (0, 1) and 'ppr_steps' in [1, 2^31 - 1]")
 
 
 @dataclass
@@ -824,8 +824,8 @@ class LaplacianConfig:
     iterations: int = 300
 
     def validate(self) -> None:
-        if not (0.0 < self.tolerance < 1.0 and self.iterations > 0):
-            raise ValueError("laplacian requires tolerance in (0, 1) and positive iterations")
+        if not (0.0 < self.tolerance < 1.0 and 0 < self.iterations < (1 << 31)):
+            raise ValueError("laplacian requires tolerance in (0, 1) and iterations in [1, 2^31 - 1]")
 
 
 @dataclass
@@ -845,8 +845,8 @@ class DiffusionConfig:
     def validate(self) -> None:
         if self.mode not in ("fastrp", "ancestor"):
             raise ValueError("diffusion 'mode' must be 'fastrp' or 'ancestor'")
-        if self.diffusion_steps < 1:
-            raise ValueError("diffusion 'diffusion_steps' must be positive")
+        if not (1 <= self.diffusion_steps < (1 << 31)):
+            raise ValueError("diffusion 'diffusion_steps' must lie in [1, 2^31 - 1]")
         if not math.isfinite(self.degree_exponent):
             raise ValueError("diffusion 'degree_exponent' must be finite")
         if not (0.0 <= self.identity_mix <= 1.0):
@@ -873,12 +873,12 @@ class AutoencoderConfig:
     def validate(self) -> None:
         if self.decoder not in ("dot", "cosine_infonce"):
             raise ValueError("autoencoder 'decoder' must be 'dot' or 'cosine_infonce'")
-        if min(self.hidden, self.epochs, self.edge_budget, self.negatives) < 1:
-            raise ValueError("autoencoder hidden, epochs, edge_budget, negatives must be positive")
+        if min(self.hidden, self.epochs, self.edge_budget, self.negatives) < 1 or max(self.hidden, self.epochs, self.edge_budget, self.negatives) >= (1 << 31):
+            raise ValueError("autoencoder hidden, epochs, edge_budget, negatives must be positive 32-bit integers")
         if not math.isfinite(self.lr) or not (0.0 < self.lr <= 1e35):
             raise ValueError("autoencoder 'lr' must be finite, positive, and <= 1e35")
-        if not (0.0 < self.appnp_alpha < 1.0) or self.appnp_steps < 1:
-            raise ValueError("autoencoder 'appnp_alpha' in (0, 1) and 'appnp_steps' >= 1 required")
+        if not (0.0 < self.appnp_alpha < 1.0) or not (1 <= self.appnp_steps < (1 << 31)):
+            raise ValueError("autoencoder 'appnp_alpha' in (0, 1) and 'appnp_steps' in [1, 2^31 - 1] required")
         if not math.isfinite(self.temperature) or self.temperature <= 0:
             raise ValueError("autoencoder 'temperature' must be finite and positive")
 
@@ -1354,7 +1354,10 @@ def _coerce_value(raw: Any, default_val: Any, field_name: str, field_type: Any) 
                 return False
             raise ValueError(f"Expected boolean for parameter '{field_name}', got {raw!r}")
         if isinstance(default_val, int):
-            return int(txt)
+            ival = int(txt)
+            if not (-(1 << 63) <= ival < (1 << 63)):
+                raise ValueError(f"Integer parameter '{field_name}' outside 64-bit range: {raw!r}")
+            return ival
         if isinstance(default_val, float):
             try:
                 return float(txt)
@@ -1362,7 +1365,10 @@ def _coerce_value(raw: Any, default_val: Any, field_name: str, field_type: Any) 
                 raise ValueError(f"Expected finite float for parameter '{field_name}', got {raw!r}") from error
         if default_val is None:
             if "int" in ann and "float" not in ann:
-                return int(txt)
+                ival = int(txt)
+                if not (-(1 << 63) <= ival < (1 << 63)):
+                    raise ValueError(f"Integer parameter '{field_name}' outside 64-bit range: {raw!r}")
+                return ival
             if "float" in ann:
                 try:
                     return float(txt)
@@ -1378,6 +1384,8 @@ def _coerce_value(raw: Any, default_val: Any, field_name: str, field_type: Any) 
     if isinstance(default_val, int):
         if isinstance(raw, bool) or not isinstance(raw, int):
             raise ValueError(f"Expected integer for parameter '{field_name}', got {raw!r}")
+        if not (-(1 << 63) <= raw < (1 << 63)):
+            raise ValueError(f"Integer parameter '{field_name}' outside 64-bit range: {raw!r}")
         return raw
     if isinstance(default_val, float):
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
@@ -1390,6 +1398,8 @@ def _coerce_value(raw: Any, default_val: Any, field_name: str, field_type: Any) 
         if "int" in ann and "float" not in ann:
             if isinstance(raw, bool) or not isinstance(raw, int):
                 raise ValueError(f"Expected integer for parameter '{field_name}', got {raw!r}")
+            if not (-(1 << 63) <= raw < (1 << 63)):
+                raise ValueError(f"Integer parameter '{field_name}' outside 64-bit range: {raw!r}")
             return raw
         if "float" in ann:
             if isinstance(raw, bool) or not isinstance(raw, (int, float)):

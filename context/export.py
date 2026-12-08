@@ -16,7 +16,7 @@ _LABEL_BREAK_RE = re.compile(r"[\t\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 from context.eval import _check_points, collision_rate, effective_rank, to_linear_features
 from context.methods import normalize_geometry
-from context.model import SUPPORTED_GEOMETRIES, create_embedding, validate_product_spec
+from context.model import SUPPORTED_GEOMETRIES, _ScaledL2Norm, _mul_by_pos_float_safe, create_embedding, validate_product_spec
 
 _COORDINATE_MODELS = {
     "euclidean": "euclidean",
@@ -58,7 +58,7 @@ def save_checkpoint(path, model, args, epoch, losses):
     state = {k: getattr(v, "tensor", v).detach().cpu() for k, v in model.state_dict().items()}
     atomic_save({"state_dict": state, "args": {k: str(v) if isinstance(v, Path) else v
                                                for k, v in vars(args).items()},
-                "epoch": epoch, "losses": torch.tensor(clean_losses, dtype=torch.float32),
+                "epoch": epoch, "losses": torch.tensor(clean_losses, dtype=torch.float64),
                 **metadata(model)}, path)
 
 
@@ -217,12 +217,15 @@ def _validate_export(ids, values, info):
     expects_curvature = geom in ("hyperbolic", "lorentz")
     if (curvature is not None) != expects_curvature:
         raise ValueError("Curvature and embedding geometry disagree")
-    if expects_curvature and (
-        isinstance(curvature, (bool, np.bool_))
-        or not isinstance(curvature, (int, float, np.integer, np.floating))
-        or not math.isfinite(float(curvature)) or float(curvature) <= 0
-    ):
-        raise ValueError("Curvature magnitude must be finite and positive")
+    if expects_curvature:
+        if isinstance(curvature, (bool, np.bool_)) or not isinstance(curvature, (int, float, np.integer, np.floating)):
+            raise ValueError("Curvature magnitude must be finite and positive")
+        try:
+            curv_f = float(curvature)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("Curvature magnitude must be finite and positive") from error
+        if not math.isfinite(curv_f) or curv_f <= 0:
+            raise ValueError("Curvature magnitude must be finite and positive")
     for key in ("root_index", "graph_root_index"):
         row = info.get(key)
         if row is not None and (isinstance(row, (bool, np.bool_)) or not isinstance(row, int) or not 0 <= row < len(ids)):
@@ -325,34 +328,38 @@ def load_embedding(path, *, geometry=None, curvature=None):
     if req_geom is not None and info["geometry"] != req_geom:
         raise ValueError("Embedding geometry differs from the requested geometry")
     if curvature is not None:
-        if (
-            isinstance(curvature, (bool, np.bool_))
-            or not isinstance(curvature, (int, float, np.integer, np.floating))
-            or not math.isfinite(float(curvature))
-            or float(curvature) <= 0
-        ):
+        if isinstance(curvature, (bool, np.bool_)) or not isinstance(curvature, (int, float, np.integer, np.floating)):
+            raise ValueError("Requested curvature must be finite and positive")
+        try:
+            req_f64 = float(curvature)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("Requested curvature must be finite and positive") from error
+        if not math.isfinite(req_f64) or req_f64 <= 0:
             raise ValueError("Requested curvature must be finite and positive")
         saved_c = info["effective_curvature_magnitude"]
         if (
             saved_c is None or isinstance(saved_c, (bool, np.bool_))
             or not isinstance(saved_c, (int, float, np.integer, np.floating))
-            or not math.isfinite(float(saved_c))
-            or float(saved_c) <= 0
         ):
             raise ValueError("Embedding curvature differs from the requested curvature")
-        req_f64 = float(curvature)
+        try:
+            saved_f64 = float(saved_c)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("Embedding curvature differs from the requested curvature") from error
+        if not math.isfinite(saved_f64) or saved_f64 <= 0:
+            raise ValueError("Embedding curvature differs from the requested curvature")
         req_f32 = torch.tensor(req_f64, dtype=torch.float32).item()
         matches = (
-            math.isclose(float(saved_c), req_f64, rel_tol=1e-6, abs_tol=0.0)
-            or (req_f32 > 0 and math.isclose(float(saved_c), req_f32, rel_tol=1e-6, abs_tol=0.0))
+            math.isclose(saved_f64, req_f64, rel_tol=1e-6, abs_tol=0.0)
+            or (req_f32 > 0 and math.isclose(saved_f64, req_f32, rel_tol=1e-6, abs_tol=0.0))
         )
         if not matches and isinstance(result["embeddings"], torch.Tensor) and result["embeddings"].dtype in (torch.float16, torch.bfloat16):
             lp = result["embeddings"].dtype
             req_lp64 = torch.tensor(req_f64, dtype=lp).item()
             req_lp32 = torch.tensor(req_f32, dtype=lp).item()
             matches = (
-                (req_lp64 > 0 and math.isclose(float(saved_c), req_lp64, rel_tol=1e-6, abs_tol=0.0))
-                or (req_lp32 > 0 and math.isclose(float(saved_c), req_lp32, rel_tol=1e-6, abs_tol=0.0))
+                (req_lp64 > 0 and math.isclose(saved_f64, req_lp64, rel_tol=1e-6, abs_tol=0.0))
+                or (req_lp32 > 0 and math.isclose(saved_f64, req_lp32, rel_tol=1e-6, abs_tol=0.0))
             )
         if not matches:
             raise ValueError("Embedding curvature differs from the requested curvature")
@@ -416,12 +423,12 @@ def export_embedding(folder, model, concept_ids, labels, epoch, *, graph_root_in
         manifest["block_weights"] = info["block_weights"]
     if model.geometry == "hyperbolic" and info["curvature"] is not None:
         pts_ball = values[:, :-1] if manifest.get("representation_format") == "disk_center_plus_radius" else values
-        scaled_r = torch.linalg.vector_norm(pts_ball.double(), dim=-1) * (float(info["curvature"]) ** 0.5)
+        scaled_r = _mul_by_pos_float_safe(_ScaledL2Norm.apply(pts_ball.double()), math.sqrt(float(info["curvature"])))
         manifest["max_scaled_radius"] = round(float(scaled_r.max().item()), 6) if len(scaled_r) else 0.0
         manifest["boundary_saturated_gt_0_99_frac"] = round(float((scaled_r > 0.99).double().mean().item()), 6) if len(scaled_r) else 0.0
     # Downstream representation health diagnostics
     if len(values) >= 2:
-        lin = to_linear_features(values, model.geometry, info["curvature"], manifest)
+        lin = to_linear_features(values.double(), model.geometry, info["curvature"], manifest)
         erank, erank_ratio = effective_rank(lin)
         manifest["effective_rank"] = round(erank, 3)
         manifest["effective_rank_ratio"] = round(erank_ratio, 4)

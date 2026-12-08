@@ -4,8 +4,10 @@ import hashlib
 from importlib.metadata import PackageNotFoundError, version
 from importlib.resources import files
 import json
+import os
 from pathlib import Path
 import shutil
+import tempfile
 
 from filelock import FileLock
 import numpy as np
@@ -24,12 +26,14 @@ def _reject_json_constant(token: str):
     raise ValueError(f"Non-standard JSON constant {token!r} is not allowed in panel templates")
 
 
-def _validate_path_arg(value, name: str, *, must_be_file: bool = False) -> Path:
+def _validate_path_arg(value, name: str, *, must_be_file: bool = False, must_be_dir: bool = False) -> Path:
     if not isinstance(value, (str, Path)) or not str(value).strip() or "\x00" in str(value):
         raise ValueError(f"{name} must be a non-empty path string, got {value!r}")
     p = Path(value)
     if must_be_file and not p.is_file():
         raise ValueError(f"{name} must be an existing regular file: {value}")
+    if must_be_dir and not p.is_dir():
+        raise ValueError(f"{name} must be an existing directory: {value}")
     return p
 
 
@@ -86,7 +90,7 @@ def _read_template(template):
         if not isinstance(control, dict) or not all(k in control for k in ("arm", "matching", "seed")):
             raise ValueError("Each panel permutation must be a dict with 'arm', 'matching', and 'seed'")
         arm, matching, seed = control["arm"], control["matching"], control["seed"]
-        if not isinstance(arm, str) or arm not in options or matching not in ("degree", "none") or type(seed) is not int or seed < 0:
+        if not isinstance(arm, str) or arm not in options or matching not in ("degree", "none") or type(seed) is not int or not (0 <= seed < (1 << 63)):
             raise ValueError("Invalid permutation source, matching scheme or seed")
         identity = (arm, matching, seed)
         if identity in permutations:
@@ -100,11 +104,19 @@ def plan(template=None):
 
 
 def _write_text(path, value):
-    temporary = path.with_name("." + path.name + ".tmp")
+    path = Path(path)
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"Refusing to overwrite symlink or directory: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(tmp_name)
     try:
-        temporary.write_text(value, encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            fd = -1
+            stream.write(value)
         temporary.replace(path)
     except BaseException:
+        if fd >= 0:
+            os.close(fd)
         temporary.unlink(missing_ok=True)
         raise
 
@@ -113,6 +125,8 @@ def _permutation(source, output, graph, arm, geometry, source_sha, control, writ
     matching, seed = control["matching"], control["seed"]
     directory = source.parent / f"permutation-{matching}-{seed}"
     payload = directory / "embedding.pt"
+    if directory.is_symlink():
+        raise ValueError(f"Existing control directory cannot be a symlink: {directory}")
     if directory.exists():
         if not payload.is_file():
             raise ValueError(f"Missing embedding payload in existing control directory: {directory}")
@@ -156,7 +170,7 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
     if nodes is not None:
         _validate_path_arg(nodes, "nodes", must_be_file=True)
     if vocabulary is not None:
-        _validate_path_arg(vocabulary, "vocabulary")
+        _validate_path_arg(vocabulary, "vocabulary", must_be_dir=True)
     if concept_ids is not None:
         _validate_path_arg(concept_ids, "concept_ids", must_be_file=True)
     if extra_relationships is not None:
@@ -221,10 +235,10 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         key = output / "panel.identity"
         panel_json = output / "panel.json"
         if panel_json.exists() or panel_json.is_symlink():
-            if not panel_json.is_file():
+            if panel_json.is_symlink() or not panel_json.is_file():
                 raise ValueError(f"Panel summary path is not a regular file: {panel_json}")
         if key.exists() or key.is_symlink():
-            if not key.is_file():
+            if key.is_symlink() or not key.is_file():
                 raise ValueError(f"Panel identity path is not a regular file: {key}")
         elif any((output / name).exists() or (output / name).is_symlink() for name in (*arms, "panel.json")):
             raise ValueError("Use a new output directory or resume an existing identified panel")
@@ -232,6 +246,7 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         extraction = None
         policy = {}
         concept_map = None
+        created_taxonomy = None
         if graph is None:
             first = next(iter(arms.values()))
             scope = taxonomy_scope or ("seeds" if concept_ids is not None else
@@ -253,11 +268,13 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
             graph = output / "taxonomy.pkl"
             had_taxonomy = graph.exists() or graph.is_symlink()
             cached_graph = graph_for_run(options, graph)
+            if not had_taxonomy:
+                created_taxonomy = graph
             try:
                 _prevalidate_graph_and_aux(cached_graph, label_src=graph)
             except BaseException:
-                if not had_taxonomy:
-                    graph.unlink(missing_ok=True)
+                if created_taxonomy is not None:
+                    created_taxonomy.unlink(missing_ok=True)
                 raise
             extraction, inputs = cached_graph.extraction, cached_graph.source_inputs
             del cached_graph
@@ -276,8 +293,12 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
             try:
                 existing_sig = key.read_text()
             except (OSError, UnicodeDecodeError) as error:
+                if created_taxonomy is not None:
+                    created_taxonomy.unlink(missing_ok=True)
                 raise ValueError(f"Could not read panel identity {key}: {error}") from error
             if existing_sig != signature:
+                if created_taxonomy is not None:
+                    created_taxonomy.unlink(missing_ok=True)
                 raise ValueError("This directory belongs to a different panel, graph or package version")
         wrote_new_identity = not key.exists()
         preexisting_arms = {n for n in arms if (output / n).exists()}
@@ -328,6 +349,8 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
                             shutil.rmtree(arm_dir, ignore_errors=True)
                 if not any((output / n).exists() for n in arms):
                     key.unlink(missing_ok=True)
+                    if created_taxonomy is not None:
+                        created_taxonomy.unlink(missing_ok=True)
             raise
         _write_text(output / "panel.json", json.dumps(result, indent=2, allow_nan=False) + "\n")
         return result

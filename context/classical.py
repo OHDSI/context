@@ -178,12 +178,15 @@ def _vendrov_order_coordinates(dataset, args, cfg):
     if not len(anc_all):
         return np.zeros((n, d), dtype=np.float32), {"algorithm": "Vendrov Order Embeddings (ICLR 2016)", "method_params": asdict(cfg)}
 
-    sib_table, sib_len = build_sibling_table(dataset, seed=args.seed, blocked_sorted=dag["blocked_sorted"])
+    if _is_bool(args.seed) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
+        raise ValueError("seed must be a non-negative 64-bit integer")
+    seed_i = int(args.seed)
+    sib_table, sib_len = build_sibling_table(dataset, seed=seed_i, blocked_sorted=dag["blocked_sorted"])
     sib_table_t = torch.from_numpy(sib_table).to(device)
     sib_len_t = torch.from_numpy(sib_len).to(device)
 
-    with scoped_torch_seed(args.seed, device):
-        rng = np.random.default_rng(args.seed)
+    with scoped_torch_seed(seed_i, device):
+        rng = np.random.default_rng(seed_i)
         depth_t = torch.from_numpy(min_depth.astype(np.float32)).to(device)
         raw = nn.Parameter((0.05 * depth_t.unsqueeze(1) + 0.05 * torch.rand(n, d, device=device)).clone())
         opt = torch.optim.Adam([raw], lr=cfg.lr)
@@ -431,6 +434,8 @@ def laplacian_coordinates(adjacency, args):
 
 
 def fit_classical(dataset, args, root, stage):
+    if _is_bool(args.seed) or not isinstance(args.seed, (int, np.integer)) or not (0 <= int(args.seed) < (1 << 63)):
+        raise ValueError("seed must be a non-negative 64-bit integer")
     spec, _ = resolve_method_spec(args.training_method)
     cfg = resolve_method_config(args)
     parent, method, n, d = spec.name, args.training_method, dataset.num_nodes, args.embedding_dim

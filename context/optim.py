@@ -340,12 +340,14 @@ class _PoincareProjectedAdam(torch.optim.Optimizer):
             beta1, beta2 = group.get("betas", (0.9, 0.999))
             eps = float(group.get("eps", 1e-8))
             for p in group["params"]:
-                if p.grad is None or p.ndim != 2:
+                if p.grad is None or p.ndim != 2 or p.shape[1] == 0:
                     continue
                 g_full = p.grad.to_dense() if p.grad.is_sparse else p.grad
                 has_rad = self._has_radius and p.shape[1] >= 2
                 x = p.data[:, :-1] if has_rad else p.data
                 g_x = g_full[:, :-1] if has_rad else g_full
+                if x.shape[1] == 0:
+                    continue
                 comp_dtype = torch.float32 if p.dtype in (torch.float16, torch.bfloat16) else p.dtype
                 max_g = 1e140 if comp_dtype == torch.float64 else 1e18
                 step_cap = 1e140 if comp_dtype == torch.float64 else 1e30
@@ -601,7 +603,11 @@ class ManifoldAdam(torch.optim.Optimizer):
                         step_u = _cap_row_grad(delta_u, lr_abs, u_cap) * lr_sign
                         step_x_cap = 1e300 if comp_dtype == torch.float64 else 1e37
                         step_x = _div_row_safe(step_u, sqrt_c, step_x_cap)
-                        w_new = _cap_row_grad(blk - step_x, 1.0, step_x_cap)
+                        fmax_c = float(torch.finfo(comp_dtype).max)
+                        near_max = blk.abs().amax(dim=-1, keepdim=True) > (0.25 * fmax_c)
+                        w_hi = _cap_row_grad((0.5 * blk) - (0.5 * step_x), 2.0, fmax_c * 0.999)
+                        w_lo = torch.where(near_max, torch.zeros_like(blk), blk) - torch.where(near_max, torch.zeros_like(step_x), step_x)
+                        w_new = torch.where(near_max, w_hi, w_lo)
                         if self._max_lorentz_scaled is not None:
                             w_new = poincare_project(w_new, float(bc), max_scaled=self._max_lorentz_scaled)
                         w_c[:, s:e] = w_new
@@ -618,7 +624,11 @@ class ManifoldAdam(torch.optim.Optimizer):
                         step_u = _cap_row_grad(delta_u, lr_abs, step_cap) * lr_sign
                         step_x_cap = 1e300 if comp_dtype == torch.float64 else 1e37
                         step_x = _div_row_safe(step_u, 1.0, step_x_cap, log_divisor=log_euc_s)
-                        w_c[:, s:e] = blk - step_x
+                        fmax_c = float(torch.finfo(comp_dtype).max)
+                        near_max = blk.abs().amax(dim=-1, keepdim=True) > (0.25 * fmax_c)
+                        w_hi = _cap_row_grad((0.5 * blk) - (0.5 * step_x), 2.0, fmax_c * 0.999)
+                        w_lo = torch.where(near_max, torch.zeros_like(blk), blk) - torch.where(near_max, torch.zeros_like(step_x), step_x)
+                        w_c[:, s:e] = torch.where(near_max, w_hi, w_lo)
                 if self._root_idx is not None:
                     w_c[self._root_idx].zero_()
                 p.data.copy_(_cast_back_lowp(w_c, p.dtype))
@@ -649,16 +659,38 @@ def make_optimizer(model, args, rate):
             if args.optimizer == "sgd"
             else _PoincareProjectedAdam(model, rate, has_radius_column=True, curvature_damp=True)
         )
+    is_lowp = model.coordinates().dtype in (torch.float16, torch.bfloat16)
     if model.geometry == "hyperbolic":
         c_val = float(model.curvature.item())
-        # On MPS (avoid hypll's unguarded .clamp_min) or high curvature c > 1 (prevent boundary-shell collapse)
-        if device == "mps" or c_val > 1.0:
+        # On MPS, low-precision (float16/bfloat16), or high curvature c > 1, use float32-upcasted safe optimizers
+        if device == "mps" or is_lowp or c_val > 1.0:
             return (
                 _PoincareProjectedAdam(model, rate, has_radius_column=False, curvature_damp=True)
                 if args.optimizer == "adam"
                 else RowWiseSGD(model, rate, curvature_damp=True)
             )
         optimizer = RiemannianAdam if args.optimizer == "adam" else RiemannianSGD
+    elif is_lowp:
+        if args.optimizer == "adam":
+            prod_spec = (
+                (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
+                if model.geometry == "product"
+                else None
+            )
+            curv_val = float(model.curvature.item()) if getattr(model, "curvature", None) is not None else None
+            return ManifoldAdam(
+                model.coordinates(),
+                lr=rate,
+                geometry=model.geometry,
+                curvature=curv_val,
+                prod_spec=prod_spec,
+                riemannian_grad=False,
+                max_poincare_scaled=0.985,
+                max_lorentz_scaled=40.0,
+                root_idx=getattr(model, "root_concept_index", None),
+                euc_block_scale=float(getattr(model, "distance_scale", 1.0)) if model.geometry == "euclidean" else 1.0,
+            )
+        return RowWiseSGD(model, rate, curvature_damp=False)
     else:
         optimizer = torch.optim.Adam if args.optimizer == "adam" else torch.optim.SGD
     return optimizer(model.parameters(), lr=rate)

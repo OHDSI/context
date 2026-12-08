@@ -321,6 +321,18 @@ def load_lexical_tokens(
     """Load optional official concept names/synonyms from CSV/TSV into `(node_idx, token_id)` pairs."""
     if not path:
         return None
+    if (
+        isinstance(min_count, (bool, np.bool_)) or str(getattr(min_count, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(min_count, (int, np.integer)) or not (1 <= int(min_count) < (1 << 63))
+    ):
+        raise ValueError(f"min_count must be a positive 64-bit integer, got {min_count!r}")
+    if (
+        isinstance(max_vocab, (bool, np.bool_)) or str(getattr(max_vocab, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(max_vocab, (int, np.integer)) or not (1 <= int(max_vocab) < (1 << 63))
+    ):
+        raise ValueError(f"max_vocab must be a positive 64-bit integer, got {max_vocab!r}")
+    min_count = int(min_count)
+    max_vocab = int(max_vocab)
     df = _read_delimited(path)
     cols = set(df.columns)
     id_col = next((c for c in ("concept_id", "id", "node", "conceptId") if c in cols), None)

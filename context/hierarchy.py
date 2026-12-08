@@ -45,6 +45,60 @@ def _ancestor_rows(adjacency, seeds):
     return breadth_first_order(searchable, node_count, return_predecessors=False)[1:]
 
 
+_TEMPORAL_AS = {
+    "as": 1,
+    "fs": 10**3,
+    "ps": 10**6,
+    "ns": 10**9,
+    "us": 10**12,
+    "ms": 10**15,
+    "s": 10**18,
+    "m": 60 * 10**18,
+    "h": 3600 * 10**18,
+    "D": 86400 * 10**18,
+    "W": 7 * 86400 * 10**18,
+}
+
+
+def _days_from_civil(year: int, month: int, day: int = 1) -> int:
+    """Exact proleptic Gregorian days since 1970-01-01 using arbitrary-precision Python ints."""
+    y = year - (1 if month <= 2 else 0)
+    era = y // 400
+    yoe = y - era * 400
+    m = month + (9 if month <= 2 else -3)
+    doy = (153 * m + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _temporal_exact_key(val):
+    """Return an overflow-free canonical exact key for a non-NaT np.datetime64 or np.timedelta64 scalar."""
+    arr = np.asarray(val)
+    kind = arr.dtype.kind
+    if kind not in ("M", "m") or np.isnat(arr):
+        return None
+    unit, count = np.datetime_data(arr.dtype)
+    if unit == "generic":
+        return None
+    raw_i = int(arr.view(np.int64))
+    if kind == "M":
+        if unit in _TEMPORAL_AS:
+            return ("M", raw_i * count * _TEMPORAL_AS[unit])
+        if unit == "Y":
+            return ("M", _days_from_civil(1970 + raw_i * count, 1, 1) * 86400 * 10**18)
+        if unit == "M":
+            tot_m = raw_i * count
+            return ("M", _days_from_civil(1970 + tot_m // 12, (tot_m % 12) + 1, 1) * 86400 * 10**18)
+        return None
+    if unit in _TEMPORAL_AS:
+        return ("m_lin", raw_i * count * _TEMPORAL_AS[unit])
+    if unit == "Y":
+        return ("m_cal", raw_i * count * 12)
+    if unit == "M":
+        return ("m_cal", raw_i * count)
+    return None
+
+
 def _unwrap_scalar(value):
     if isinstance(value, (list, tuple, dict, set)) or getattr(value, "ndim", 0) != 0:
         raise ValueError(f"Expected scalar ID, got {value!r}")
@@ -52,7 +106,7 @@ def _unwrap_scalar(value):
     if "complex" in dtype_name:
         raise ValueError(f"Complex ID is not supported: {value!r}")
     if isinstance(value, np.ndarray) and value.ndim == 0:
-        value = value.item()
+        value = value[()] if value.dtype.kind in ("M", "m") else value.item()
     elif hasattr(value, "item") and dtype_name.startswith("torch."):
         value = value.item()
     if isinstance(value, (complex, np.complexfloating)):
@@ -191,15 +245,25 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                 raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
             if np.isnat(root):
                 raise ValueError(f"Root {root!r} is absent from the taxonomy")
+            root_arr = np.asarray(root)
             try:
-                common_dt = np.result_type(valid_ids.dtype, np.asarray(root).dtype)
-                v_c = valid_ids.astype(common_dt)
-                r_c = np.asarray(root, dtype=common_dt).item()
-            except (TypeError, ValueError, OverflowError) as error:
+                np.result_type(valid_ids.dtype, root_arr.dtype)
+            except (TypeError, ValueError) as error:
                 raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs") from error
-            root_row = int(v_c.searchsorted(r_c))
-            if root_row == len(v_c) or v_c[root_row] != r_c:
-                raise ValueError(f"Root {root!r} is absent from the taxonomy")
+            if root_arr.dtype == valid_ids.dtype:
+                v_i64 = valid_ids.view(np.int64)
+                r_i64 = int(root_arr.view(np.int64))
+                root_row = int(v_i64.searchsorted(r_i64))
+                if root_row == len(v_i64) or int(v_i64[root_row]) != r_i64:
+                    raise ValueError(f"Root {root!r} is absent from the taxonomy")
+            else:
+                r_key = _temporal_exact_key(root)
+                if r_key is None:
+                    raise ValueError(f"Root {root!r} has incompatible type for taxonomy IDs")
+                t_map = {_temporal_exact_key(v): idx for idx, v in enumerate(valid_ids)}
+                root_row = t_map.get(r_key)
+                if root_row is None:
+                    raise ValueError(f"Root {root!r} is absent from the taxonomy")
         else:
             r_dtype = str(getattr(root, "dtype", ""))
             if "bool" in r_dtype:
@@ -224,24 +288,38 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         child_rows = np.empty(len(child_arr), dtype=np.int64)
         eligible_edge = np.zeros(len(parent_arr), dtype=bool)
     elif valid_ids.dtype.kind in ("M", "m"):
-        if parent_arr.dtype.kind != valid_ids.dtype.kind or child_arr.dtype.kind != valid_ids.dtype.kind:
+        exp_cls = np.datetime64 if valid_ids.dtype.kind == "M" else np.timedelta64
+        if parent_arr.dtype == valid_ids.dtype and child_arr.dtype == valid_ids.dtype:
+            v_i64 = valid_ids.view(np.int64)
+            p_i64 = parent_arr.view(np.int64)
+            c_i64 = child_arr.view(np.int64)
+            parent_rows = v_i64.searchsorted(p_i64).clip(max=len(v_i64) - 1)
+            child_rows = v_i64.searchsorted(c_i64).clip(max=len(v_i64) - 1)
+            eligible_edge = (~np.isnat(parent_arr)) & (~np.isnat(child_arr)) & (v_i64[parent_rows] == p_i64) & (v_i64[child_rows] == c_i64)
+        elif parent_arr.dtype.kind in (valid_ids.dtype.kind, "O") and child_arr.dtype.kind in (valid_ids.dtype.kind, "O"):
+            t_map = {_temporal_exact_key(v): idx for idx, v in enumerate(valid_ids)}
             parent_rows = np.empty(len(parent_arr), dtype=np.int64)
             child_rows = np.empty(len(child_arr), dtype=np.int64)
             eligible_edge = np.zeros(len(parent_arr), dtype=bool)
+            for idx_e in range(len(parent_arr)):
+                pv = parent_arr[idx_e]
+                cv = child_arr[idx_e]
+                if not isinstance(pv, exp_cls) or not isinstance(cv, exp_cls):
+                    continue
+                pk = _temporal_exact_key(pv)
+                ck = _temporal_exact_key(cv)
+                if pk is None or ck is None:
+                    continue
+                pr = t_map.get(pk)
+                cr = t_map.get(ck)
+                if pr is not None and cr is not None:
+                    parent_rows[idx_e] = pr
+                    child_rows[idx_e] = cr
+                    eligible_edge[idx_e] = True
         else:
-            try:
-                common_dt = np.result_type(valid_ids.dtype, parent_arr.dtype, child_arr.dtype)
-                v_c = valid_ids.astype(common_dt)
-                p_c = parent_arr.astype(common_dt)
-                c_c = child_arr.astype(common_dt)
-            except (TypeError, ValueError, OverflowError):
-                parent_rows = np.empty(len(parent_arr), dtype=np.int64)
-                child_rows = np.empty(len(child_arr), dtype=np.int64)
-                eligible_edge = np.zeros(len(parent_arr), dtype=bool)
-            else:
-                parent_rows = v_c.searchsorted(p_c).clip(max=len(v_c) - 1)
-                child_rows = v_c.searchsorted(c_c).clip(max=len(v_c) - 1)
-                eligible_edge = (~np.isnat(p_c)) & (~np.isnat(c_c)) & (v_c[parent_rows] == p_c) & (v_c[child_rows] == c_c)
+            parent_rows = np.empty(len(parent_arr), dtype=np.int64)
+            child_rows = np.empty(len(child_arr), dtype=np.int64)
+            eligible_edge = np.zeros(len(parent_arr), dtype=bool)
     elif (
         valid_ids.dtype.kind == "O"
         or parent_arr.dtype.kind == "O"
@@ -436,7 +514,8 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             exp_cls = np.datetime64 if valid_ids.dtype.kind == "M" else np.timedelta64
             seen_t = set()
             matched_rows = set()
-            cast_cache = {}
+            v_i64 = valid_ids.view(np.int64)
+            t_map = None
             for raw_x in concept_ids:
                 x_dtype = str(getattr(raw_x, "dtype", ""))
                 if "bool" in x_dtype or "complex" in x_dtype:
@@ -447,21 +526,24 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                 if np.isnat(x):
                     seen_t.add(("nat",))
                     continue
-                x_arr = np.asarray(x)
-                try:
-                    common_dt = np.result_type(valid_ids.dtype, x_arr.dtype)
-                    x_c = x_arr.astype(common_dt).item()
-                except (TypeError, ValueError, OverflowError):
+                x_key = _temporal_exact_key(x)
+                if x_key is None:
+                    x_arr = np.asarray(x)
                     seen_t.add(("incompat", str(x_arr.dtype), int(x_arr.view(np.int64))))
                     continue
-                seen_t.add(("val", str(common_dt), int(np.asarray(x_c, dtype=common_dt).view(np.int64))))
-                v_c = cast_cache.get(common_dt)
-                if v_c is None:
-                    v_c = valid_ids.astype(common_dt)
-                    cast_cache[common_dt] = v_c
-                row = int(v_c.searchsorted(x_c))
-                if row < len(v_c) and v_c[row] == x_c:
-                    matched_rows.add(row)
+                seen_t.add(x_key)
+                x_arr = np.asarray(x)
+                if x_arr.dtype == valid_ids.dtype:
+                    xi = int(x_arr.view(np.int64))
+                    row = int(v_i64.searchsorted(xi))
+                    if row < len(v_i64) and int(v_i64[row]) == xi:
+                        matched_rows.add(row)
+                else:
+                    if t_map is None:
+                        t_map = {_temporal_exact_key(v): idx for idx, v in enumerate(valid_ids)}
+                    row = t_map.get(x_key)
+                    if row is not None:
+                        matched_rows.add(row)
             requested_count = len(seen_t)
             eligible_rows = np.asarray(sorted(matched_rows), dtype=np.int64)
             eligible_ids = eligible_rows

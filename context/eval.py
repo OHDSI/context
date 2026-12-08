@@ -203,11 +203,22 @@ def collision_rate(embeddings: torch.Tensor, decimals: int = 4) -> float:
     raw = t.double().numpy() if t.is_floating_point() else t.numpy()
     if np.issubdtype(raw.dtype, np.floating):
         if decimals > 0:
-            safe_max = min(2.0 ** 52, 10.0 ** (305 - decimals)) if decimals <= 300 else 0.0
-            need_round = np.isfinite(raw) & (np.abs(raw) < safe_max)
-            arr = raw.copy()
-            if need_round.any():
-                arr[need_round] = np.round(raw[need_round], decimals=decimals)
+            if decimals <= 300:
+                safe_max = min(2.0 ** 52, 10.0 ** (305 - decimals))
+                need_round = np.isfinite(raw) & (np.abs(raw) < safe_max)
+                arr = raw.copy()
+                if need_round.any():
+                    arr[need_round] = np.round(raw[need_round], decimals=decimals)
+            elif decimals <= 324:
+                arr = raw.copy()
+                limit = 10.0 ** (15 - decimals)
+                need_round = np.isfinite(raw) & (np.abs(raw) < limit)
+                if need_round.any():
+                    s1 = 10.0 ** 150
+                    s2 = 10.0 ** (decimals - 150)
+                    arr[need_round] = (np.round((raw[need_round] * s1) * s2) / s2) / s1
+            else:
+                arr = raw.copy()
         elif decimals < 0:
             neg_d = -decimals
             if neg_d > 308:

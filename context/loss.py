@@ -140,7 +140,7 @@ def safe_infonce_loss(
     is_pos_inf = comp_d == torch.inf
     has_nan = torch.isnan(comp_d).any(dim=-1)
     pos_pinf = is_pos_inf[:, 0]
-    any_neg_pinf = is_pos_inf[:, 1:].any(dim=-1)
+    any_neg_pinf = is_pos_inf[:, 1:].any(dim=-1) if comp_d.shape[1] > 1 else torch.zeros_like(pos_pinf)
     all_neg_inf = is_neg_inf.all(dim=-1) & (~has_nan)
     pos_ninf_only = is_neg_inf[:, 0] & (~all_neg_inf) & (~any_neg_pinf) & (~has_nan)
     only_pos_pinf = pos_pinf & (~any_neg_pinf) & (~has_nan)

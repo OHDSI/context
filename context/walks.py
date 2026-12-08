@@ -1,5 +1,8 @@
 from dataclasses import asdict
 import math
+import os
+from pathlib import Path
+import tempfile
 
 import numpy as np
 from scipy import sparse
@@ -191,6 +194,10 @@ def walk_coordinates(dataset, args, stage):
         and not lex_bundle
     )
     neg_k = 0 if hs else max(1, cfg.negatives)
+    if not (0 <= neg_k <= 10000):
+        raise ValueError(f"walk negatives must lie in [0, 10000], got {neg_k!r}")
+    if not (1 <= int(args.embedding_dim) < (1 << 31)):
+        raise ValueError(f"embedding_dim must be a positive 32-bit integer, got {args.embedding_dim!r}")
     result = np.zeros((dataset.num_nodes, args.embedding_dim), dtype=np.float32)
     algo_name = (
         "OWL2Vec* heterogeneous walks"
@@ -220,7 +227,7 @@ def walk_coordinates(dataset, args, stage):
     if not len(corpus.active) and not lex_sentences:
         return result, settings
     checkpoint = stage / "walk.model"
-    if checkpoint.exists() and not checkpoint.is_file():
+    if checkpoint.is_symlink() or (checkpoint.exists() and not checkpoint.is_file()):
         raise ValueError(f"Walk recovery checkpoint is not a regular file: {checkpoint}")
     if checkpoint.is_file():
         try:
@@ -393,11 +400,18 @@ def walk_coordinates(dataset, args, stage):
             raise ValueError("Non-finite walk embeddings produced during training")
         model.context_walk_epoch = epoch
         if epoch == 1 or epoch == cfg.epochs or epoch % args.checkpoint_interval == 0:
-            temporary = checkpoint.with_suffix(".pending")
+            if checkpoint.is_symlink() or checkpoint.is_dir():
+                raise ValueError(f"Walk recovery checkpoint target is not a regular file: {checkpoint}")
+            fd, tmp_name = tempfile.mkstemp(prefix=".walk.model.", suffix=".tmp", dir=stage)
+            temporary = Path(tmp_name)
             try:
+                os.close(fd)
+                fd = -1
                 model.save(str(temporary), separately=[])
                 temporary.replace(checkpoint)
             except BaseException:
+                if fd >= 0:
+                    os.close(fd)
                 temporary.unlink(missing_ok=True)
                 raise
     for i in range(dataset.num_nodes):

@@ -49,8 +49,12 @@ def _integer_id(value, field):
     if isinstance(value, Decimal):
         if not value.is_finite() or value < 0 or value > Decimal((1 << 63) - 1):
             raise ValueError(f"Expected a nonnegative integer for {field}")
-    elif not math.isfinite(value):
-        raise ValueError(f"Expected a nonnegative integer for {field}")
+    elif not isinstance(value, (int, np.integer)):
+        try:
+            if not math.isfinite(value):
+                raise ValueError(f"Expected a nonnegative integer for {field}")
+        except OverflowError:
+            raise ValueError(f"Expected a nonnegative integer for {field}") from None
     try:
         number = int(value)
     except (TypeError, ValueError, OverflowError):
@@ -204,21 +208,47 @@ def _table_concepts(table, analysis_ids):
             else:
                 table = cov_data["covariateRef"]
     if not isinstance(table, pl.LazyFrame):
-        if isinstance(table, Mapping):
-            for col_vals in table.values():
-                if isinstance(col_vals, (list, tuple, np.ndarray)):
-                    for item in col_vals:
-                        if isinstance(item, Decimal) and (item.is_nan() or item.is_infinite() or abs(item) >= Decimal("1e38")):
-                            raise ValueError(f"Non-finite or out-of-range Decimal value in PLP table: {item!r}")
-        elif isinstance(table, (list, tuple)):
-            for row in table:
-                if isinstance(row, Mapping):
-                    for item in row.values():
-                        if isinstance(item, Decimal) and (item.is_nan() or item.is_infinite() or abs(item) >= Decimal("1e38")):
-                            raise ValueError(f"Non-finite or out-of-range Decimal value in PLP table: {item!r}")
+        def _sanitize_plp_val(val, depth: int = 0):
+            if depth > 32:
+                return val
+            if isinstance(val, Decimal):
+                if val.is_nan() or val.is_infinite() or abs(val) >= Decimal("1e38"):
+                    raise ValueError(f"Non-finite or out-of-range Decimal value in PLP table: {val!r}")
+                return val
+            if isinstance(val, (str, bytes, bytearray, int, float, bool, np.generic)) or val is None:
+                return val
+            if isinstance(val, (pl.DataFrame, pl.Series, pl.LazyFrame)):
+                return val
+            if isinstance(val, np.ndarray):
+                if val.dtype == object:
+                    if val.ndim > 1:
+                        raise ValueError("Multi-dimensional object arrays are not supported in PLP tables")
+                    for item in val.flat:
+                        _sanitize_plp_val(item, depth + 1)
+                return val
+            if isinstance(val, Mapping):
+                out_m = {}
+                changed = False
+                for k, v in val.items():
+                    nv = _sanitize_plp_val(v, depth + 1)
+                    if nv is not v:
+                        changed = True
+                    out_m[k] = nv
+                return out_m if changed else val
+            if isinstance(val, (list, tuple)):
+                out_l = [_sanitize_plp_val(item, depth + 1) for item in val]
+                if any(a is not b for a, b in zip(out_l, val)):
+                    return type(val)(out_l)
+                return val
+            if hasattr(val, "__iter__") and not type(val).__module__.startswith(("pyarrow", "pandas")):
+                return [_sanitize_plp_val(item, depth + 1) for item in val]
+            return val
+
+        if isinstance(table, (Mapping, list, tuple)):
+            table = _sanitize_plp_val(table)
         try:
             table = pl.DataFrame(table).lazy()
-        except (RuntimeError, OverflowError) as error:
+        except (RuntimeError, OverflowError, TypeError) as error:
             raise ValueError(f"Could not convert PLP table to DataFrame: {error}") from error
     schema = table.collect_schema()
     col_map = {name.casefold(): name for name in schema}
