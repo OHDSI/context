@@ -87,6 +87,7 @@ def _query_concepts(connection, analysis_ids):
     with _cursor(connection) as cursor:
         is_sqlite = isinstance(connection, sqlite3.Connection)
         duck_float_filter = False
+        duck_decimal_filter = False
         duck_try_cast_bigint = False
         if analysis_ids is not None and isinstance(connection, duckdb.DuckDBPyConnection):
             analysis_type = cursor.execute("SELECT analysisId FROM covariateRef LIMIT 0").description[0][1]
@@ -104,6 +105,11 @@ def _query_concepts(connection, analysis_ids):
                 if not analysis_ids:
                     return set()
                 duck_float_filter = True
+            elif analysis_type.id == "decimal":
+                analysis_ids = tuple(i for i in analysis_ids if abs(i) <= (1 << 63) - 1)
+                if not analysis_ids:
+                    return set()
+                duck_decimal_filter = True
             elif analysis_type.id == "uhugeint":
                 analysis_ids = tuple(i for i in analysis_ids if 0 <= i <= (1 << 63) - 1)
                 if not analysis_ids:
@@ -122,6 +128,8 @@ def _query_concepts(connection, analysis_ids):
                 placeholders = ",".join("?" for _ in params) or "NULL"
                 if duck_float_filter:
                     sql += f" AND isfinite(analysisId) AND analysisId = floor(analysisId) AND TRY_CAST(analysisId AS BIGINT) IN ({placeholders})"
+                elif duck_decimal_filter:
+                    sql += f" AND analysisId = floor(analysisId) AND TRY_CAST(analysisId AS BIGINT) IN ({placeholders})"
                 elif duck_try_cast_bigint:
                     sql += f" AND TRY_CAST(analysisId AS BIGINT) IN ({placeholders})"
                 else:
@@ -133,6 +141,8 @@ def _query_concepts(connection, analysis_ids):
 
 
 def _engine(path):
+    if not path.is_file():
+        raise ValueError(f"Expected a regular file for PLP source, got {path}")
     with path.open("rb") as source:
         signature = source.read(16)
     if signature.startswith(b"SQLite format 3\0"):

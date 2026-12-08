@@ -52,20 +52,30 @@ def save_checkpoint(path, model, args, epoch, losses):
 
 
 def load_model(path, device="cpu"):
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    weight = checkpoint["state_dict"]["weight"]
-    with torch.random.fork_rng(devices=[]):
-        model = create_embedding(
-            len(weight), checkpoint["embedding_dim"], checkpoint["geometry"],
-            checkpoint["curvature"], checkpoint["root_index"], checkpoint.get("distance_scale", 1.0),
-            block_slices=[tuple(s) for s in checkpoint["block_slices"]] if "block_slices" in checkpoint else None,
-            block_geoms=checkpoint.get("block_geoms"),
-            block_curvatures=checkpoint.get("block_curvatures"),
-            block_weights=checkpoint.get("block_weights"),
-            has_radius_column=bool(checkpoint.get("has_radius_column", False)),
-            dtype=weight.dtype,
-        )
-    model.load_state_dict(checkpoint["state_dict"])
+    path = Path(path)
+    if not path.is_file():
+        raise ValueError(f"Model checkpoint is not a regular file: {path}")
+    try:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("state_dict"), dict) or "weight" not in checkpoint["state_dict"]:
+            raise ValueError(f"Malformed model checkpoint {path}")
+        weight = checkpoint["state_dict"]["weight"]
+        with torch.random.fork_rng(devices=[]):
+            model = create_embedding(
+                len(weight), checkpoint["embedding_dim"], checkpoint["geometry"],
+                checkpoint["curvature"], checkpoint["root_index"], checkpoint.get("distance_scale", 1.0),
+                block_slices=[tuple(s) for s in checkpoint["block_slices"]] if "block_slices" in checkpoint else None,
+                block_geoms=checkpoint.get("block_geoms"),
+                block_curvatures=checkpoint.get("block_curvatures"),
+                block_weights=checkpoint.get("block_weights"),
+                has_radius_column=bool(checkpoint.get("has_radius_column", False)),
+                dtype=weight.dtype,
+            )
+        model.load_state_dict(checkpoint["state_dict"])
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError(f"Corrupt or invalid model checkpoint {path}: {error}") from error
     return model.to(device=device).eval()
 
 
@@ -107,6 +117,9 @@ def concept_labels(concept_ids, concept_map):
     ids_list = _unwrap_1d_concept_ids(concept_ids)
     if concept_map is None:
         return list(ids_list)
+    map_path = Path(concept_map)
+    if not map_path.is_file():
+        raise ValueError(f"concept_map is not a regular file: {concept_map}")
     wanted = [str(i) for i in ids_list]
     try:
         table = pl.scan_csv(concept_map, separator="\t", quote_char=None, infer_schema_length=0)
@@ -129,7 +142,10 @@ def concept_labels(concept_ids, concept_map):
 
 
 def file_sha(path):
-    with Path(path).open("rb") as stream:
+    p = Path(path)
+    if p.exists() and not p.is_file():
+        raise ValueError(f"Expected a regular file for checksum, got {path}")
+    with p.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
@@ -223,6 +239,8 @@ def _validate_export(ids, values, info):
 
 def load_embedding(path, *, geometry=None, curvature=None):
     path = Path(path)
+    if not path.is_file():
+        raise ValueError(f"Embedding payload is not a regular file: {path}")
     sidecar = path.with_suffix(".json")
     expected = None
     if sidecar.exists() or sidecar.is_symlink():

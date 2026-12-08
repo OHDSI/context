@@ -47,8 +47,8 @@ def refit(args, learning_rates, selection_identity):
         if rates:
             raise ValueError(f"{settings.training_method} refits require an empty sampled learning-rate trace")
     else:
-        if not rates or not all(math.isfinite(rate) and rate > 0 for rate in rates):
-            raise ValueError("Refit requires a fixed positive learning-rate trace")
+        if not rates or not all(math.isfinite(rate) and 0.0 < rate <= 1e35 for rate in rates):
+            raise ValueError("Refit requires a fixed positive learning-rate trace with rates <= 1e35")
         settings = replace(settings, epochs=len(rates))
     _train(settings, rates or None, selection_identity)
     return json.loads((output_folder(settings, settings.geometry) / "training.json").read_text())
@@ -59,7 +59,7 @@ def refit_selected(selection_folder, args):
 
     if normalize_geometry(getattr(args, "geometry", "hyperbolic")) == "both":
         raise ValueError("Choose the selected geometry for the full-graph refit")
-    if not isinstance(getattr(args, "output_directory", None), (str, Path)) or not str(args.output_directory):
+    if not isinstance(getattr(args, "output_directory", None), (str, Path)) or not str(args.output_directory).strip():
         raise ValueError("output_directory must be a non-empty path")
     if not isinstance(getattr(args, "experiment_id", None), str) or not args.experiment_id:
         raise ValueError("experiment_id must be a non-empty string")

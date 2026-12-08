@@ -90,7 +90,7 @@ def _validate(args):
     geom = normalize_geometry(args.geometry)
     if args.euclidean_root not in ("fixed", "trainable"):
         raise ValueError("euclidean_root must be fixed or trainable")
-    if not isinstance(args.output_directory, (str, Path)) or not str(args.output_directory) or "\x00" in str(args.output_directory):
+    if not isinstance(args.output_directory, (str, Path)) or not str(args.output_directory).strip() or "\x00" in str(args.output_directory):
         raise ValueError("output_directory must be a non-empty path string")
     if (
         not isinstance(args.experiment_id, str) or not args.experiment_id
@@ -327,14 +327,19 @@ def _validate_sampled(args):
         or not math.isfinite(args.learning_rate) or not (0.0 < float(args.learning_rate) <= 1e35)
     ):
         raise ValueError("learning_rate must be finite, positive, and <= 1e35")
-    if args.burn_in and (
-        args.burn_in_epochs < 0
-        or not isinstance(args.burn_in_lr_divisor, (int, float, np.integer, np.floating))
-        or isinstance(args.burn_in_lr_divisor, (bool, np.bool_))
-        or not math.isfinite(args.burn_in_lr_divisor)
-        or args.burn_in_lr_divisor <= 0
-    ):
-        raise ValueError("Invalid burn-in schedule")
+    if args.burn_in:
+        if (
+            args.burn_in_epochs < 0
+            or not isinstance(args.burn_in_lr_divisor, (int, float, np.integer, np.floating))
+            or isinstance(args.burn_in_lr_divisor, (bool, np.bool_))
+            or not math.isfinite(args.burn_in_lr_divisor)
+            or args.burn_in_lr_divisor <= 0
+        ):
+            raise ValueError("Invalid burn-in schedule")
+        if args.burn_in_epochs > 0:
+            burn_lr = float(args.learning_rate) / float(args.burn_in_lr_divisor)
+            if not math.isfinite(burn_lr) or not (0.0 < burn_lr <= 1e35):
+                raise ValueError("Effective burn-in learning rate (learning_rate / burn_in_lr_divisor) must be finite, positive, and <= 1e35")
     if args.lr_reduce_patience < 0 or args.early_stop_patience < 1:
         raise ValueError("Invalid evaluation interval or patience")
     if (
@@ -634,11 +639,13 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 direct_edge_len = 6.0 / (max(1.0, math.sqrt(float(args.curvature))) * max_hops_init)
             elif geom == "product" and prod_spec is not None:
                 curved_cs = [float(bc) for bg, bc in zip(prod_spec[1], prod_spec[2]) if bg != "euclidean"]
-                max_sqrt_c = max((math.sqrt(bc) for bc in curved_cs), default=1.0)
-                direct_edge_len = 6.0 / (max(1.0, max_sqrt_c) * max_hops_init)
+                if curved_cs:
+                    max_sqrt_c = max(math.sqrt(bc) for bc in curved_cs)
+                    direct_edge_len = 6.0 / (max(1.0, max_sqrt_c) * max_hops_init)
             init_pts = _lhydra_init_coords(dataset, basis_init, args.embedding_dim, geom,
                                            float(args.curvature) if geom in ("hyperbolic", "lorentz") else 0.05,
-                                           anchor, args.seed, prod_spec=prod_spec, edge_length=direct_edge_len)
+                                           anchor, args.seed, prod_spec=prod_spec, edge_length=direct_edge_len,
+                                           distance_scale=float(args.euclidean_distance_scale))
             with torch.no_grad():
                 model.coordinates().copy_(init_pts)
                 if anchor is not None:
@@ -681,8 +688,39 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
             loss = candidate_loss(forward(sources.to(args.device), targets.to(args.device)), temperature=cfg.temperature)
             loss.backward()
             w_prev = None
-            if args.optimizer == "adam" and model.geometry in ("lorentz", "product"):
+            euc_adam_scale = None
+            prod_euc_adam_scales = []
+            if args.optimizer == "adam" and model.geometry == "euclidean":
+                ds_m = float(getattr(model, "distance_scale", 1.0))
+                if ds_m != 1.0 and model.coordinates().grad is not None:
+                    with torch.no_grad():
+                        w = model.coordinates()
+                        w.mul_(ds_m)
+                        w.grad.div_(ds_m)
+                    euc_adam_scale = ds_m
+            elif args.optimizer == "sgd" and model.geometry == "euclidean" and model.coordinates().grad is not None:
+                ds_m = float(getattr(model, "distance_scale", 1.0))
+                if ds_m != 1.0:
+                    with torch.no_grad():
+                        g = model.coordinates().grad
+                        if g.is_sparse:
+                            g_c = g.coalesce()
+                            g_c.values().div_(ds_m).div_(ds_m)
+                            model.coordinates().grad = g_c
+                        else:
+                            g.div_(ds_m).div_(ds_m)
+            elif args.optimizer == "adam" and model.geometry in ("lorentz", "product"):
                 w_prev = model.coordinates().detach().clone()
+                if model.geometry == "product" and model.coordinates().grad is not None:
+                    with torch.no_grad():
+                        w = model.coordinates()
+                        for (s, e), bg, bw in zip(model.block_slices, model.block_geoms, model.block_weights):
+                            if bg == "euclidean":
+                                sw = math.sqrt(float(bw))
+                                if sw != 1.0:
+                                    w[:, s:e].mul_(sw)
+                                    w.grad[:, s:e].div_(sw)
+                                    prod_euc_adam_scales.append((s, e, sw))
             elif args.optimizer == "sgd" and model.geometry == "lorentz" and model.coordinates().grad is not None:
                 with torch.no_grad():
                     c_l = float(model.curvature.item())
@@ -692,7 +730,7 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                 with torch.no_grad():
                     w = model.coordinates()
                     g = w.grad
-                    for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                    for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
                         if bg == "hyperbolic":
                             if cfg.riemannian_grad:
                                 blk = w.data[:, s:e]
@@ -704,7 +742,17 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
                                 g[:, s:e].div_(4.0 * float(bc))
                         elif bg == "lorentz" and bc > 1.0:
                             g[:, s:e].div_(float(bc))
+                        elif bg == "euclidean":
+                            sw = math.sqrt(float(bw))
+                            if sw != 1.0:
+                                g[:, s:e].div_(sw).div_(sw)
             optimizer.step()
+            if euc_adam_scale is not None:
+                with torch.no_grad():
+                    w = model.coordinates()
+                    w.div_(euc_adam_scale)
+                    if model.root_concept_index is not None:
+                        w[model.root_concept_index].zero_()
             if model.geometry == "lorentz":
                 with torch.no_grad():
                     w = model.coordinates()
@@ -718,6 +766,8 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
             elif model.geometry == "product":
                 with torch.no_grad():
                     w = model.coordinates()
+                    for s, e, sw in prod_euc_adam_scales:
+                        w[:, s:e].div_(sw)
                     for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
                         blk = w[:, s:e]
                         if bg == "hyperbolic":
@@ -746,6 +796,13 @@ def _fit(args, dataset, root, labels, stage, graph_digest, partition=None, fixed
              "best_validation": -1.0, "best_epoch": None, "done": False}
     if (stage / "progress.pt").exists():
         state = recover(stage, model, optimizer, order, negatives, scheduler, stopper)
+        if len(state["losses"]) > args.epochs:
+            raise ValueError(f"Corrupt recovery checkpoint: {len(state['losses'])} recorded losses exceed args.epochs={args.epochs}")
+        if state["burn_completed"] > burn_epochs:
+            raise ValueError(f"Corrupt recovery checkpoint: burn_completed={state['burn_completed']} exceeds burn_epochs={burn_epochs}")
+        for _, _, kept_name in state["kept"]:
+            if not kept_name.endswith("-" + args.model_file):
+                raise ValueError(f"Corrupt recovery checkpoint: kept entry {kept_name!r} does not match model_file {args.model_file!r}")
         recorded = {record["epoch"]: record["loss"] for record in state["records"]}
         for path in _checkpoints(stage / "eval_models", args.model_file):
             epoch = int(path.name.split("-")[0].removeprefix("epoch_"))
@@ -879,11 +936,27 @@ def _checkpoints(folder, filename):
 
 def _checkpoint_path(folder, args, epoch, loss):
     folder.mkdir(parents=True, exist_ok=True)
-    return folder / f"epoch_{epoch}-loss_{loss:.6f}-{args.model_file}"
+    loss_str = f"{loss:.6e}" if abs(float(loss)) >= 1e15 else f"{loss:.6f}"
+    return folder / f"epoch_{epoch}-loss_{loss_str}-{args.model_file}"
 
 
 def save_model(model, args, experiment_folder, epoch, average_loss, loss_per_epoch, *, kept=None, prune=True):
     folder = Path(experiment_folder) / "models"
+    if (
+        not isinstance(args.model_file, str) or not args.model_file
+        or args.model_file in (".", "..")
+        or "/" in args.model_file or "\\" in args.model_file or "\x00" in args.model_file
+        or Path(args.model_file).name != args.model_file
+    ):
+        raise ValueError("model_file must be a safe filename")
+    if (
+        isinstance(epoch, (bool, np.bool_))
+        or str(getattr(epoch, "dtype", "")) in ("bool", "torch.bool")
+        or not isinstance(epoch, (int, np.integer))
+        or int(epoch) < 1
+    ):
+        raise ValueError(f"epoch must be a positive integer, got {epoch!r}")
+    epoch = int(epoch)
     if (
         isinstance(args.save_top, (bool, np.bool_))
         or str(getattr(args.save_top, "dtype", "")) in ("bool", "torch.bool")

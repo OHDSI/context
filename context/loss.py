@@ -3,7 +3,7 @@ import math
 import torch
 from torch.nn import functional as F
 
-from context.model import _cast_back_lowp, _is_bool, _is_complex, _safe_upcast_lowp, safe_clamp
+from context.model import _IsolateBadRows, _cast_back_lowp, _is_bool, _is_complex, _safe_upcast_lowp, safe_clamp
 
 
 def _check_temperature(temperature) -> float:
@@ -96,9 +96,11 @@ def safe_infonce_loss(
     bad_neg: torch.Tensor | None = None,
     reduction: str = "mean",
 ) -> torch.Tensor:
-    """Overflow-safe InfoNCE cross-entropy (positive at column 0) with exact -inf/+inf semantics."""
+    """Overflow-safe InfoNCE cross-entropy (positive at column 0) with exact -inf/+inf semantics and bad-row isolation."""
     if reduction not in ("mean", "sum", "none"):
         raise ValueError(f"Unsupported reduction {reduction!r}")
+    if scores.ndim != 2 or scores.shape[1] < 1:
+        raise ValueError("Expected 2-D [batch, 1 + negatives] scores")
     t = _check_temperature(temperature)
     comp = _safe_upcast_lowp(scores)
     half_cap = 1e299 if comp.dtype == torch.float64 else 1e29
@@ -106,25 +108,39 @@ def safe_infonce_loss(
     if bad_neg is not None:
         neg_scores = comp[:, 1:].masked_fill(bad_neg, -torch.inf)
         comp = torch.cat([comp[:, :1], neg_scores], dim=1)
-    is_neg_inf = comp == -torch.inf
-    is_pos_inf = comp == torch.inf
-    has_nan = torch.isnan(comp).any(dim=-1)
+    comp_d = comp.detach()
+    is_neg_inf = comp_d == -torch.inf
+    is_pos_inf = comp_d == torch.inf
+    has_nan = torch.isnan(comp_d).any(dim=-1)
     pos_pinf = is_pos_inf[:, 0]
     any_neg_pinf = is_pos_inf[:, 1:].any(dim=-1)
-    is_inf = is_neg_inf | is_pos_inf
-    has_finite = (~(is_inf | torch.isnan(comp))).any(dim=-1, keepdim=True)
-    finite_max = torch.where(is_inf, torch.full_like(comp, -half_cap), comp).max(dim=-1, keepdim=True).values.detach()
-    shift_ref = torch.where(has_finite, finite_max, torch.zeros_like(finite_max))
-    shifted = comp - shift_ref
-    scaled = _scale_shifted(torch.where(is_inf, torch.zeros_like(shifted), shifted), t)
-    scaled = scaled.masked_fill(is_neg_inf, -torch.inf)
-    per_row = F.cross_entropy(scaled, torch.zeros(len(comp), dtype=torch.long, device=comp.device), reduction="none")
+    all_neg_inf = is_neg_inf.all(dim=-1) & (~has_nan)
+    pos_ninf_only = is_neg_inf[:, 0] & (~all_neg_inf) & (~any_neg_pinf) & (~has_nan)
     only_pos_pinf = pos_pinf & (~any_neg_pinf) & (~has_nan)
     only_neg_pinf = (~pos_pinf) & any_neg_pinf & (~has_nan)
     both_pinf = pos_pinf & any_neg_pinf & (~has_nan)
-    per_row = torch.where(only_pos_pinf, torch.zeros_like(per_row), per_row)
-    per_row = torch.where(only_neg_pinf, torch.full_like(per_row, torch.inf), per_row)
-    per_row = torch.where(both_pinf, torch.full_like(per_row, torch.nan), per_row)
+    bad_row = has_nan | only_pos_pinf | only_neg_pinf | both_pinf | all_neg_inf | pos_ninf_only
+    comp_safe = torch.where(bad_row.unsqueeze(-1), torch.zeros_like(comp), comp)
+    is_neg_inf_safe = is_neg_inf & (~bad_row.unsqueeze(-1))
+    is_inf_safe = (is_neg_inf | is_pos_inf) & (~bad_row.unsqueeze(-1))
+    has_finite = (~is_inf_safe).any(dim=-1, keepdim=True)
+    finite_max = torch.where(is_inf_safe, torch.full_like(comp_safe, -half_cap), comp_safe).max(dim=-1, keepdim=True).values.detach()
+    shift_ref = torch.where(has_finite, finite_max, torch.zeros_like(finite_max))
+    shifted = comp_safe - shift_ref
+    scaled = _scale_shifted(torch.where(is_inf_safe, torch.zeros_like(shifted), shifted), t)
+    scaled = scaled.masked_fill(is_neg_inf_safe, -torch.inf)
+    per_row_clean = F.cross_entropy(scaled, torch.zeros(len(comp_safe), dtype=torch.long, device=comp_safe.device), reduction="none")
+    bad_val = torch.where(
+        only_pos_pinf,
+        torch.zeros_like(per_row_clean),
+        torch.where(
+            only_neg_pinf | pos_ninf_only,
+            torch.full_like(per_row_clean, torch.inf),
+            torch.full_like(per_row_clean, torch.nan),
+        ),
+    )
+    nan_grad = has_nan | both_pinf | all_neg_inf
+    per_row = _IsolateBadRows.apply(per_row_clean, bad_val, bad_row, nan_grad, comp)
     if reduction == "none":
         return per_row
     if reduction == "sum":

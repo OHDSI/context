@@ -5,7 +5,11 @@ from hypll.optim import RiemannianAdam, RiemannianSGD
 
 from context.methods import normalize_geometry
 from context.model import (
+    _cast_back_lowp,
+    _check_curvature,
     _clamp_lowp_open_ball,
+    _is_bool,
+    _is_complex,
     poincare_euc_to_tangent,
     poincare_expmap,
     poincare_project,
@@ -104,7 +108,7 @@ def poincare_adam_post_step_(
         x_new = u_new / sqrt_c
     if root_idx is not None:
         x_new[root_idx].zero_()
-    res = x_new.to(orig_dtype)
+    res = _cast_back_lowp(x_new, orig_dtype)
     if orig_dtype in (torch.float16, torch.bfloat16) and float(max_scaled) < 1.0:
         res = _clamp_lowp_open_ball(res, c)
     x_cur.copy_(res)
@@ -139,7 +143,7 @@ def lorentz_adam_post_step_(
         z_new = zp + _cap_row_grad(delta_e, 1.0 / scale_div, max_step)
     if root_idx is not None:
         z_new[root_idx].zero_()
-    z_cur.copy_(z_new.to(orig_dtype))
+    z_cur.copy_(_cast_back_lowp(z_new, orig_dtype))
 
 
 def _ensure_state_tensor(state: dict, key: str, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -157,7 +161,8 @@ def _ensure_state_tensor(state: dict, key: str, shape: tuple[int, ...], dtype: t
 
 
 def _restore_lowp_state_dict(opt: torch.optim.Optimizer, state_dict: dict) -> None:
-    """Load optimizer state_dict while preserving float32 moment precision for float16/bfloat16 parameters."""
+    """Load optimizer state_dict while preserving float32 moment precision for float16/bfloat16 parameters
+    and safely moving MPS state tensors to CPU before CPU float64 casting."""
     raw_state = state_dict.get("state", {})
     raw_entries = [
         (pid, {k: v for k, v in s.items()})
@@ -165,7 +170,29 @@ def _restore_lowp_state_dict(opt: torch.optim.Optimizer, state_dict: dict) -> No
         if isinstance(s, dict)
     ] if isinstance(raw_state, dict) else []
     saved_groups = list(state_dict.get("param_groups", ())) if isinstance(state_dict.get("param_groups"), list) else []
-    torch.optim.Optimizer.load_state_dict(opt, state_dict)
+    needs_cpu_staging = any(
+        p.device.type != "mps" for g in opt.param_groups for p in g["params"]
+    )
+    load_sd = state_dict
+    if needs_cpu_staging and isinstance(raw_state, dict):
+        staged_state = {}
+        any_mps = False
+        for pid, s in raw_state.items():
+            if isinstance(s, dict):
+                new_s = {}
+                for k, v in s.items():
+                    if isinstance(v, torch.Tensor) and v.device.type == "mps":
+                        new_s[k] = v.detach().to(device="cpu")
+                        any_mps = True
+                    else:
+                        new_s[k] = v
+                staged_state[pid] = new_s
+            else:
+                staged_state[pid] = s
+        if any_mps:
+            load_sd = dict(state_dict)
+            load_sd["state"] = staged_state
+    torch.optim.Optimizer.load_state_dict(opt, load_sd)
     id_to_param = {}
     for sg, cg in zip(saved_groups, opt.param_groups):
         if isinstance(sg, dict):
@@ -184,6 +211,31 @@ def _restore_lowp_state_dict(opt: torch.optim.Optimizer, state_dict: dict) -> No
                     cur_state[k] = v.detach().clone().to(device=p.device).to(dtype=torch.float32)
                 else:
                     cur_state[k] = v.detach().clone().to(dtype=torch.float32).to(device=p.device)
+
+
+def _div_row_safe(x: torch.Tensor, divisor: float, max_out: float) -> torch.Tensor:
+    """Compute x / divisor without float32/MPS overflow or Metal FTZ (handles divisors in [1e-300, 1e300])."""
+    if divisor == 1.0 or x.numel() == 0:
+        return _cap_row_grad(x, 1.0, max_out)
+    fmax = float(torch.finfo(x.dtype).max)
+    if divisor >= 1.0:
+        if divisor <= fmax:
+            if divisor <= fmax / max(1.0, max_out):
+                x = _cap_row_grad(x, 1.0, max_out * divisor)
+            return torch.where(torch.isfinite(x), x / divisor, x)
+        s1 = math.sqrt(divisor)
+        if s1 <= fmax:
+            return _div_row_safe(_div_row_safe(x, s1, max_out), s1, max_out)
+        # Beyond float32^2 (~1e76): any finite x / divisor underflows to 0 cleanly
+        return torch.where(torch.isfinite(x), torch.zeros_like(x), x)
+    # divisor < 1.0 => multiply by inv_d = 1 / divisor > 1.0
+    inv_d = 1.0 / divisor
+    if inv_d <= fmax:
+        return _cap_row_grad(x, inv_d, max_out)
+    s1 = math.sqrt(inv_d)
+    if s1 <= fmax:
+        return _cap_row_grad(_cap_row_grad(x, s1, max_out), s1, max_out)
+    return _cap_row_grad(x, fmax * 0.25, max_out)
 
 
 def _cap_row_grad(g: torch.Tensor, inv_scale: float, max_g: float) -> torch.Tensor:
@@ -316,7 +368,7 @@ class _PoincareProjectedAdam(torch.optim.Optimizer):
                 if self._root_idx is not None:
                     x_new[self._root_idx].zero_()
                     exp_avg[self._root_idx].zero_()
-                x_res = x_new.to(p.dtype)
+                x_res = _cast_back_lowp(x_new, p.dtype)
                 if p.dtype in (torch.float16, torch.bfloat16):
                     x_res = _clamp_lowp_open_ball(x_res, c)
                 x.copy_(x_res)
@@ -328,7 +380,7 @@ class _PoincareProjectedAdam(torch.optim.Optimizer):
                     r_delta = (r_m / bc1) / ((r_v / bc2).sqrt().add_(eps))
                     r_step = _cap_row_grad(r_delta, min(abs(lr), step_cap), step_cap) * (1.0 if lr >= 0.0 else -1.0)
                     r_new = r_c - r_step
-                    p.data[:, -1:].copy_(r_new.to(p.dtype))
+                    p.data[:, -1:].copy_(_cast_back_lowp(r_new, p.dtype))
         return loss
 
 
@@ -361,25 +413,50 @@ class ManifoldAdam(torch.optim.Optimizer):
         geom_n = normalize_geometry(geometry)
         if geom_n not in ("euclidean", "hyperbolic", "lorentz", "product"):
             raise ValueError(f"Unsupported ManifoldAdam geometry {geometry!r}")
+        if geom_n in ("hyperbolic", "lorentz"):
+            curv_val = 1.0 if curvature is None else _check_curvature(curvature)
+        else:
+            curv_val = None
+        if geom_n == "product" and prod_spec is None:
+            raise ValueError("ManifoldAdam with geometry='product' requires prod_spec")
         if prod_spec is not None:
             slices, bgeoms, bcurvs, bweights = prod_spec
             norm_bgeoms = tuple(normalize_geometry(bg) for bg in bgeoms)
-            for bg in norm_bgeoms:
+            norm_bcurvs = []
+            norm_bweights = []
+            for bg, bc, bw in zip(norm_bgeoms, bcurvs, bweights):
                 if bg not in ("euclidean", "hyperbolic", "lorentz"):
                     raise ValueError(f"Unsupported ManifoldAdam product block geometry {bg!r}")
-            prod_spec = (tuple(slices), norm_bgeoms, tuple(bcurvs), tuple(bweights))
+                norm_bcurvs.append(_check_curvature(bc) if bg in ("hyperbolic", "lorentz") else 0.0)
+                if _is_bool(bw) or _is_complex(bw) or getattr(bw, "ndim", 0) != 0:
+                    raise ValueError(f"ManifoldAdam block weight must be finite and positive, got {bw!r}")
+                bw_f = float(bw)
+                if not math.isfinite(bw_f) or bw_f <= 0.0:
+                    raise ValueError(f"ManifoldAdam block weight must be finite and positive, got {bw!r}")
+                norm_bweights.append(bw_f)
+            prod_spec = (tuple(slices), norm_bgeoms, tuple(norm_bcurvs), tuple(norm_bweights))
+        if _is_bool(euc_block_scale) or _is_complex(euc_block_scale) or getattr(euc_block_scale, "ndim", 0) != 0:
+            raise ValueError(f"euc_block_scale must be finite and positive, got {euc_block_scale!r}")
         euc_s = float(euc_block_scale)
         if not math.isfinite(euc_s) or euc_s <= 0.0:
             raise ValueError(f"euc_block_scale must be finite and positive, got {euc_block_scale!r}")
+        if clip_grad_norm is not None:
+            if _is_bool(clip_grad_norm) or _is_complex(clip_grad_norm) or getattr(clip_grad_norm, "ndim", 0) != 0:
+                raise ValueError(f"clip_grad_norm must be finite and non-negative, got {clip_grad_norm!r}")
+            cgn = float(clip_grad_norm)
+            if not math.isfinite(cgn) or cgn < 0.0:
+                raise ValueError(f"clip_grad_norm must be finite and non-negative, got {clip_grad_norm!r}")
+        else:
+            cgn = None
         self._emb_param = embedding_param
         self._geometry = geom_n
-        self._curvature = curvature
+        self._curvature = curv_val
         self._prod_spec = prod_spec
         self._riemannian_grad = bool(riemannian_grad)
         self._max_poincare_scaled = float(max_poincare_scaled)
         self._max_lorentz_scaled = None if max_lorentz_scaled is None else float(max_lorentz_scaled)
         self._root_idx = root_idx
-        self._clip_grad_norm = None if clip_grad_norm is None else float(clip_grad_norm)
+        self._clip_grad_norm = cgn
         self._euc_block_scale = euc_s
         params = [embedding_param] + [p for p in extra_params if p is not embedding_param]
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps})
@@ -389,9 +466,9 @@ class ManifoldAdam(torch.optim.Optimizer):
 
     def _blocks(self, dim: int):
         if self._geometry == "product" and self._prod_spec is not None:
-            slices, geoms, curvs, _ = self._prod_spec
-            return list(zip(slices, geoms, curvs))
-        return [((0, dim), self._geometry, float(self._curvature or 1.0) if self._geometry in ("hyperbolic", "lorentz") else 0.0)]
+            slices, geoms, curvs, weights = self._prod_spec
+            return list(zip(slices, geoms, curvs, weights))
+        return [((0, dim), self._geometry, float(self._curvature) if self._geometry in ("hyperbolic", "lorentz") else 0.0, 1.0)]
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -433,13 +510,13 @@ class ManifoldAdam(torch.optim.Optimizer):
                     p_new = p.data.to(comp_dtype) - step_d
                     if p is self._emb_param and self._root_idx is not None:
                         p_new[self._root_idx].zero_()
-                    p.data.copy_(p_new.to(p.dtype))
+                    p.data.copy_(_cast_back_lowp(p_new, p.dtype))
                     continue
 
                 w_c = p.data.to(comp_dtype)
                 g_all = g_full.to(comp_dtype)
                 blocks = self._blocks(p.shape[1])
-                for b_idx, ((s, e), bg, bc) in enumerate(blocks):
+                for b_idx, ((s, e), bg, bc, bw) in enumerate(blocks):
                     blk = w_c[:, s:e]
                     g_blk = g_all[:, s:e]
                     mk = f"m_{b_idx}"
@@ -494,10 +571,8 @@ class ManifoldAdam(torch.optim.Optimizer):
                             u_new = poincare_project(u_new, 1.0, max_scaled=self._max_lorentz_scaled)
                         w_c[:, s:e] = u_new * inv_sc
                     else:
-                        euc_s = self._euc_block_scale
-                        inv_es = 1.0 / euc_s
-                        u = blk * euc_s if euc_s != 1.0 else blk
-                        g_u = _cap_row_grad(g_blk, inv_es, max_g)
+                        euc_s = self._euc_block_scale * math.sqrt(float(bw))
+                        g_u = _div_row_safe(g_blk, euc_s, max_g)
                         if self._clip_grad_norm is not None:
                             g_u = _safe_clip_grad(g_u, self._clip_grad_norm)
                         m = _ensure_state_tensor(state, mk, blk.shape, comp_dtype, blk.device)
@@ -506,13 +581,14 @@ class ManifoldAdam(torch.optim.Optimizer):
                         v.mul_(beta2).add_(g_u.square(), alpha=1.0 - beta2)
                         delta_u = (m / bc1) / ((v / bc2).sqrt().add_(eps))
                         step_u = _cap_row_grad(delta_u, lr_abs, step_cap) * lr_sign
-                        u_new = u - step_u
-                        w_c[:, s:e] = u_new * inv_es if euc_s != 1.0 else u_new
+                        step_x_cap = 1e300 if comp_dtype == torch.float64 else 1e37
+                        step_x = _div_row_safe(step_u, euc_s, step_x_cap)
+                        w_c[:, s:e] = blk - step_x
                 if self._root_idx is not None:
                     w_c[self._root_idx].zero_()
-                p.data.copy_(w_c.to(p.dtype))
+                p.data.copy_(_cast_back_lowp(w_c, p.dtype))
                 if p.dtype in (torch.float16, torch.bfloat16) and self._max_poincare_scaled < 1.0:
-                    for (s, e), bg, bc in blocks:
+                    for (s, e), bg, bc, _ in blocks:
                         if bg == "hyperbolic":
                             p.data[:, s:e].copy_(_clamp_lowp_open_ball(p.data[:, s:e], float(bc)))
         return loss

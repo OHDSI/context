@@ -220,6 +220,8 @@ def walk_coordinates(dataset, args, stage):
     if not len(corpus.active) and not lex_sentences:
         return result, settings
     checkpoint = stage / "walk.model"
+    if checkpoint.exists() and not checkpoint.is_file():
+        raise ValueError(f"Walk recovery checkpoint is not a regular file: {checkpoint}")
     if checkpoint.is_file():
         try:
             model = Word2Vec.load(str(checkpoint))
@@ -232,18 +234,56 @@ def walk_coordinates(dataset, args, stage):
             raise ValueError(f"Malformed walk recovery checkpoint: {checkpoint}")
         corpus_count = getattr(model, "corpus_count", None)
         wv = getattr(model, "wv", None)
-        wv_vecs = getattr(wv, "vectors", None)
-        vocab_n = len(wv) if wv is not None else 0
-        workers_val = getattr(model, "workers", None)
-        sample_val = getattr(model, "sample", 0)
-        lockf = getattr(wv, "vectors_lockf", None) if wv is not None else None
         idx_to_key = getattr(wv, "index_to_key", None) if wv is not None else None
         key_to_idx = getattr(wv, "key_to_index", None) if wv is not None else None
         if (
-            vocab_n == 0
-            or type(corpus_count) is not int or corpus_count <= 0
+            not isinstance(idx_to_key, list)
+            or not isinstance(key_to_idx, dict)
+            or len(idx_to_key) == 0
+            or len(key_to_idx) != len(idx_to_key)
+        ):
+            raise ValueError(f"Incompatible or uninitialized walk recovery checkpoint: {checkpoint}")
+        vocab_n = len(idx_to_key)
+        wv_vecs = getattr(wv, "vectors", None)
+        workers_val = getattr(model, "workers", None)
+        sample_val = getattr(model, "sample", None)
+        lockf = getattr(wv, "vectors_lockf", None)
+        layer1_size = getattr(model, "layer1_size", None)
+        batch_words = getattr(model, "batch_words", None)
+        cbow_mean = getattr(model, "cbow_mean", None)
+        shrink_windows = getattr(model, "shrink_windows", None)
+        min_alpha_yet = getattr(model, "min_alpha_yet_reached", None)
+        train_count = getattr(model, "train_count", None)
+        total_train_time = getattr(model, "total_train_time", None)
+        lifecycle_events = getattr(model, "lifecycle_events", None)
+        null_word = getattr(model, "null_word", None)
+        ns_exponent = getattr(model, "ns_exponent", None)
+        alpha_val = getattr(model, "alpha", None)
+        min_alpha_val = getattr(model, "min_alpha", None)
+
+        def _is_finite_real(val) -> bool:
+            return (
+                not isinstance(val, (bool, np.bool_))
+                and isinstance(val, (int, float, np.integer, np.floating))
+                and math.isfinite(float(val))
+            )
+
+        if (
+            type(corpus_count) is not int or corpus_count <= 0
             or type(getattr(wv, "vector_size", None)) is not int
             or wv.vector_size != args.embedding_dim
+            or type(layer1_size) is not int or layer1_size != args.embedding_dim
+            or type(batch_words) is not int or batch_words < 1
+            or not isinstance(getattr(model, "random", None), np.random.RandomState)
+            or isinstance(cbow_mean, bool) or cbow_mean not in (0, 1)
+            or not isinstance(shrink_windows, bool)
+            or isinstance(null_word, bool) or null_word not in (0, 1)
+            or not _is_finite_real(min_alpha_yet)
+            or not _is_finite_real(alpha_val) or not _is_finite_real(min_alpha_val)
+            or not _is_finite_real(ns_exponent)
+            or type(train_count) is not int or train_count < 0
+            or not _is_finite_real(total_train_time) or float(total_train_time) < 0.0
+            or not isinstance(lifecycle_events, list)
             or not isinstance(wv_vecs, np.ndarray)
             or wv_vecs.ndim != 2 or wv_vecs.shape != (vocab_n, args.embedding_dim)
             or wv_vecs.dtype != np.float32
@@ -254,17 +294,15 @@ def walk_coordinates(dataset, args, stage):
             or lockf.dtype != np.float32
             or not lockf.flags["C_CONTIGUOUS"]
             or not np.isfinite(lockf).all()
-            or not isinstance(idx_to_key, list) or len(idx_to_key) != vocab_n
-            or not isinstance(key_to_idx, dict) or len(key_to_idx) != vocab_n
+            or not np.all(np.abs(lockf) <= 1e6)
             or getattr(model, "sg", None) != 1
             or type(getattr(model, "window", None)) is not int
             or model.window != cfg.window or model.window < 1
             or getattr(model, "hs", None) != int(hs)
             or getattr(model, "negative", None) != neg_k
             or type(workers_val) is not int or workers_val < 1
-            or isinstance(sample_val, (bool, np.bool_))
-            or not isinstance(sample_val, (int, float, np.integer, np.floating))
-            or not math.isfinite(float(sample_val)) or float(sample_val) < 0.0
+            or not _is_finite_real(sample_val) or float(sample_val) < 0.0
+            or not math.isclose(float(sample_val), float(cfg.subsample), rel_tol=1e-9, abs_tol=1e-12)
         ):
             raise ValueError(f"Incompatible or uninitialized walk recovery checkpoint: {checkpoint}")
         for tok_k, tok_i in key_to_idx.items():
@@ -286,18 +324,20 @@ def walk_coordinates(dataset, args, stage):
                 raise ValueError(f"Corrupt subsampling metadata in walk recovery checkpoint: {checkpoint}")
         if int(hs):
             syn1 = getattr(model, "syn1", None)
+            codes_exp = expandos.get("code") if isinstance(expandos, dict) else None
+            points_exp = expandos.get("point") if isinstance(expandos, dict) else None
             if (
                 not isinstance(syn1, np.ndarray) or syn1.ndim != 2
                 or syn1.shape != (vocab_n, args.embedding_dim)
                 or syn1.dtype != np.float32
                 or not syn1.flags["C_CONTIGUOUS"]
                 or not np.isfinite(syn1).all()
-                or not isinstance(expandos, dict)
-                or "code" not in expandos or "point" not in expandos
-                or len(expandos["code"]) != vocab_n or len(expandos["point"]) != vocab_n
+                or not isinstance(codes_exp, (list, np.ndarray))
+                or not isinstance(points_exp, (list, np.ndarray))
+                or len(codes_exp) != vocab_n or len(points_exp) != vocab_n
             ):
                 raise ValueError(f"Corrupt hierarchical-softmax weights in walk recovery checkpoint: {checkpoint}")
-            for pt_arr, cd_arr in zip(expandos["point"], expandos["code"]):
+            for pt_arr, cd_arr in zip(points_exp, codes_exp):
                 if (
                     not isinstance(pt_arr, np.ndarray) or not isinstance(cd_arr, np.ndarray)
                     or pt_arr.ndim != 1 or cd_arr.ndim != 1 or len(pt_arr) != len(cd_arr)
@@ -339,6 +379,12 @@ def walk_coordinates(dataset, args, stage):
             start_alpha=.025 - span * (epoch - 1) / cfg.epochs,
             end_alpha=.025 - span * epoch / cfg.epochs,
         )
+        if (
+            not np.isfinite(model.wv.vectors).all()
+            or (int(hs) and not np.isfinite(model.syn1).all())
+            or (neg_k > 0 and not np.isfinite(model.syn1neg).all())
+        ):
+            raise ValueError("Non-finite walk embeddings produced during training")
         model.context_walk_epoch = epoch
         if epoch == 1 or epoch == cfg.epochs or epoch % args.checkpoint_interval == 0:
             temporary = checkpoint.with_suffix(".pending")

@@ -95,11 +95,159 @@ def save_progress(stage, model, optimizer, order, negatives, scheduler, stopper,
     atomic_save(payload, stage / "progress.pt")
 
 
+def _validate_loaded_optimizer(optimizer, *, has_rad: bool = False, label: str = "recovery checkpoint") -> None:
+    """Validate param_groups and state tensors of a loaded optimizer before `.step()` executes."""
+    from context.optim import RowWiseSGD, _PoincareProjectedAdam
+    from hypll.optim import RiemannianAdam, RiemannianSGD
+
+    is_proj_adam = isinstance(optimizer, _PoincareProjectedAdam)
+    is_riem_adam = isinstance(optimizer, RiemannianAdam)
+    is_riem_sgd = isinstance(optimizer, RiemannianSGD)
+    is_torch_adam = isinstance(optimizer, torch.optim.Adam)
+    is_torch_sgd = isinstance(optimizer, torch.optim.SGD)
+    is_rowwise_sgd = isinstance(optimizer, RowWiseSGD)
+
+    def _is_finite_real(val) -> bool:
+        return (
+            not isinstance(val, bool)
+            and str(getattr(val, "dtype", "")) not in ("bool", "torch.bool")
+            and isinstance(val, (int, float))
+            and math.isfinite(float(val))
+        )
+
+    param_to_grp = {}
+    for grp in optimizer.param_groups:
+        if is_torch_adam or is_riem_adam:
+            req_g = ("lr", "betas", "eps", "weight_decay", "amsgrad")
+        elif is_torch_sgd or is_riem_sgd:
+            req_g = ("lr", "momentum", "dampening", "weight_decay", "nesterov")
+        elif is_proj_adam:
+            req_g = ("lr", "betas", "eps")
+        elif is_rowwise_sgd:
+            req_g = ("lr",)
+        else:
+            req_g = ("lr",)
+        for rk in req_g:
+            if rk not in grp:
+                raise ValueError(f"Missing required optimizer param_group key {rk!r} in {label}")
+        lr_g = grp["lr"]
+        if not _is_finite_real(lr_g) or not (0.0 < float(lr_g) <= 1e35):
+            raise ValueError(f"Invalid optimizer learning rate {lr_g!r} in {label}")
+        if "betas" in grp:
+            betas_g = grp["betas"]
+            if not isinstance(betas_g, (tuple, list)) or len(betas_g) != 2 or any(
+                not _is_finite_real(b) or not (0.0 <= float(b) < 1.0)
+                for b in betas_g
+            ):
+                raise ValueError(f"Invalid optimizer betas {betas_g!r} in {label}")
+        if "eps" in grp:
+            eps_g = grp["eps"]
+            if not _is_finite_real(eps_g) or not (1e-35 <= float(eps_g) <= 1e35):
+                raise ValueError(f"Invalid optimizer eps {eps_g!r} in {label}")
+        for nonneg_k in ("weight_decay", "momentum", "dampening"):
+            if nonneg_k in grp:
+                nv = grp[nonneg_k]
+                if not _is_finite_real(nv) or not (0.0 <= float(nv) <= 1e35):
+                    raise ValueError(f"Invalid optimizer {nonneg_k} {nv!r} in {label}")
+        for bool_k in ("amsgrad", "nesterov", "maximize", "capturable", "differentiable"):
+            if bool_k in grp and type(grp[bool_k]) is not bool:
+                raise ValueError(f"Invalid optimizer flag {bool_k}={grp[bool_k]!r} in {label}")
+        for opt_bool_k in ("foreach", "fused"):
+            if opt_bool_k in grp and grp[opt_bool_k] is not None and type(grp[opt_bool_k]) is not bool:
+                raise ValueError(f"Invalid optimizer flag {opt_bool_k}={grp[opt_bool_k]!r} in {label}")
+        if grp.get("foreach", False) and grp.get("differentiable", False):
+            raise ValueError(f"Incompatible optimizer flags foreach=True and differentiable=True in {label}")
+        grp_params = grp.get("params", ())
+        dev_types = {getattr(getattr(p, "tensor", p), "device", torch.device("cpu")).type for p in grp_params}
+        if grp.get("capturable", False) and any(dt not in ("cuda", "xpu", "hpu", "privateuseone", "xla") for dt in dev_types):
+            raise ValueError(f"Unsupported optimizer capturable=True on device {sorted(dev_types)!r} in {label}")
+        if grp.get("fused", False) and any(dt not in ("cuda", "xpu", "privateuseone") for dt in dev_types):
+            raise ValueError(f"Unsupported optimizer fused=True on device {sorted(dev_types)!r} in {label}")
+        if is_torch_sgd and grp["nesterov"] and (float(grp["momentum"]) <= 0.0 or float(grp["dampening"]) != 0.0):
+            raise ValueError(f"Nesterov momentum requires momentum > 0 and dampening == 0 in {label}")
+        if is_riem_sgd and (float(grp["momentum"]) != 0.0 or grp["nesterov"]):
+            raise ValueError(f"RiemannianSGD momentum/nesterov is not supported in weights_only checkpoints ({label})")
+        for p_in_g in grp_params:
+            param_to_grp[p_in_g] = grp
+
+    tensor_state_keys = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq", "momentum_buffer", "r_exp_avg", "r_exp_avg_sq")
+    for p_obj, st_d in optimizer.state.items():
+        if not isinstance(st_d, dict):
+            raise ValueError(f"Malformed optimizer state entry in {label}")
+        p_t = getattr(p_obj, "tensor", p_obj)
+        p_shape = tuple(p_t.shape)
+        rad_shape = (p_shape[0], p_shape[1] - 1) if (has_rad and len(p_shape) == 2 and p_shape[1] >= 2) else p_shape
+        row_shape = (p_shape[0], 1) if len(p_shape) == 2 else p_shape
+        grp_p = param_to_grp.get(p_obj, {})
+        if st_d:
+            if is_riem_sgd:
+                raise ValueError(f"Unexpected non-empty RiemannianSGD state in {label}")
+            if is_torch_adam or is_riem_adam:
+                req_keys = ("step", "exp_avg", "exp_avg_sq", "max_exp_avg_sq") if grp_p.get("amsgrad", False) else ("step", "exp_avg", "exp_avg_sq")
+                for rk in req_keys:
+                    if rk not in st_d:
+                        raise ValueError(f"Missing required optimizer state key {rk!r} in {label}")
+            elif is_proj_adam:
+                req_keys = (
+                    ("step", "exp_avg", "exp_avg_sq", "r_exp_avg", "r_exp_avg_sq")
+                    if (has_rad and len(p_shape) == 2 and p_shape[1] >= 2)
+                    else ("step", "exp_avg", "exp_avg_sq")
+                )
+                for rk in req_keys:
+                    if rk not in st_d:
+                        raise ValueError(f"Missing required optimizer state key {rk!r} in {label}")
+        for sk, sv in st_d.items():
+            if sk in tensor_state_keys:
+                if sk == "momentum_buffer" and sv is None and is_torch_sgd:
+                    continue
+                if not isinstance(sv, torch.Tensor):
+                    raise ValueError(f"Optimizer state {sk!r} must be a Tensor in {label}, got {type(sv).__name__}")
+                if not sv.is_floating_point() or not torch.isfinite(sv).all():
+                    raise ValueError(f"Invalid optimizer state tensor {sk!r} in {label}")
+                if sk == "exp_avg":
+                    exp_shape = rad_shape if (is_proj_adam and has_rad) else p_shape
+                    if tuple(sv.shape) != exp_shape:
+                        raise ValueError(f"Optimizer state tensor {sk!r} shape mismatch in {label}")
+                elif sk == "momentum_buffer":
+                    if tuple(sv.shape) != p_shape:
+                        raise ValueError(f"Optimizer state tensor {sk!r} shape mismatch in {label}")
+                elif sk in ("exp_avg_sq", "max_exp_avg_sq"):
+                    exp_sq_shape = row_shape if is_proj_adam else p_shape
+                    if tuple(sv.shape) != exp_sq_shape or (sv < 0).any():
+                        raise ValueError(f"Invalid optimizer second moment {sk!r} in {label}")
+                elif sk in ("r_exp_avg", "r_exp_avg_sq"):
+                    if tuple(sv.shape) != row_shape or (sk == "r_exp_avg_sq" and (sv < 0).any()):
+                        raise ValueError(f"Invalid optimizer disk state {sk!r} in {label}")
+            elif sk == "step":
+                if isinstance(sv, torch.Tensor):
+                    if (
+                        sv.ndim != 0
+                        or sv.dtype not in (torch.int64, torch.float32, torch.float64)
+                        or not torch.isfinite(sv).all()
+                        or not (0.0 <= float(sv.item()) <= 1e15)
+                    ):
+                        raise ValueError(f"Invalid optimizer step tensor in {label}")
+                    if is_torch_adam and not grp_p.get("capturable", False) and not grp_p.get("fused", False) and sv.device.type != "cpu":
+                        raise ValueError(f"Invalid optimizer step tensor device in {label}")
+                else:
+                    if is_torch_adam or not _is_finite_real(sv) or not (0.0 <= float(sv) <= 1e15) or float(sv) != int(sv):
+                        raise ValueError(f"Invalid optimizer step value in {label}")
+            elif isinstance(sv, torch.Tensor):
+                if sv.is_complex() or sv.dtype == torch.bool or not torch.isfinite(sv).all():
+                    raise ValueError(f"Invalid optimizer state tensor {sk!r} in {label}")
+
+
 def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
+    prog_path = stage / "progress.pt"
+    if not prog_path.is_file():
+        raise ValueError(f"Recovery checkpoint is not a regular file: {prog_path}")
+    id_path = stage / "identity"
+    if not id_path.is_file():
+        raise ValueError(f"Recovery identity is not a regular file: {id_path}")
     try:
-        saved = torch.load(stage / "progress.pt", map_location="cpu", weights_only=True)
+        saved = torch.load(prog_path, map_location="cpu", weights_only=True)
     except Exception as error:
-        raise ValueError(f"Corrupt recovery checkpoint {stage / 'progress.pt'}: {error}") from error
+        raise ValueError(f"Corrupt recovery checkpoint {prog_path}: {error}") from error
     required = ("identity", "model", "optimizer", "scheduler", "stopper", "order", "negatives", "state")
     if not isinstance(saved, dict) or any(k not in saved for k in required):
         raise ValueError("Corrupt recovery checkpoint payload")
@@ -147,79 +295,7 @@ def recover(stage, model, optimizer, order, negatives, scheduler, stopper):
             if torch.count_nonzero(r_row):
                 raise ValueError("Anchored root coordinate moved in recovery checkpoint")
         optimizer.load_state_dict(saved["optimizer"])
-        from context.optim import _PoincareProjectedAdam
-        from hypll.optim import RiemannianAdam
-
-        is_proj_adam = isinstance(optimizer, _PoincareProjectedAdam)
-        is_riem_adam = isinstance(optimizer, RiemannianAdam)
-        is_torch_adam = isinstance(optimizer, torch.optim.Adam)
-        param_to_grp = {}
-        for grp in optimizer.param_groups:
-            lr_g = grp.get("lr")
-            if (
-                isinstance(lr_g, bool)
-                or not isinstance(lr_g, (int, float))
-                or not math.isfinite(float(lr_g))
-                or not (0.0 < float(lr_g) <= 1e35)
-            ):
-                raise ValueError(f"Invalid optimizer learning rate {lr_g!r} in recovery checkpoint")
-            if "betas" in grp:
-                betas_g = grp["betas"]
-                if not isinstance(betas_g, (tuple, list)) or len(betas_g) != 2 or any(
-                    isinstance(b, bool) or not isinstance(b, (int, float)) or not math.isfinite(float(b)) or not (0.0 <= float(b) < 1.0)
-                    for b in betas_g
-                ):
-                    raise ValueError(f"Invalid optimizer betas {betas_g!r} in recovery checkpoint")
-            if "eps" in grp:
-                eps_g = grp["eps"]
-                if isinstance(eps_g, bool) or not isinstance(eps_g, (int, float)) or not math.isfinite(float(eps_g)) or float(eps_g) <= 0.0:
-                    raise ValueError(f"Invalid optimizer eps {eps_g!r} in recovery checkpoint")
-            for nonneg_k in ("weight_decay", "momentum", "dampening"):
-                if nonneg_k in grp:
-                    nv = grp[nonneg_k]
-                    if isinstance(nv, bool) or not isinstance(nv, (int, float)) or not math.isfinite(float(nv)) or float(nv) < 0.0:
-                        raise ValueError(f"Invalid optimizer {nonneg_k} {nv!r} in recovery checkpoint")
-            if "amsgrad" in grp and not isinstance(grp["amsgrad"], bool):
-                raise ValueError(f"Invalid optimizer amsgrad {grp['amsgrad']!r} in recovery checkpoint")
-            for p_in_g in grp.get("params", ()):
-                param_to_grp[p_in_g] = grp
-        for p_obj, st_d in optimizer.state.items():
-            if not isinstance(st_d, dict):
-                raise ValueError("Malformed optimizer state entry in recovery checkpoint")
-            p_t = getattr(p_obj, "tensor", p_obj)
-            p_shape = tuple(p_t.shape)
-            rad_shape = (p_shape[0], p_shape[1] - 1) if (has_rad and len(p_shape) == 2 and p_shape[1] >= 2) else p_shape
-            row_shape = (p_shape[0], 1) if len(p_shape) == 2 else p_shape
-            grp_p = param_to_grp.get(p_obj, {})
-            if st_d and (is_torch_adam or is_riem_adam):
-                req_keys = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq") if grp_p.get("amsgrad", False) else ("exp_avg", "exp_avg_sq")
-                for rk in req_keys:
-                    if rk not in st_d or not isinstance(st_d[rk], torch.Tensor):
-                        raise ValueError(f"Missing required optimizer state tensor {rk!r} in recovery checkpoint")
-            for sk, sv in st_d.items():
-                if isinstance(sv, torch.Tensor):
-                    if sv.is_complex() or sv.dtype == torch.bool or not torch.isfinite(sv).all():
-                        raise ValueError(f"Invalid optimizer state tensor {sk!r} in recovery checkpoint")
-                    if sk == "exp_avg":
-                        exp_shape = rad_shape if (is_proj_adam and has_rad) else p_shape
-                        if tuple(sv.shape) != exp_shape:
-                            raise ValueError(f"Optimizer state tensor {sk!r} shape mismatch in recovery checkpoint")
-                    elif sk == "momentum_buffer":
-                        if tuple(sv.shape) != p_shape:
-                            raise ValueError(f"Optimizer state tensor {sk!r} shape mismatch in recovery checkpoint")
-                    elif sk in ("exp_avg_sq", "max_exp_avg_sq"):
-                        exp_sq_shape = row_shape if is_proj_adam else p_shape
-                        if tuple(sv.shape) != exp_sq_shape or (sv < 0).any():
-                            raise ValueError(f"Invalid optimizer second moment {sk!r} in recovery checkpoint")
-                    elif sk in ("r_exp_avg", "r_exp_avg_sq"):
-                        if tuple(sv.shape) != row_shape or (sk == "r_exp_avg_sq" and (sv < 0).any()):
-                            raise ValueError(f"Invalid optimizer disk state {sk!r} in recovery checkpoint")
-                    elif sk == "step" and (sv.ndim != 0 or float(sv.item()) < 0):
-                        raise ValueError("Invalid optimizer step tensor in recovery checkpoint")
-                elif sk == "step" and (
-                    isinstance(sv, bool) or not isinstance(sv, (int, float)) or not math.isfinite(float(sv)) or float(sv) < 0
-                ):
-                    raise ValueError("Invalid optimizer step value in recovery checkpoint")
+        _validate_loaded_optimizer(optimizer, has_rad=has_rad, label="recovery checkpoint")
         sched_state = saved["scheduler"]
         if not isinstance(sched_state, dict):
             raise TypeError("scheduler state must be a dict")

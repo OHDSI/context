@@ -75,6 +75,8 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         raise ValueError(f"Taxonomy node IDs must not have {valid_ids.dtype} dtype")
     if valid_ids.dtype.kind == "f" and np.isnan(valid_ids).any():
         raise ValueError("Taxonomy node IDs must not contain NaN")
+    if valid_ids.dtype.kind in ("M", "m") and np.isnat(valid_ids).any():
+        raise ValueError("Taxonomy node IDs must not contain NaT")
     if valid_ids.dtype.kind == "O":
         canon_valid = []
         for raw_v in valid_ids:
@@ -273,6 +275,13 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
         requested_count = len(covered)
         outside_root = ineligible = 0
     else:
+        if isinstance(concept_ids, (str, bytes, bytearray)):
+            raise ValueError("concept_ids must be a 1-D sequence of concept IDs, not a string or bytes")
+        cid_ndim = getattr(concept_ids, "ndim", None)
+        if cid_ndim is not None and cid_ndim != 1:
+            raise ValueError(f"concept_ids must be 1-D, got {cid_ndim}-D input")
+        if not hasattr(concept_ids, "__iter__"):
+            raise ValueError(f"concept_ids must be an iterable of concept IDs, got {type(concept_ids).__name__}")
         if valid_ids.dtype.kind in ("i", "u"):
             if valid_ids.dtype == np.uint64:
                 raw_list = [_parse_int_id(x, lo=-(1 << 63), hi=(1 << 64) - 1) for x in concept_ids]
@@ -289,12 +298,21 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             requested_count = len(requested)
         elif valid_ids.dtype.kind in ("U", "S", "O"):
             expected_cls = bytes if valid_ids.dtype.kind == "S" else (str if valid_ids.dtype.kind == "U" else None)
+            is_num_obj = (
+                expected_cls is None
+                and isinstance(valid_ids[0], _NUM_TYPES)
+                and type(valid_ids[0]) is not bool
+            )
             seen_typed = set()
             dedup_raw = []
             for raw_x in concept_ids:
-                if isinstance(raw_x, np.ndarray) and raw_x.ndim == 0:
+                if isinstance(raw_x, np.ndarray):
+                    if raw_x.ndim != 0:
+                        raise ValueError(f"concept_ids elements must be scalars, got {raw_x.ndim}-D array")
                     x = raw_x.item()
-                elif hasattr(raw_x, "item") and str(getattr(raw_x, "dtype", "")).startswith("torch.") and getattr(raw_x, "ndim", 1) == 0:
+                elif hasattr(raw_x, "item") and str(getattr(raw_x, "dtype", "")).startswith("torch."):
+                    if getattr(raw_x, "ndim", 1) != 0:
+                        raise ValueError(f"concept_ids elements must be scalars, got {getattr(raw_x, 'ndim', 1)}-D tensor")
                     x = raw_x.item()
                 else:
                     x = raw_x
@@ -303,6 +321,8 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                     x = bool(x)
                 elif isinstance(x, np.integer):
                     x = int(x)
+                elif isinstance(x, np.floating):
+                    x = float(x)
                 elif isinstance(x, np.str_):
                     x = str(x)
                 elif isinstance(x, np.bytes_):
@@ -310,6 +330,8 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
                 try:
                     if (isinstance(x, (float, np.floating)) and math.isnan(float(x))) or (isinstance(x, Decimal) and x.is_nan()):
                         tkey = ("nan",)
+                    elif is_num_obj and isinstance(x, _NUM_TYPES) and type(x) is not bool:
+                        tkey = ("num", x)
                     else:
                         tkey = (type(x) is bool, type(x), x)
                     if tkey in seen_typed:
@@ -328,7 +350,6 @@ def select_taxonomy(valid_ids, parent_ids, child_ids, concept_ids, root, scope):
             else:
                 # Object array (e.g. from Polars or Decimal): exact Python dict matching with numeric cross-type support & NaN exclusion
                 elem_cls = type(valid_ids[0])
-                is_num_obj = isinstance(valid_ids[0], _NUM_TYPES) and elem_cls is not bool
                 v_map_o = {v: idx for idx, v in enumerate(valid_ids.tolist())}
                 matched_rows = set()
                 for x in dedup_raw:

@@ -155,12 +155,12 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     w_init = model.coordinates().detach().cpu().clone()
     if cfg.jitter > 0:
         if geom == "product":
-            euc_inv = 1.0 / max(1e-15, min(1e15, alpha_m))
-            for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+            for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
+                euc_sc_b = alpha_m * math.sqrt(float(bw))
                 j_blk = (
                     min(1e15, (0.5 * cfg.jitter) / (math.sqrt(bc) * math.sqrt(max(1, e - s))))
                     if bg in ("hyperbolic", "lorentz")
-                    else min(1e15, cfg.jitter * euc_inv)
+                    else min(1e15, cfg.jitter / max(1e-15, min(1e15, euc_sc_b)))
                 )
                 w_init[:, s:e] = w_init[:, s:e] + torch.from_numpy(rng.normal(0.0, j_blk, size=(n, e - s)).astype(np.float32))
         elif geom in ("hyperbolic", "lorentz"):
@@ -213,7 +213,9 @@ def _refine_hydra_plus(model, dataset, basis, cfg, args, root):
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, cfg.refine_epochs), eta_min=cfg.refine_lr * 0.1)
     if _is_bool(args.batch_size) or not isinstance(args.batch_size, (int, np.integer)) or args.batch_size < 1:
         raise ValueError("batch_size must be a positive integer for landmark Hydra+ refinement")
-    n_neg = min(max(4, args.negative_samples), max(4, n - 1))
+    if _is_bool(args.negative_samples) or not isinstance(args.negative_samples, (int, np.integer)) or int(args.negative_samples) < 1:
+        raise ValueError("negative_samples must be a positive integer for landmark Hydra+ refinement")
+    n_neg = min(max(4, int(args.negative_samples)), max(4, n - 1))
     bs = min(args.batch_size, len(src_np))
 
     def _pair_dist(u_v, v_v):
@@ -271,18 +273,27 @@ def _fit_single_block_landmark(basis, dim, geom, curvature, anchor, length, dist
         unit_len = (math.sqrt(curv) * length) if curv else length
     if not math.isfinite(blk_len) or blk_len <= 0 or not math.isfinite(unit_len) or unit_len <= 0:
         raise ValueError("landmark_edge_length must be finite and positive")
-    spec_curv = 1.0 if curv is not None else None
+    flat_limit = (curv is not None) and (max_hops * unit_len < 1e-3)
+    spec_curv = None if (curv is None or flat_limit) else 1.0
+    fit_unit_len = 1.0 if flat_limit else unit_len
     representatives, group, counts = basis.distance_profiles
     with np.errstate(over="raise", invalid="raise", divide="raise"):
-        center, projection = _spectral_projection(basis.hops[:, basis.rows].astype(float) * unit_len, dim, spec_curv)
+        center, projection = _spectral_projection(basis.hops[:, basis.rows].astype(float) * fit_unit_len, dim, spec_curv)
         root_coordinates = None
         if anchor is not None:
-            root_coordinates = _spatial_coordinates(basis.hops[:, anchor], unit_len, center, projection, spec_curv)
+            root_coordinates = _spatial_coordinates(basis.hops[:, anchor], fit_unit_len, center, projection, spec_curv)
         unique_coordinates = np.empty((len(representatives), projection.shape[1]), dtype=np.float32)
         for start in range(0, len(representatives), 8192):
             block = slice(start, start + 8192)
-            points = _spatial_coordinates(basis.hops[:, representatives[block]].T, unit_len, center, projection, spec_curv)
-            if geom == "hyperbolic":
+            points = _spatial_coordinates(basis.hops[:, representatives[block]].T, fit_unit_len, center, projection, spec_curv)
+            if flat_limit:
+                # Exact flat-limit Euclidean LMDS avoiding cosh(d) - 1 = O(1e-16) spectral cancellation
+                if root_coordinates is not None:
+                    points = points - root_coordinates
+                points = points * blk_len
+                if geom == "hyperbolic":
+                    points = 0.5 * points
+            elif geom == "hyperbolic":
                 points = _poincare_coordinates(points, root_coordinates, curv)
             elif geom == "lorentz":
                 points = _lorentz_coordinates(points, root_coordinates, curv)
@@ -324,10 +335,14 @@ def fit_coordinates(basis, args, root, dataset=None):
                 block_lengths = []
                 prod_spec_fit = (model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights)
                 alpha_fit = _product_global_scale(prod_spec_fit)
-                euc_ds_fit = max(1e-15, min(1e15, alpha_fit)) if cfg.edge_length is None else 1.0
-                for (s, e), bg, bc in zip(model.block_slices, model.block_geoms, model.block_curvatures):
+                for (s, e), bg, bc, bw in zip(model.block_slices, model.block_geoms, model.block_curvatures, model.block_weights):
+                    euc_ds_b = (
+                        max(1e-15, min(1e15, alpha_fit * math.sqrt(float(bw))))
+                        if cfg.edge_length is None
+                        else max(1e-15, min(1e15, math.sqrt(float(bw))))
+                    )
                     u_blk, r_blk, blk_len, _, _, _ = _fit_single_block_landmark(
-                        basis, e - s, bg, bc, anchor, cfg.edge_length, euc_ds_fit if bg == "euclidean" else 1.0
+                        basis, e - s, bg, bc, anchor, cfg.edge_length, euc_ds_b if bg == "euclidean" else 1.0
                     )
                     block_lengths.append(blk_len)
                     eff_dims += r_blk
@@ -359,7 +374,10 @@ def fit_coordinates(basis, args, root, dataset=None):
     elif len(coords_np):
         c64 = np.asarray(coords_np, dtype=np.float64)
         max_abs = float(np.max(np.abs(c64))) if c64.size else 0.0
-        rounded = np.round(c64, decimals=4) if (np.isfinite(max_abs) and max_abs <= 1e14) else c64.copy()
+        if np.isfinite(max_abs) and max_abs > 0.0:
+            rounded = np.round(c64 / max_abs, decimals=4)
+        else:
+            rounded = c64.copy()
         rounded[rounded == 0] = 0.0
         row_type = np.dtype((np.void, rounded.itemsize * rounded.shape[1]))
         _, multiplicity = np.unique(np.ascontiguousarray(rounded).view(row_type).ravel(), return_counts=True)

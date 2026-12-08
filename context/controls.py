@@ -2,11 +2,13 @@ import argparse
 from collections.abc import Mapping
 from decimal import Decimal
 import json
+import lzma
 import math
 from pathlib import Path
 import shutil
 import tempfile
 import zipfile
+import zlib
 
 from filelock import FileLock
 import numpy as np
@@ -57,6 +59,8 @@ def _degree_groups(source, graph_file, ids, metadata):
     if graph_file is None or file_sha(graph_file) != metadata.get("graph_sha256"):
         raise ValueError("Degree matching requires the same graph file that generated the source embedding")
     summary_path = _companion_file(source, "training.json")
+    if not summary_path.is_file():
+        raise ValueError(f"Degree matching requires a readable training.json alongside {source}")
     try:
         summary = json.loads(summary_path.read_text())
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -77,6 +81,8 @@ def _degree_groups(source, graph_file, ids, metadata):
     edges = dataset.edges_list.numpy()
     if metadata.get("training_scope") == "held_out_edge_selection":
         path = _companion_file(source, "partitions.npz")
+        if not path.is_file():
+            raise ValueError(f"Invalid or unreadable edge partitions alongside {source}: {path} is not a regular file")
         try:
             if file_sha(path) != metadata.get("split_sha256"):
                 raise ValueError("Source edge partition checksum mismatch")
@@ -84,7 +90,10 @@ def _degree_groups(source, graph_file, ids, metadata):
                 if not isinstance(saved, np.lib.npyio.NpzFile) or "train" not in saved:
                     raise ValueError(f"Malformed partitions.npz alongside {source}: missing 'train' array")
                 edges = saved["train"]
-        except (OSError, KeyError, ValueError, TypeError, zipfile.BadZipFile) as error:
+        except (
+            OSError, KeyError, ValueError, TypeError, zipfile.BadZipFile,
+            zlib.error, lzma.LZMAError, RuntimeError, NotImplementedError, EOFError,
+        ) as error:
             raise ValueError(f"Invalid or unreadable edge partitions alongside {source}: {error}") from error
         if (
             not isinstance(edges, np.ndarray)
@@ -94,6 +103,7 @@ def _degree_groups(source, graph_file, ids, metadata):
             or (len(edges) and (int(edges.min()) < 0 or int(edges.max()) >= len(ids)))
         ):
             raise ValueError(f"Malformed 'train' edge array in partitions.npz alongside {source}")
+        edges = np.asarray(edges, dtype=np.int64)
     incoming = np.bincount(edges[:, 1], minlength=len(ids))
     outgoing_bin = np.floor(np.log2(1 + np.bincount(edges[:, 0], minlength=len(ids)))).astype(np.int64)
     return incoming * (outgoing_bin.max() + 1) + outgoing_bin
@@ -213,7 +223,10 @@ def permute_embedding(source, destination, *, seed=1, matching="none", graph_fil
     labels = ids
     labels_path = _companion_file(source, "labels.tsv")
     if write_tsv and labels_path.is_file():
-        raw_labels = labels_path.read_text(encoding="utf-8")
+        try:
+            raw_labels = labels_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            raise ValueError(f"Could not read companion labels.tsv alongside {source}: {error}") from error
         labels = raw_labels.removesuffix("\n").split("\n") if raw_labels else []
     destination.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(destination.parent / ("." + destination.name + ".lock")):

@@ -220,6 +220,9 @@ def load_extra_relationships(
     """
     if not path:
         return None
+    if isinstance(hub_cap, (bool, np.bool_)) or not isinstance(hub_cap, (int, np.integer)) or int(hub_cap) < 1:
+        raise ValueError(f"hub_cap must be a positive integer, got {hub_cap!r}")
+    hub_cap = int(hub_cap)
     df = _read_delimited(path)
     cols = set(df.columns)
     if "invalid_reason" in cols:

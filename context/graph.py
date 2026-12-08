@@ -152,13 +152,13 @@ class Graph:
         return out
 
     def selective_subgraph(self, concept_ids, name="selective"):
-        concepts = {(isinstance(x, bool), x) for x in self._unwrap_id_sequence(concept_ids)}
+        concepts = {(isinstance(x, (bool, np.bool_)), bool(x) if isinstance(x, (bool, np.bool_)) else x) for x in self._unwrap_id_sequence(concept_ids)}
         graph = self.full_graph
         selected = rx.PyDiGraph(multigraph=False)
         rows = {
             index: selected.add_node(graph[index])
             for index in graph.node_indices()
-            if (isinstance(graph[index], bool), graph[index]) in concepts
+            if (isinstance(graph[index], (bool, np.bool_)), bool(graph[index]) if isinstance(graph[index], (bool, np.bool_)) else graph[index]) in concepts
         }
         nearest = {}
         try:
@@ -179,8 +179,15 @@ class Graph:
         return selected
 
     def ancestral_subgraph(self, nodes, name="ancestral"):
-        lookup = {(isinstance(self.full_graph[i], bool), self.full_graph[i]): i for i in self.full_graph.node_indexes()}
-        selected = {lookup[(isinstance(n, bool), n)] for n in self._unwrap_id_sequence(nodes) if (isinstance(n, bool), n) in lookup}
+        lookup = {
+            (isinstance(self.full_graph[i], (bool, np.bool_)), bool(self.full_graph[i]) if isinstance(self.full_graph[i], (bool, np.bool_)) else self.full_graph[i]): i
+            for i in self.full_graph.node_indexes()
+        }
+        selected = {
+            lookup[(isinstance(n, (bool, np.bool_)), bool(n) if isinstance(n, (bool, np.bool_)) else n)]
+            for n in self._unwrap_id_sequence(nodes)
+            if (isinstance(n, (bool, np.bool_)), bool(n) if isinstance(n, (bool, np.bool_)) else n) in lookup
+        }
         frontier = list(selected)
         while frontier:
             child = frontier.pop()
@@ -222,11 +229,17 @@ class Graph:
 
     @classmethod
     def from_omop(cls, ancestor_file, concept_ids, name="ancestral"):
-        edges = (pl.scan_csv(ancestor_file, separator="\t", quote_char=None)
-                 .filter((pl.col("min_levels_of_separation") == 1) &
-                         (pl.col("ancestor_concept_id") != pl.col("descendant_concept_id")))
-                 .select("ancestor_concept_id", "descendant_concept_id").unique()
-                 .sort(["ancestor_concept_id", "descendant_concept_id"]).collect())
+        p = Path(ancestor_file)
+        if not p.is_file():
+            raise ValueError(f"OMOP ancestor file is not a regular file: {ancestor_file}")
+        try:
+            edges = (pl.scan_csv(ancestor_file, separator="\t", quote_char=None)
+                     .filter((pl.col("min_levels_of_separation") == 1) &
+                             (pl.col("ancestor_concept_id") != pl.col("descendant_concept_id")))
+                     .select("ancestor_concept_id", "descendant_concept_id").unique()
+                     .sort(["ancestor_concept_id", "descendant_concept_id"]).collect())
+        except pl.exceptions.PolarsError as error:
+            raise ValueError(f"Could not read OMOP ancestor table {ancestor_file}: {error}") from error
         graph = cls(edges.with_columns(pl.lit("subsumes").alias("relation")))
         graph.ancestral_subgraph(concept_ids, name)
         return graph
@@ -307,9 +320,13 @@ class Graph:
         subgraphs = {}
         for name, graph in self.subgraph.items():
             packed = self._pack_graph(graph)
+            same_nodes = (
+                len(packed["nodes"]) == len(full["nodes"])
+                and all(type(a) is type(b) and a == b for a, b in zip(packed["nodes"], full["nodes"]))
+            )
             same_graph = ("edge_value" in full and "edge_value" in packed and
                           type(full["edge_value"]) is type(packed["edge_value"]) and
-                          full["edge_value"] == packed["edge_value"] and packed["nodes"] == full["nodes"] and
+                          full["edge_value"] == packed["edge_value"] and same_nodes and
                           np.array_equal(packed["endpoints"], full["endpoints"]))
             subgraphs[name] = None if same_graph else packed
         data = {"format_version": 2, "extraction": getattr(self, "extraction", None),
@@ -357,10 +374,13 @@ class Graph:
 
     @classmethod
     def load(cls, file_path):
+        p = Path(file_path)
+        if p.exists() and not p.is_file():
+            raise ValueError(f"Graph file is not a regular file: {file_path}")
         try:
             with open(file_path, "rb") as stream:
                 data = pickle.load(stream)
-        except (pickle.UnpicklingError, EOFError, AttributeError, ValueError, TypeError, MemoryError, OverflowError) as error:
+        except (pickle.UnpicklingError, EOFError, AttributeError, ValueError, TypeError, MemoryError, OverflowError, ImportError) as error:
             raise ValueError(f"Corrupt or invalid graph file {file_path}: {error}") from error
         if not isinstance(data, dict):
             raise ValueError(f"Invalid graph file {file_path}: expected dict payload")

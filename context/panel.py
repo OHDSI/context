@@ -7,10 +7,12 @@ import json
 from pathlib import Path
 
 from filelock import FileLock
+import numpy as np
 
 from context.args import Args
 from context.controls import permute_embedding
 from context.export import file_sha, load_embedding
+from context.graph import Graph
 from context.methods import normalize_geometry, resolve_method_spec
 from context.train import _validate, graph_for_run, output_folder, train
 
@@ -19,8 +21,20 @@ def _reject_json_constant(token: str):
     raise ValueError(f"Non-standard JSON constant {token!r} is not allowed in panel templates")
 
 
+def _validate_path_arg(value, name: str, *, must_be_file: bool = False) -> Path:
+    if not isinstance(value, (str, Path)) or not str(value).strip() or "\x00" in str(value):
+        raise ValueError(f"{name} must be a non-empty path string, got {value!r}")
+    p = Path(value)
+    if must_be_file and not p.is_file():
+        raise ValueError(f"{name} must be an existing regular file: {value}")
+    return p
+
+
 def _read_template(template):
-    source = files("context").joinpath("taxonomy-panel.json") if template is None else Path(template)
+    if template is None:
+        source = files("context").joinpath("taxonomy-panel.json")
+    else:
+        source = _validate_path_arg(template, "template", must_be_file=True)
     raw = source.read_bytes()
     spec = json.loads(raw, parse_constant=_reject_json_constant)
     if (not isinstance(spec, dict) or spec.get("schema") != "context-representation-panel/1"
@@ -132,10 +146,38 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         raise ValueError("OMOP settings require a vocabulary directory")
     if graph is not None and (concept_ids is not None or taxonomy_scope is not None):
         raise ValueError("A saved graph already supplies the selected taxonomy")
+    if graph is not None:
+        _validate_path_arg(graph, "graph", must_be_file=True)
+    if edges is not None:
+        _validate_path_arg(edges, "edges", must_be_file=True)
+    if nodes is not None:
+        _validate_path_arg(nodes, "nodes", must_be_file=True)
+    if vocabulary is not None:
+        _validate_path_arg(vocabulary, "vocabulary")
+    if concept_ids is not None:
+        _validate_path_arg(concept_ids, "concept_ids", must_be_file=True)
+    if extra_relationships is not None:
+        _validate_path_arg(extra_relationships, "extra_relationships", must_be_file=True)
+    if synonyms_file is not None:
+        _validate_path_arg(synonyms_file, "synonyms_file", must_be_file=True)
     if root is not None:
+        if isinstance(root, np.integer) and not isinstance(root, (bool, np.bool_)):
+            root = int(root)
+        elif isinstance(root, np.str_):
+            root = str(root)
         arms = {name: replace(args, root_node_label=root) for name, args in arms.items()}
         for opts in arms.values():
             _validate(opts)
+    if graph is not None and root is not None:
+        first_arm = next(iter(arms.values()))
+        g_check = Graph.load(graph)
+        try:
+            g_sel = g_check.select(first_arm.graph_id)
+        except KeyError as error:
+            raise ValueError(f"Graph {graph} does not contain graph_id {first_arm.graph_id!r}") from error
+        if not any(type(node) is type(root) and node == root for node in g_sel.nodes()):
+            raise ValueError(f"Root {root!r} is absent from graph {first_arm.graph_id!r}")
+        del g_check, g_sel
     if any(resolve_method_spec(opts.training_method)[0].name == "walks" for opts in arms.values()):
         try:
             version("gensim")
@@ -186,36 +228,42 @@ def prepare(template=None, graph=None, output=None, *, edges=None, nodes=None, i
         signature = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
         if key.exists() and key.read_text() != signature:
             raise ValueError("This directory belongs to a different panel, graph or package version")
+        wrote_new_identity = not key.exists()
         _write_text(key, signature)
         result = {**identity, "settings": spec, "representations": [], "controls": []}
         if extraction is not None:
             result["taxonomy"] = extraction
         split = None
-        for name, args in arms.items():
-            opts = replace(args, graph_file=str(graph), output_directory=str(output), experiment_id=name, resume=True,
-                           concept_map=concept_map if args.write_tsv else None,
-                           extra_relationships=str(extra_relationships) if extra_relationships is not None else args.extra_relationships,
-                           synonyms_file=str(synonyms_file) if synonyms_file is not None else args.synonyms_file, **policy)
-            train(opts)
-            geom_req = normalize_geometry(opts.geometry)
-            geometries = ("euclidean", "hyperbolic") if geom_req == "both" else (geom_req,)
-            for geometry in geometries:
-                folder = output_folder(opts, geometry)
-                fit = json.loads((folder / "training.json").read_text())
-                if fit["graph_sha256"] != identity["graph_sha256"]:
-                    raise ValueError("The input graph changed during preparation")
-                if opts.validation_fraction:
-                    if split is not None and fit["split_sha256"] != split:
-                        raise ValueError("Training, validation or test partitions differ across arms")
-                    split = fit["split_sha256"]
-                source = folder / "embedding.pt"
-                source_sha = fit["output_sha256"]["embedding.pt"]
-                result["representations"].append({"arm": name, "method": opts.training_method, "geometry": geometry,
-                         "nodes": fit["nodes"], "dimensions": opts.embedding_dim, "split_sha256": fit.get("split_sha256"),
-                         "path": str(source.relative_to(output)), "sha256": source_sha})
-                for control in spec.get("permutations", []):
-                    if control["arm"] == name:
-                        result["controls"].append(_permutation(source, output, graph, name, geometry, source_sha, control, opts.write_tsv))
+        try:
+            for name, args in arms.items():
+                opts = replace(args, graph_file=str(graph), output_directory=str(output), experiment_id=name, resume=True,
+                               concept_map=concept_map if args.write_tsv else None,
+                               extra_relationships=str(extra_relationships) if extra_relationships is not None else args.extra_relationships,
+                               synonyms_file=str(synonyms_file) if synonyms_file is not None else args.synonyms_file, **policy)
+                train(opts)
+                geom_req = normalize_geometry(opts.geometry)
+                geometries = ("euclidean", "hyperbolic") if geom_req == "both" else (geom_req,)
+                for geometry in geometries:
+                    folder = output_folder(opts, geometry)
+                    fit = json.loads((folder / "training.json").read_text())
+                    if fit["graph_sha256"] != identity["graph_sha256"]:
+                        raise ValueError("The input graph changed during preparation")
+                    if opts.validation_fraction:
+                        if split is not None and fit["split_sha256"] != split:
+                            raise ValueError("Training, validation or test partitions differ across arms")
+                        split = fit["split_sha256"]
+                    source = folder / "embedding.pt"
+                    source_sha = fit["output_sha256"]["embedding.pt"]
+                    result["representations"].append({"arm": name, "method": opts.training_method, "geometry": geometry,
+                             "nodes": fit["nodes"], "dimensions": opts.embedding_dim, "split_sha256": fit.get("split_sha256"),
+                             "path": str(source.relative_to(output)), "sha256": source_sha})
+                    for control in spec.get("permutations", []):
+                        if control["arm"] == name:
+                            result["controls"].append(_permutation(source, output, graph, name, geometry, source_sha, control, opts.write_tsv))
+        except BaseException:
+            if wrote_new_identity and not result["representations"] and not any((output / n).exists() for n in arms):
+                key.unlink(missing_ok=True)
+            raise
         _write_text(output / "panel.json", json.dumps(result, indent=2, allow_nan=False) + "\n")
         return result
 

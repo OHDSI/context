@@ -81,7 +81,17 @@ def omop_taxonomy(concept_file, relationship_file, concept_ids, root, scope, voc
         )
     except pl.exceptions.PolarsError as error:
         raise ValueError(f"Could not read OMOP relationships from {relationship_file}: {error}") from error
-    seeds = None if concept_ids is None else np.fromiter(map(integer_id, concept_ids), dtype=np.int64)
+    if concept_ids is not None:
+        if isinstance(concept_ids, (str, bytes, bytearray)):
+            raise ValueError("concept_ids must be a 1-D sequence of concept IDs, not a string or bytes")
+        cid_ndim = getattr(concept_ids, "ndim", None)
+        if cid_ndim is not None and cid_ndim != 1:
+            raise ValueError(f"concept_ids must be 1-D, got {cid_ndim}-D input")
+        if not hasattr(concept_ids, "__iter__"):
+            raise ValueError(f"concept_ids must be an iterable of concept IDs, got {type(concept_ids).__name__}")
+        seeds = np.fromiter(map(integer_id, concept_ids), dtype=np.int64)
+    else:
+        seeds = None
     table, ids, summary = select_taxonomy(valid, pairs["parent"].to_numpy(), pairs["child"].to_numpy(), seeds, root, scope)
     summary["excluded_by_concept_policy"] = summary.pop("excluded_unknown_ids")
     summary.update(vocabulary_id=vocabulary_id, relationship_id=relationship_id, relationship_direction=relationship_direction,
@@ -222,6 +232,17 @@ def sql_omop_taxonomy(
     if vocabulary_id is not None:
         if not isinstance(vocabulary_id, str) or not vocabulary_id.strip():
             raise ValueError("vocabulary_id must be a non-empty string")
+    if concept_ids is not None:
+        if isinstance(concept_ids, (str, bytes, bytearray)):
+            raise ValueError("concept_ids must be a 1-D sequence of concept IDs, not a string or bytes")
+        cid_ndim = getattr(concept_ids, "ndim", None)
+        if cid_ndim is not None and cid_ndim != 1:
+            raise ValueError(f"concept_ids must be 1-D, got {cid_ndim}-D input")
+        if not hasattr(concept_ids, "__iter__"):
+            raise ValueError(f"concept_ids must be an iterable of concept IDs, got {type(concept_ids).__name__}")
+        seeds = np.fromiter(map(integer_id, concept_ids), dtype=np.int64)
+    else:
+        seeds = None
 
     active_sql = "TRIM(COALESCE(invalid_reason, '')) = ''"
     if not vocabulary_id:
@@ -249,13 +270,14 @@ def sql_omop_taxonomy(
                     cur_probe.close()
             sample = sample_rows[0][0] if sample_rows else None
             if sample is not None:
-                is_float_or_dec = (
-                    isinstance(sample, (float, Decimal, np.floating))
+                is_float = (
+                    isinstance(sample, (float, np.floating))
                     and not isinstance(sample, (bool, np.bool_))
                 )
-                # Run numeric equality only for sqlite3 (dynamic typing, never aborts tx) or float/Decimal columns
-                # (avoids PostgreSQL INT4 NumericValueOutOfRange aborting autocommit=False transactions).
-                if is_float_or_dec or isinstance(connection, sqlite3.Connection):
+                is_dec = isinstance(sample, Decimal)
+                # Run numeric equality only for sqlite3 (dynamic typing, never aborts tx) or floating-point columns
+                # (avoids DuckDB/PostgreSQL INT4 & DECIMAL(p,s) ConversionException/NumericValueOutOfRange tx aborts).
+                if is_float or isinstance(connection, sqlite3.Connection):
                     cur, should_close = _sql_execute(
                         connection,
                         f"SELECT DISTINCT vocabulary_id FROM {c_tbl} WHERE {active_sql} AND concept_id = ?",
@@ -268,17 +290,28 @@ def sql_omop_taxonomy(
                     finally:
                         if should_close:
                             cur.close()
-                # Portable ANSI SQL canonicalized text match covers INT2/INT4/INT8/BIGINT and VARCHAR/TEXT
-                # (leading zeros, +/- signs, whitespace/tabs/vt/ff, '-005'/'-0'/'+0') with zero tx abort risk.
+                # Portable ANSI SQL canonicalized text match covers INT2/INT4/INT8/BIGINT, DECIMAL(p,s), and VARCHAR/TEXT
+                # (leading zeros, trailing .000 on DECIMAL, +/- signs, whitespace/tabs/vt/ff) with zero tx abort risk.
                 norm_expr = (
                     "TRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
                     "CAST(concept_id AS VARCHAR), ?, ' '), ?, ' '), ?, ' '), ?, ' '), ?, ' '))"
                 )
                 ws_params = ("\t", "\n", "\r", "\v", "\f")
+                if is_dec:
+                    cte_c = (
+                        f"_ctx_r AS (SELECT vocabulary_id, {norm_expr} AS sr FROM {c_tbl} "
+                        f"WHERE {active_sql} AND concept_id IS NOT NULL), "
+                        f"_ctx_c AS (SELECT vocabulary_id, "
+                        f"CASE WHEN sr LIKE '%.%' THEN RTRIM(RTRIM(sr, '0'), '.') ELSE sr END AS s FROM _ctx_r)"
+                    )
+                else:
+                    cte_c = (
+                        f"_ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
+                        f"WHERE {active_sql} AND concept_id IS NOT NULL)"
+                    )
                 if root == 0:
                     sql_txt = (
-                        f"WITH _ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
-                        f"WHERE {active_sql} AND concept_id IS NOT NULL), "
+                        f"WITH {cte_c}, "
                         f"_ctx_u AS (SELECT vocabulary_id, "
                         f"CASE WHEN SUBSTR(s, 1, 1) IN ('+', '-') THEN SUBSTR(s, 2) ELSE s END AS u FROM _ctx_c) "
                         f"SELECT DISTINCT vocabulary_id FROM _ctx_u WHERE u != '' AND LTRIM(u, '0') = ''"
@@ -286,8 +319,7 @@ def sql_omop_taxonomy(
                     txt_params = ws_params
                 elif root > 0:
                     sql_txt = (
-                        f"WITH _ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
-                        f"WHERE {active_sql} AND concept_id IS NOT NULL), "
+                        f"WITH {cte_c}, "
                         f"_ctx_u AS (SELECT vocabulary_id, "
                         f"CASE WHEN SUBSTR(s, 1, 1) = '+' THEN SUBSTR(s, 2) ELSE s END AS u FROM _ctx_c) "
                         f"SELECT DISTINCT vocabulary_id FROM _ctx_u WHERE LTRIM(u, '0') = ?"
@@ -295,8 +327,7 @@ def sql_omop_taxonomy(
                     txt_params = ws_params + (str(root),)
                 else:
                     sql_txt = (
-                        f"WITH _ctx_c AS (SELECT vocabulary_id, {norm_expr} AS s FROM {c_tbl} "
-                        f"WHERE {active_sql} AND concept_id IS NOT NULL) "
+                        f"WITH {cte_c} "
                         f"SELECT DISTINCT vocabulary_id FROM _ctx_c "
                         f"WHERE SUBSTR(s, 1, 1) = '-' AND LTRIM(SUBSTR(s, 2), '0') = ?"
                     )
@@ -340,7 +371,6 @@ def sql_omop_taxonomy(
         if should_close:
             cur.close()
 
-    seeds = None if concept_ids is None else np.fromiter(map(integer_id, concept_ids), dtype=np.int64)
     table, ids, summary = select_taxonomy(valid, parents, children, seeds, root, scope)
     summary["excluded_by_concept_policy"] = summary.pop("excluded_unknown_ids")
     summary.update(
